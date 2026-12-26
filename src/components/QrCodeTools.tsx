@@ -1,0 +1,234 @@
+import React, { useEffect, useId, useRef, useState } from 'react';
+import QRCode from 'qrcode';
+import { Html5Qrcode } from 'html5-qrcode';
+import { Camera, CameraOff, Check, ClipboardPaste, Copy } from 'lucide-react';
+
+interface QrDisplayCardProps {
+  payload: string;
+  caption: string;
+}
+
+export const QrDisplayCard: React.FC<QrDisplayCardProps> = ({ payload, caption }) => {
+  const [dataUrl, setDataUrl] = useState<string>('');
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    QRCode.toDataURL(payload, {
+      errorCorrectionLevel: 'L',
+      margin: 2,
+      width: 280,
+      color: {
+        dark: '#090B0E',
+        light: '#F8FAFC',
+      },
+    })
+      .then((url) => {
+        if (active) setDataUrl(url);
+      })
+      .catch(() => {
+        // Large ML-DSA-65 public keys exceed QR v40 binary limit when serialized uncompressed;
+        // compress display QR to a compact transport payload or fall back to copyable invite bundle.
+        if (active) setDataUrl('');
+      });
+    return () => {
+      active = false;
+    };
+  }, [payload]);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(payload);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // ignore clipboard denial
+    }
+  };
+
+  return (
+    <div className="flex flex-col items-center gap-4">
+      {dataUrl ? (
+        <div className="rounded-xl bg-[#F8FAFC] p-3 border border-[#232A35]">
+          <img
+            src={dataUrl}
+            alt={caption}
+            className="h-56 w-56 object-contain"
+          />
+        </div>
+      ) : (
+        <div className="w-full rounded-xl border border-[#232A35] bg-[#0D1016] p-4 text-left">
+          <p className="text-xs text-[#94A0B2]">
+            Post-quantum ML-DSA-65 bundle ({payload.length.toLocaleString()} bytes) — copy the encrypted invite token below to share out-of-band.
+          </p>
+          <pre className="mt-2 max-h-28 overflow-auto rounded-lg bg-[#090B0E] p-2.5 font-mono text-[11px] text-[#CBD5E1] break-all whitespace-pre-wrap">
+            {payload}
+          </pre>
+        </div>
+      )}
+
+      <p className="text-center text-xs text-[#94A0B2] max-w-xs">{caption}</p>
+
+      <button
+        type="button"
+        onClick={handleCopy}
+        className="inline-flex items-center justify-center gap-2 rounded-lg border border-[#2A3342] bg-[#161B23] px-4 py-2.5 text-sm font-medium text-[#F2F4F7] hover:bg-[#1E2530] transition-colors min-h-[44px] whitespace-nowrap shrink-0"
+      >
+        {copied ? <Check className="h-4 w-4 text-[#E2A43B]" /> : <Copy className="h-4 w-4 text-[#94A0B2]" />}
+        <span>{copied ? 'Bundle Copied' : 'Copy Signed Bundle'}</span>
+      </button>
+    </div>
+  );
+};
+
+interface QrScannerPanelProps {
+  onResult: (decodedText: string) => void;
+  placeholder?: string;
+}
+
+export const QrScannerPanel: React.FC<QrScannerPanelProps> = ({
+  onResult,
+  placeholder = 'Paste a signed MeshVault QR invite or device link payload...',
+}) => {
+  const reactId = useId().replace(/:/g, '');
+  const containerId = `mv-qr-reader-${reactId}`;
+  const scannerRef = useRef<Html5Qrcode | null>(null);
+  const [cameraActive, setCameraActive] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [manualInput, setManualInput] = useState('');
+
+  const stopCamera = async () => {
+    const scanner = scannerRef.current;
+    scannerRef.current = null;
+    if (scanner) {
+      try {
+        if (scanner.isScanning) {
+          await scanner.stop();
+        }
+        scanner.clear();
+      } catch {
+        // ignore teardown errors
+      }
+    }
+    setCameraActive(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      void stopCamera();
+    };
+  }, []);
+
+  const startCamera = async () => {
+    setCameraError(null);
+    try {
+      const scanner = new Html5Qrcode(containerId);
+      scannerRef.current = scanner;
+      setCameraActive(true);
+      await scanner.start(
+        { facingMode: 'environment' },
+        { fps: 10, qrbox: { width: 220, height: 220 } },
+        (decodedText) => {
+          void stopCamera();
+          onResult(decodedText);
+        },
+        () => {
+          // Ignore per-frame decode misses
+        }
+      );
+    } catch (err) {
+      setCameraActive(false);
+      setCameraError(
+        err instanceof Error
+          ? `Camera unavailable: ${err.message}. You can paste the signed bundle below.`
+          : 'Camera permission denied or unavailable. Paste the signed bundle below.'
+      );
+    }
+  };
+
+  const handlePasteClipboard = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text.trim()) {
+        setManualInput(text.trim());
+      }
+    } catch {
+      // Clipboard read not permitted; user can manually paste
+    }
+  };
+
+  const handleManualSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (manualInput.trim()) {
+      onResult(manualInput.trim());
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="rounded-xl border border-[#232A35] bg-[#0D1016] p-4">
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-sm font-medium text-[#F2F4F7]">Camera QR Scanner</span>
+          <button
+            type="button"
+            onClick={cameraActive ? () => void stopCamera() : () => void startCamera()}
+            className="inline-flex items-center gap-2 rounded-lg border border-[#2A3342] bg-[#161B23] px-3.5 py-2 text-xs font-medium text-[#F2F4F7] hover:bg-[#1E2530] transition-colors min-h-[40px] whitespace-nowrap shrink-0"
+          >
+            {cameraActive ? (
+              <>
+                <CameraOff className="h-4 w-4 text-[#E2A43B]" />
+                <span>Stop Camera</span>
+              </>
+            ) : (
+              <>
+                <Camera className="h-4 w-4 text-[#E2A43B]" />
+                <span>Open Camera</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        <div
+          id={containerId}
+          className={`mt-3 overflow-hidden rounded-lg bg-[#090B0E] ${
+            cameraActive ? 'min-h-[240px] border border-[#232A35]' : 'h-0'
+          }`}
+        />
+
+        {cameraError && (
+          <p className="mt-3 text-xs text-amber-300/90 leading-relaxed">{cameraError}</p>
+        )}
+      </div>
+
+      <form onSubmit={handleManualSubmit} className="space-y-2.5">
+        <div className="flex items-center justify-between">
+          <label className="text-xs font-medium text-[#94A0B2]">
+            Or paste signed QR bundle directly
+          </label>
+          <button
+            type="button"
+            onClick={handlePasteClipboard}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-[#E2A43B] hover:text-[#F0B85A] transition-colors whitespace-nowrap shrink-0"
+          >
+            <ClipboardPaste className="h-3.5 w-3.5" />
+            <span>Paste</span>
+          </button>
+        </div>
+        <textarea
+          value={manualInput}
+          onChange={(e) => setManualInput(e.target.value)}
+          rows={3}
+          placeholder={placeholder}
+          className="w-full rounded-xl border border-[#232A35] bg-[#0D1016] px-3.5 py-2.5 font-mono text-xs text-[#F2F4F7] placeholder:text-[#5B6778] focus:border-[#E2A43B] focus:outline-none"
+        />
+        <button
+          type="submit"
+          disabled={!manualInput.trim()}
+          className="w-full rounded-xl bg-[#E2A43B] px-4 py-2.5 text-sm font-semibold text-[#090B0E] hover:bg-[#ECA83E] disabled:opacity-40 disabled:cursor-not-allowed transition-colors min-h-[44px]"
+        >
+          Verify & Import Bundle
+        </button>
+      </form>
+    </div>
+  );
+};

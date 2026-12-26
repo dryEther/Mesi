@@ -1,0 +1,496 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  ActiveFileTransfer,
+  CallState,
+  ContactInviteQRPayload,
+  DecryptedMessage,
+  DeviceRecord,
+  LocalDeviceSecrets,
+  UserIdentitySecrets,
+  UserRecord,
+} from './types/protocol';
+import {
+  DEFAULT_RELAY_URL,
+  getAllDevices,
+  getAllMessages,
+  getAllUsers,
+  getSetting,
+  hasInitializedVault,
+  isPassphraseProtected,
+  loadLocalVaultIdentity,
+  setSetting,
+  wipeLocalDatabase,
+} from './storage/db';
+import { MeshPeerManager } from './network/peerManager';
+import type { RelayConnectionState } from './network/signaling';
+import { hasDevBypass, isStandalonePWA, usePWAInstall } from './hooks/usePWAInstall';
+import { LandingPage } from './components/LandingPage';
+import { Onboarding } from './components/Onboarding';
+import { ChatSidebar } from './components/ChatSidebar';
+import { ChatWindow } from './components/ChatWindow';
+import { CallOverlay } from './components/CallOverlay';
+import { SettingsModal, type SettingsTab } from './components/SettingsModal';
+
+export default function App() {
+  const { isInstalled, isOnline } = usePWAInstall();
+  const [devUnlocked, setDevUnlocked] = useState<boolean>(() => hasDevBypass());
+
+  const [booting, setBooting] = useState(true);
+  const [needsPassphrase, setNeedsPassphrase] = useState(false);
+  const [identity, setIdentity] = useState<UserIdentitySecrets | null>(null);
+  const [localDevice, setLocalDevice] = useState<LocalDeviceSecrets | null>(null);
+
+  const [users, setUsers] = useState<UserRecord[]>([]);
+  const [devices, setDevices] = useState<DeviceRecord[]>([]);
+  const [messages, setMessages] = useState<DecryptedMessage[]>([]);
+  const [connectedDeviceIds, setConnectedDeviceIds] = useState<string[]>([]);
+  const [relayState, setRelayState] = useState<RelayConnectionState>('disconnected');
+  const [relayUrl, setRelayUrl] = useState<string>(DEFAULT_RELAY_URL);
+  const [strictPqCalls, setStrictPqCalls] = useState<boolean>(false);
+
+  const [activeChatUserId, setActiveChatUserId] = useState<string | null>(null);
+  const [activeTransfers, setActiveTransfers] = useState<ActiveFileTransfer[]>([]);
+  const [callState, setCallState] = useState<CallState>({ phase: 'idle' });
+  const [localMediaStream, setLocalMediaStream] = useState<MediaStream | null>(null);
+  const [remoteMediaStream, setRemoteMediaStream] = useState<MediaStream | null>(null);
+
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('contact');
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  const peerManagerRef = useRef<MeshPeerManager | null>(null);
+  const activeChatRef = useRef<string | null>(null);
+  activeChatRef.current = activeChatUserId;
+
+  const isClientUnlocked = isInstalled || isStandalonePWA() || devUnlocked;
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    window.setTimeout(() => {
+      setToastMessage((prev) => (prev === msg ? null : prev));
+    }, 4000);
+  }, []);
+
+  const refreshLocalStore = useCallback(async () => {
+    const [allUsers, allDevices, allMessages] = await Promise.all([
+      getAllUsers(),
+      getAllDevices(),
+      getAllMessages(),
+    ]);
+    setUsers(allUsers);
+    setDevices(allDevices);
+    setMessages(allMessages);
+    if (peerManagerRef.current) {
+      setConnectedDeviceIds(peerManagerRef.current.getConnectedDeviceIds());
+    }
+  }, []);
+
+  // Boot local encrypted IndexedDB vault when unlocked
+  useEffect(() => {
+    if (!isClientUnlocked) {
+      setBooting(false);
+      return;
+    }
+
+    let cancelled = false;
+    setBooting(true);
+
+    void (async () => {
+      try {
+        const initialized = await hasInitializedVault();
+        if (!initialized) {
+          if (!cancelled) {
+            setNeedsPassphrase(false);
+            setBooting(false);
+          }
+          return;
+        }
+
+        const passphraseRequired = await isPassphraseProtected();
+        if (passphraseRequired) {
+          if (!cancelled) {
+            setNeedsPassphrase(true);
+            setBooting(false);
+          }
+          return;
+        }
+
+        const loaded = await loadLocalVaultIdentity();
+        if (!cancelled && loaded) {
+          setIdentity(loaded.identity);
+          setLocalDevice(loaded.localDevice);
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message === 'PASSPHRASE_REQUIRED') {
+          if (!cancelled) setNeedsPassphrase(true);
+        }
+      } finally {
+        if (!cancelled) setBooting(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isClientUnlocked]);
+
+  // Boot MeshPeerManager once identity & localDevice are decrypted
+  useEffect(() => {
+    if (!identity || !localDevice) return;
+
+    let cancelled = false;
+
+    void (async () => {
+      const [savedRelay, savedStrictPq] = await Promise.all([
+        getSetting<string>('signalingUrl', DEFAULT_RELAY_URL),
+        getSetting<boolean>('strictPqCalls', false),
+      ]);
+      if (cancelled) return;
+
+      setRelayUrl(savedRelay);
+      setStrictPqCalls(savedStrictPq);
+      await refreshLocalStore();
+
+      const manager = new MeshPeerManager(identity, localDevice, savedRelay, {
+        onRelayState: (state) => setRelayState(state),
+        onRosterUpdated: () => {
+          void refreshLocalStore();
+        },
+        onMessage: (msg) => {
+          setMessages((prev) => {
+            const exists = prev.some((m) => m.msgId === msg.msgId);
+            if (exists) {
+              return prev.map((m) => (m.msgId === msg.msgId ? msg : m));
+            }
+            return [...prev, msg];
+          });
+
+          // If user is currently viewing this chat, immediately sync read receipt to own devices & sender
+          if (
+            activeChatRef.current === msg.chatUserId &&
+            msg.senderUserId !== identity.userId
+          ) {
+            void manager.sendReadReceipts(msg.chatUserId, [msg.msgId]);
+          }
+        },
+        onReceipt: (msgId, status, byDevice) => {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.msgId === msgId
+                ? {
+                    ...m,
+                    status,
+                    content: { ...m.content, readByDevice: byDevice, readAt: Date.now() },
+                  }
+                : m
+            )
+          );
+        },
+        onFileTransferProgress: (transfer) => {
+          setActiveTransfers((prev) => {
+            const idx = prev.findIndex((t) => t.fileId === transfer.fileId);
+            if (idx === -1) return [...prev, transfer];
+            const copy = [...prev];
+            copy[idx] = transfer;
+            return copy;
+          });
+        },
+        onCallStateChange: (nextCallState) => {
+          setCallState(nextCallState);
+        },
+        onMediaStreamsChange: (localS, remoteS) => {
+          setLocalMediaStream(localS);
+          setRemoteMediaStream(remoteS);
+        },
+        onDeviceLinked: (label) => {
+          showToast(`Linked new device "${label}" and synced your contact roster.`);
+        },
+      });
+
+      peerManagerRef.current = manager;
+      await manager.start();
+      setConnectedDeviceIds(manager.getConnectedDeviceIds());
+    })();
+
+    return () => {
+      cancelled = true;
+      peerManagerRef.current?.destroy();
+      peerManagerRef.current = null;
+    };
+  }, [identity, localDevice, refreshLocalStore, showToast]);
+
+  // Sync read receipts across own devices & contacts whenever user opens a chat
+  useEffect(() => {
+    if (!activeChatUserId || !identity || !peerManagerRef.current) return;
+    const unreadIds = messages
+      .filter(
+        (m) =>
+          m.chatUserId === activeChatUserId &&
+          m.senderUserId !== identity.userId &&
+          m.status !== 'read'
+      )
+      .map((m) => m.msgId);
+
+    if (unreadIds.length > 0) {
+      void peerManagerRef.current.sendReadReceipts(activeChatUserId, unreadIds).then(() => {
+        setMessages((prev) =>
+          prev.map((m) =>
+            unreadIds.includes(m.msgId) ? { ...m, status: 'read' } : m
+          )
+        );
+      });
+    }
+  }, [activeChatUserId, identity, messages]);
+
+  const handleDevBypass = () => {
+    const url = new URL(window.location.href);
+    url.searchParams.set('dev', '1');
+    window.history.replaceState({}, '', url.toString());
+    setDevUnlocked(true);
+  };
+
+  const activeContact = useMemo(
+    () => users.find((u) => u.userId === activeChatUserId) ?? null,
+    [users, activeChatUserId]
+  );
+
+  const activeContactDevices = useMemo(
+    () =>
+      activeChatUserId
+        ? devices.filter((d) => d.userId === activeChatUserId)
+        : [],
+    [devices, activeChatUserId]
+  );
+
+  const ownDevices = useMemo(
+    () => (identity ? devices.filter((d) => d.userId === identity.userId) : []),
+    [devices, identity]
+  );
+
+  const activeMessages = useMemo(
+    () =>
+      activeChatUserId
+        ? messages.filter((m) => m.chatUserId === activeChatUserId)
+        : [],
+    [messages, activeChatUserId]
+  );
+
+  // 1. Strict PWA Install Gate
+  if (!isClientUnlocked) {
+    return <LandingPage onDevBypass={handleDevBypass} />;
+  }
+
+  // 2. Loading IndexedDB State
+  if (booting) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#090B0E] text-sm text-[#94A0B2]">
+        Unlocking encrypted local vault...
+      </div>
+    );
+  }
+
+  // 3. First Launch Onboarding or Passphrase Unlock
+  if (!identity || !localDevice) {
+    return (
+      <Onboarding
+        requiresPassphraseUnlock={needsPassphrase}
+        onComplete={(id, dev) => {
+          setNeedsPassphrase(false);
+          setIdentity(id);
+          setLocalDevice(dev);
+        }}
+      />
+    );
+  }
+
+  // 4. Standalone Post-Quantum Chat Client
+  return (
+    <div className="flex h-dvh w-screen overflow-hidden bg-[#090B0E] text-[#F2F4F7]">
+      {/* Sidebar: visible full-width on mobile when no chat active; fixed column on md+ */}
+      <div
+        className={`${
+          activeChatUserId ? 'hidden md:flex' : 'flex w-full md:w-auto'
+        } h-full shrink-0`}
+      >
+        <ChatSidebar
+          identity={identity}
+          localDevice={localDevice}
+          users={users}
+          devices={devices}
+          messages={messages}
+          connectedDeviceIds={connectedDeviceIds}
+          activeChatUserId={activeChatUserId}
+          relayState={relayState}
+          onSelectChat={(uid) => setActiveChatUserId(uid)}
+          onOpenSettings={(tab = 'contact') => {
+            setSettingsTab(tab);
+            setSettingsOpen(true);
+          }}
+        />
+      </div>
+
+      {/* Main Chat Window */}
+      <div
+        className={`${
+          activeChatUserId ? 'flex' : 'hidden md:flex'
+        } h-full flex-1 min-w-0`}
+      >
+        <ChatWindow
+          identity={identity}
+          localDevice={localDevice}
+          contact={activeContact}
+          contactDevices={activeContactDevices}
+          connectedDeviceIds={connectedDeviceIds}
+          messages={activeMessages}
+          activeTransfers={activeTransfers}
+          strictPqCalls={strictPqCalls}
+          getSessionFingerprint={(devId) =>
+            peerManagerRef.current?.getSessionFingerprintForDevice(devId) ?? null
+          }
+          isDirectMesh={(devId) =>
+            peerManagerRef.current?.isDeviceDirectMesh(devId) ?? false
+          }
+          onBack={() => setActiveChatUserId(null)}
+          onSendMessage={async (text) => {
+            if (!activeChatUserId || !peerManagerRef.current) return;
+            await peerManagerRef.current.sendTextMessage(activeChatUserId, text);
+          }}
+          onSendFiles={async (files) => {
+            if (!activeChatUserId || !peerManagerRef.current) return;
+            const arr = Array.from(files);
+            for (const f of arr) {
+              await peerManagerRef.current.sendFileMessage(activeChatUserId, f);
+            }
+          }}
+          onStartCall={async (mediaType) => {
+            if (!activeContact || !peerManagerRef.current) return;
+            try {
+              await peerManagerRef.current.startCall(
+                activeContact.userId,
+                activeContact.displayName,
+                mediaType,
+                strictPqCalls
+              );
+            } catch (err) {
+              showToast(
+                err instanceof Error
+                  ? `Call failed: ${err.message}`
+                  : 'Camera or microphone permission denied.'
+              );
+            }
+          }}
+          onToggleStrictPqCalls={(enabled) => {
+            setStrictPqCalls(enabled);
+            void setSetting('strictPqCalls', enabled);
+          }}
+          onPauseTransfer={(fileId) =>
+            peerManagerRef.current?.fileEngine.pauseTransfer(fileId)
+          }
+          onResumeTransfer={(fileId) =>
+            peerManagerRef.current?.fileEngine.resumeTransfer(fileId)
+          }
+          onCancelTransfer={(fileId) =>
+            peerManagerRef.current?.fileEngine.cancelTransfer(fileId)
+          }
+          onOpenSettings={(tab = 'contact') => {
+            setSettingsTab(tab);
+            setSettingsOpen(true);
+          }}
+        />
+      </div>
+
+      {/* Incoming / Active Call Fullscreen Overlay */}
+      <CallOverlay
+        callState={callState}
+        localStream={localMediaStream}
+        remoteStream={remoteMediaStream}
+        onAccept={async () => {
+          try {
+            await peerManagerRef.current?.acceptIncomingCall();
+          } catch (err) {
+            showToast(
+              err instanceof Error ? `Unable to answer call: ${err.message}` : 'Media permission denied.'
+            );
+          }
+        }}
+        onReject={async () => {
+          await peerManagerRef.current?.rejectIncomingCall();
+        }}
+        onEnd={async () => {
+          await peerManagerRef.current?.endCall();
+        }}
+        onToggleMute={(muted) => peerManagerRef.current?.toggleMute(muted)}
+        onToggleCamera={(off) => peerManagerRef.current?.toggleCamera(off)}
+        onToggleScreenShare={async (enable) =>
+          (await peerManagerRef.current?.toggleScreenShare(enable)) ?? false
+        }
+        onDismissClaimed={() => setCallState({ phase: 'idle' })}
+      />
+
+      {/* Settings & Pairing Modal */}
+      <SettingsModal
+        open={settingsOpen}
+        initialTab={settingsTab}
+        identity={identity}
+        localDevice={localDevice}
+        ownDevices={ownDevices}
+        connectedDeviceIds={connectedDeviceIds}
+        relayUrl={relayUrl}
+        strictPqCalls={strictPqCalls}
+        onClose={() => setSettingsOpen(false)}
+        onGenerateContactInvite={async () => {
+          if (!peerManagerRef.current) return '';
+          const payload = await peerManagerRef.current.createContactInviteQR();
+          return JSON.stringify(payload);
+        }}
+        onImportContactInvite={async (invite: ContactInviteQRPayload) => {
+          if (!peerManagerRef.current) throw new Error('Peer engine not ready.');
+          const added = await peerManagerRef.current.addContactFromInvite(invite);
+          await refreshLocalStore();
+          setActiveChatUserId(added.userId);
+          return added.displayName;
+        }}
+        onGenerateDeviceLinkQR={async () => {
+          if (!peerManagerRef.current) return '';
+          const payload = await peerManagerRef.current.createDeviceLinkQR();
+          return JSON.stringify(payload);
+        }}
+        onUpdateRelayUrl={async (nextUrl) => {
+          setRelayUrl(nextUrl);
+          await setSetting('signalingUrl', nextUrl);
+          peerManagerRef.current?.signaling.setRelayUrl(nextUrl);
+        }}
+        onToggleStrictPqCalls={async (enabled) => {
+          setStrictPqCalls(enabled);
+          await setSetting('strictPqCalls', enabled);
+        }}
+        onWipeDatabase={async () => {
+          peerManagerRef.current?.destroy();
+          peerManagerRef.current = null;
+          await wipeLocalDatabase();
+          setSettingsOpen(false);
+          setIdentity(null);
+          setLocalDevice(null);
+          setUsers([]);
+          setDevices([]);
+          setMessages([]);
+          setActiveChatUserId(null);
+        }}
+      />
+
+      {/* Non-intrusive Offline Indicator */}
+      {!isOnline && (
+        <div className="fixed bottom-4 left-4 z-50 rounded-xl border border-amber-500/40 bg-[#18140C] px-3.5 py-2 text-xs font-medium text-amber-200 shadow-lg">
+          Offline Mode — Encrypted local vault remains available
+        </div>
+      )}
+
+      {/* Action Toast */}
+      {toastMessage && (
+        <div className="fixed bottom-5 right-5 z-50 max-w-sm rounded-xl border border-[#2A3342] bg-[#161B23] px-4 py-3 text-xs font-medium text-[#F2F4F7] shadow-2xl">
+          {toastMessage}
+        </div>
+      )}
+    </div>
+  );
+}

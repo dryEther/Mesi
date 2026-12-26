@@ -1,0 +1,344 @@
+import type { BlindEnvelope, SignalingPayload } from '../types/protocol';
+import { aesGcmDecryptJson, aesGcmEncryptJson } from '../crypto/pqIdentity';
+import { deriveBlindTopicAndKey } from '../crypto/pqHandshake';
+
+export type RelayConnectionState = 'disconnected' | 'connecting' | 'connected' | 'local-only';
+
+interface TopicSubscription {
+  secretB64: string;
+  currentTopic: string;
+  previousTopic: string;
+  currentKey: CryptoKey;
+  previousKey: CryptoKey;
+}
+
+export type SignalingMessageHandler = (
+  payload: SignalingPayload,
+  secretB64: string
+) => void;
+
+const LOCAL_BUS_NAME = 'meshvault-blind-bus-v1';
+
+/**
+ * Blind Rotating-Hash Signaling Client
+ *
+ * - Encrypts all SDP / ICE / Presence payloads with AES-256-GCM using a key derived from
+ *   the shared rendezvous/network secret and the current UTC hour window.
+ * - Subscribes to both current and previous UTC hour topics for seamless boundary rollover.
+ * - Simultaneously bridges encrypted blind envelopes over BroadcastChannel so same-origin
+ *   multi-tab/PWA testing works zero-config alongside the stateless WebSocket relay.
+ */
+export class BlindSignalingClient {
+  private relayUrl: string;
+  private ws: WebSocket | null = null;
+  private localBus: BroadcastChannel | null = null;
+  private state: RelayConnectionState = 'disconnected';
+  private subscriptions = new Map<string, TopicSubscription>(); // keyed by secretB64
+  private topicIndex = new Map<string, { secretB64: string; key: CryptoKey }>();
+  private messageHandlers = new Set<SignalingMessageHandler>();
+  private stateHandlers = new Set<(state: RelayConnectionState) => void>();
+  private reconnectTimer: number | null = null;
+  private rotationTimer: number | null = null;
+  private pingTimer: number | null = null;
+  private reconnectAttempt = 0;
+  private destroyed = false;
+  private seenEnvelopeHashes = new Set<string>();
+
+  constructor(relayUrl: string) {
+    this.relayUrl = relayUrl;
+    this.setupLocalBus();
+    this.startRotationLoop();
+  }
+
+  private setupLocalBus(): void {
+    if (typeof BroadcastChannel === 'undefined') return;
+    try {
+      this.localBus = new BroadcastChannel(LOCAL_BUS_NAME);
+      this.localBus.onmessage = (event: MessageEvent) => {
+        const envelope = event.data as BlindEnvelope | undefined;
+        if (envelope && envelope.topic && envelope.nonce && envelope.ciphertext) {
+          void this.handleIncomingEnvelope(envelope);
+        }
+      };
+    } catch {
+      this.localBus = null;
+    }
+  }
+
+  public getState(): RelayConnectionState {
+    return this.state;
+  }
+
+  public getRelayUrl(): string {
+    return this.relayUrl;
+  }
+
+  public onMessage(handler: SignalingMessageHandler): () => void {
+    this.messageHandlers.add(handler);
+    return () => this.messageHandlers.delete(handler);
+  }
+
+  public onStateChange(handler: (state: RelayConnectionState) => void): () => void {
+    this.stateHandlers.add(handler);
+    handler(this.state);
+    return () => this.stateHandlers.delete(handler);
+  }
+
+  private setState(next: RelayConnectionState): void {
+    if (this.state === next) return;
+    this.state = next;
+    for (const h of this.stateHandlers) h(next);
+  }
+
+  public connect(): void {
+    this.destroyed = false;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+
+    const trimmed = this.relayUrl.trim();
+    if (!trimmed || (!trimmed.startsWith('ws://') && !trimmed.startsWith('wss://'))) {
+      this.setState('local-only');
+      return;
+    }
+
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
+    this.setState('connecting');
+    try {
+      const ws = new WebSocket(trimmed);
+      this.ws = ws;
+
+      ws.onopen = () => {
+        if (this.ws !== ws) return;
+        this.reconnectAttempt = 0;
+        this.setState('connected');
+        // Subscribe to all active blind topics
+        for (const topic of this.topicIndex.keys()) {
+          this.sendRaw({ op: 'sub', topic });
+        }
+        this.startPingLoop();
+      };
+
+      ws.onmessage = (event) => {
+        if (typeof event.data !== 'string') return;
+        try {
+          const parsed = JSON.parse(event.data);
+          if (parsed.topic && parsed.nonce && parsed.ciphertext) {
+            void this.handleIncomingEnvelope(parsed as BlindEnvelope);
+          }
+        } catch {
+          // Ignore malformed relay frames
+        }
+      };
+
+      ws.onerror = () => {
+        // Error transitions into onclose
+      };
+
+      ws.onclose = () => {
+        if (this.ws === ws) {
+          this.ws = null;
+        }
+        this.stopPingLoop();
+        if (!this.destroyed) {
+          this.setState(this.localBus ? 'local-only' : 'disconnected');
+          this.scheduleReconnect();
+        }
+      };
+    } catch {
+      this.setState(this.localBus ? 'local-only' : 'disconnected');
+      this.scheduleReconnect();
+    }
+  }
+
+  public setRelayUrl(nextUrl: string): void {
+    if (nextUrl.trim() === this.relayUrl.trim()) return;
+    this.relayUrl = nextUrl.trim();
+    this.reconnectAttempt = 0;
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+    this.connect();
+  }
+
+  private scheduleReconnect(): void {
+    if (this.destroyed) return;
+    const delay = Math.min(30_000, 1500 * Math.pow(1.6, this.reconnectAttempt));
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = window.setTimeout(() => {
+      this.connect();
+    }, delay);
+  }
+
+  private startPingLoop(): void {
+    this.stopPingLoop();
+    this.pingTimer = window.setInterval(() => {
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        this.sendRaw({ op: 'ping' });
+      }
+    }, 25_000);
+  }
+
+  private stopPingLoop(): void {
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
+  private startRotationLoop(): void {
+    // Refresh blind topic hashes every 5 minutes to stay synced across UTC hour boundaries
+    this.rotationTimer = window.setInterval(() => {
+      void this.rotateAllTopics();
+    }, 5 * 60_000);
+  }
+
+  private async rotateAllTopics(): Promise<void> {
+    const secrets = Array.from(this.subscriptions.keys());
+    for (const secret of secrets) {
+      await this.subscribeSecret(secret);
+    }
+  }
+
+  public async subscribeSecret(secretB64: string): Promise<void> {
+    const existing = this.subscriptions.get(secretB64);
+    const current = await deriveBlindTopicAndKey(secretB64, 0);
+    const previous = await deriveBlindTopicAndKey(secretB64, -1);
+
+    if (existing) {
+      if (existing.currentTopic === current.topic && existing.previousTopic === previous.topic) {
+        return;
+      }
+      // Clean up stale topics
+      if (existing.previousTopic !== current.topic && existing.previousTopic !== previous.topic) {
+        this.topicIndex.delete(existing.previousTopic);
+        this.sendRaw({ op: 'unsub', topic: existing.previousTopic });
+      }
+      if (existing.currentTopic !== current.topic && existing.currentTopic !== previous.topic) {
+        this.topicIndex.delete(existing.currentTopic);
+        this.sendRaw({ op: 'unsub', topic: existing.currentTopic });
+      }
+    }
+
+    const sub: TopicSubscription = {
+      secretB64,
+      currentTopic: current.topic,
+      previousTopic: previous.topic,
+      currentKey: current.envelopeKey,
+      previousKey: previous.envelopeKey,
+    };
+
+    this.subscriptions.set(secretB64, sub);
+    this.topicIndex.set(current.topic, { secretB64, key: current.envelopeKey });
+    this.topicIndex.set(previous.topic, { secretB64, key: previous.envelopeKey });
+
+    this.sendRaw({ op: 'sub', topic: current.topic });
+    this.sendRaw({ op: 'sub', topic: previous.topic });
+  }
+
+  public unsubscribeSecret(secretB64: string): void {
+    const sub = this.subscriptions.get(secretB64);
+    if (!sub) return;
+    this.topicIndex.delete(sub.currentTopic);
+    this.topicIndex.delete(sub.previousTopic);
+    this.sendRaw({ op: 'unsub', topic: sub.currentTopic });
+    this.sendRaw({ op: 'unsub', topic: sub.previousTopic });
+    this.subscriptions.delete(secretB64);
+  }
+
+  public async publish(secretB64: string, payload: SignalingPayload): Promise<void> {
+    let sub = this.subscriptions.get(secretB64);
+    if (!sub) {
+      await this.subscribeSecret(secretB64);
+      sub = this.subscriptions.get(secretB64);
+    }
+    if (!sub) return;
+
+    const encrypted = await aesGcmEncryptJson(sub.currentKey, payload);
+    const envelope: BlindEnvelope = {
+      topic: sub.currentTopic,
+      nonce: encrypted.nonce,
+      ciphertext: encrypted.ciphertext,
+    };
+
+    this.markSeen(envelope);
+
+    // Send over WebSocket blind relay if connected
+    this.sendRaw({
+      op: 'pub',
+      topic: envelope.topic,
+      nonce: envelope.nonce,
+      ciphertext: envelope.ciphertext,
+    });
+
+    // Also emit over local BroadcastChannel for instant same-browser multi-device/tab testing
+    try {
+      this.localBus?.postMessage(envelope);
+    } catch {
+      // ignore
+    }
+  }
+
+  private markSeen(env: BlindEnvelope): boolean {
+    const key = `${env.topic.slice(0, 12)}:${env.nonce}`;
+    if (this.seenEnvelopeHashes.has(key)) return true;
+    this.seenEnvelopeHashes.add(key);
+    if (this.seenEnvelopeHashes.size > 400) {
+      const first = this.seenEnvelopeHashes.values().next().value;
+      if (first) this.seenEnvelopeHashes.delete(first);
+    }
+    return false;
+  }
+
+  private async handleIncomingEnvelope(envelope: BlindEnvelope): Promise<void> {
+    if (this.markSeen(envelope)) return;
+    const entry = this.topicIndex.get(envelope.topic);
+    if (!entry) return;
+
+    try {
+      const payload = await aesGcmDecryptJson<SignalingPayload>(entry.key, {
+        nonce: envelope.nonce,
+        ciphertext: envelope.ciphertext,
+      });
+      for (const handler of this.messageHandlers) {
+        handler(payload, entry.secretB64);
+      }
+    } catch {
+      // Envelope failed AES-GCM authentication — silently drop
+    }
+  }
+
+  private sendRaw(frame: Record<string, unknown>): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(frame));
+    }
+  }
+
+  public destroy(): void {
+    this.destroyed = true;
+    this.stopPingLoop();
+    if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
+    if (this.rotationTimer !== null) window.clearInterval(this.rotationTimer);
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+    if (this.localBus) {
+      this.localBus.close();
+      this.localBus = null;
+    }
+  }
+}
