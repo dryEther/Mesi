@@ -288,7 +288,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({
         <div className="lg:col-span-5 space-y-6 lg:pt-4">
           <div className="flex items-center gap-3">
             <img
-              src="/icons/icon.svg"
+              src={`${import.meta.env.BASE_URL}icons/icon.svg`}
               alt="MeshVault emblem"
               className="h-10 w-10 rounded-xl"
             />

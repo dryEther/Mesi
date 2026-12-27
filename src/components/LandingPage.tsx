@@ -14,7 +14,7 @@ interface LandingPageProps {
   onDevBypass: () => void;
 }
 
-const HERO_IMAGE_URL = '/src/assets/images/hero_meshvault_architecture_1798306177047.jpg';
+const HERO_IMAGE_URL = `${import.meta.env.BASE_URL}src/assets/images/hero_meshvault_architecture_1798306177047.jpg`;
 
 export const LandingPage: React.FC<LandingPageProps> = ({ onDevBypass }) => {
   const { isInstallable, isIOS, install } = usePWAInstall();

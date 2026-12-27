@@ -112,7 +112,11 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
       <div className="flex items-center justify-between gap-3 border-b border-[#1D232D] px-4 py-3.5 pt-safe">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
-            <img src="/icons/icon.svg" alt="MeshVault" className="h-6 w-6 rounded-md shrink-0" />
+            <img
+              src={`${import.meta.env.BASE_URL}icons/icon.svg`}
+              alt="MeshVault"
+              className="h-6 w-6 rounded-md shrink-0"
+            />
             <span className="font-display text-base font-bold tracking-tight text-[#F2F4F7] truncate">
               MeshVault
             </span>
