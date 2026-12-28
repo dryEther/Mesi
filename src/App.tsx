@@ -22,7 +22,7 @@ import {
   wipeLocalDatabase,
 } from './storage/db';
 import { MeshPeerManager } from './network/peerManager';
-import type { RelayConnectionState } from './network/signaling';
+import { normalizeRelayUrl, type RelayConnectionState } from './network/signaling';
 import { hasDevBypass, isStandalonePWA, usePWAInstall } from './hooks/usePWAInstall';
 import { usePWAUpdate } from './hooks/usePWAUpdate';
 import { LandingPage } from './components/LandingPage';
@@ -151,12 +151,13 @@ export default function App() {
       ]);
       if (cancelled) return;
 
-      setRelayUrl(savedRelay);
+      const normalizedRelay = normalizeRelayUrl(savedRelay);
+      setRelayUrl(normalizedRelay);
       setStrictPqCalls(savedStrictPq);
       setAutoApplyUpdates(savedAutoUpdate);
       await refreshLocalStore();
 
-      const manager = new MeshPeerManager(identity, localDevice, savedRelay, {
+      const manager = new MeshPeerManager(identity, localDevice, normalizedRelay, {
         onRelayState: (state) => setRelayState(state),
         onRosterUpdated: () => {
           void refreshLocalStore();
@@ -402,6 +403,7 @@ export default function App() {
           messages={activeMessages}
           activeTransfers={activeTransfers}
           strictPqCalls={strictPqCalls}
+          relayState={relayState}
           getSessionFingerprint={(devId) =>
             peerManagerRef.current?.getSessionFingerprintForDevice(devId) ?? null
           }
@@ -440,6 +442,9 @@ export default function App() {
           onToggleStrictPqCalls={(enabled) => {
             setStrictPqCalls(enabled);
             void setSetting('strictPqCalls', enabled);
+          }}
+          onRetryConnection={async () => {
+            await peerManagerRef.current?.forceReconnect();
           }}
           onPauseTransfer={(fileId) =>
             peerManagerRef.current?.fileEngine.pauseTransfer(fileId)
@@ -494,6 +499,7 @@ export default function App() {
         ownDevices={ownDevices}
         connectedDeviceIds={connectedDeviceIds}
         relayUrl={relayUrl}
+        relayState={relayState}
         strictPqCalls={strictPqCalls}
         autoApplyUpdates={autoApplyUpdates}
         updateAvailable={pwaUpdate.updateAvailable}
@@ -520,9 +526,10 @@ export default function App() {
           return JSON.stringify(payload);
         }}
         onUpdateRelayUrl={async (nextUrl) => {
-          setRelayUrl(nextUrl);
-          await setSetting('signalingUrl', nextUrl);
-          peerManagerRef.current?.signaling.setRelayUrl(nextUrl);
+          const normalized = normalizeRelayUrl(nextUrl);
+          setRelayUrl(normalized);
+          await setSetting('signalingUrl', normalized);
+          peerManagerRef.current?.signaling.setRelayUrl(normalized);
         }}
         onToggleStrictPqCalls={async (enabled) => {
           setStrictPqCalls(enabled);

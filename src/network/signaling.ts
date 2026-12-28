@@ -19,6 +19,22 @@ export type SignalingMessageHandler = (
 
 const LOCAL_BUS_NAME = 'meshvault-blind-bus-v1';
 
+/** Normalize user-entered relay URLs (e.g. convert https:// -> wss:// and trim trailing slash) */
+export function normalizeRelayUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (/^https:\/\//i.test(trimmed)) {
+    return `wss://${trimmed.slice('https://'.length)}`;
+  }
+  if (/^http:\/\//i.test(trimmed)) {
+    return `ws://${trimmed.slice('http://'.length)}`;
+  }
+  if (!/^wss?:\/\//i.test(trimmed) && /^[a-z0-9.-]+\.[a-z]{2,}(\/.*)?$/i.test(trimmed)) {
+    return `wss://${trimmed}`;
+  }
+  return trimmed;
+}
+
 /**
  * Blind Rotating-Hash Signaling Client
  *
@@ -45,7 +61,7 @@ export class BlindSignalingClient {
   private seenEnvelopeHashes = new Set<string>();
 
   constructor(relayUrl: string) {
-    this.relayUrl = relayUrl;
+    this.relayUrl = normalizeRelayUrl(relayUrl);
     this.setupLocalBus();
     this.startRotationLoop();
   }
@@ -155,9 +171,21 @@ export class BlindSignalingClient {
     }
   }
 
+  public ensureConnected(): void {
+    if (this.destroyed) return;
+    if (!this.ws || (this.ws.readyState !== WebSocket.OPEN && this.ws.readyState !== WebSocket.CONNECTING)) {
+      this.reconnectAttempt = 0;
+      this.connect();
+    }
+  }
+
   public setRelayUrl(nextUrl: string): void {
-    if (nextUrl.trim() === this.relayUrl.trim()) return;
-    this.relayUrl = nextUrl.trim();
+    const normalized = normalizeRelayUrl(nextUrl);
+    if (normalized === this.relayUrl) {
+      this.ensureConnected();
+      return;
+    }
+    this.relayUrl = normalized;
     this.reconnectAttempt = 0;
     if (this.ws) {
       try {
@@ -216,6 +244,9 @@ export class BlindSignalingClient {
 
     if (existing) {
       if (existing.currentTopic === current.topic && existing.previousTopic === previous.topic) {
+        // Re-assert subscriptions when socket is open (idempotent on relay)
+        this.sendRaw({ op: 'sub', topic: current.topic });
+        this.sendRaw({ op: 'sub', topic: previous.topic });
         return;
       }
       // Clean up stale topics

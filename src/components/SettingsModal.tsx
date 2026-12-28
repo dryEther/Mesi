@@ -22,6 +22,7 @@ import type {
 } from '../types/protocol';
 import { DEFAULT_RELAY_URL, exportEncryptedVaultSnapshot } from '../storage/db';
 import { triggerBlobDownload } from '../network/fileTransfer';
+import { normalizeRelayUrl, type RelayConnectionState } from '../network/signaling';
 import type { UpdateCheckStatus } from '../hooks/usePWAUpdate';
 import { QrDisplayCard, QrScannerPanel } from './QrCodeTools';
 
@@ -35,6 +36,7 @@ interface SettingsModalProps {
   ownDevices: DeviceRecord[];
   connectedDeviceIds: string[];
   relayUrl: string;
+  relayState: RelayConnectionState;
   strictPqCalls: boolean;
   autoApplyUpdates: boolean;
   updateAvailable: boolean;
@@ -61,6 +63,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   ownDevices,
   connectedDeviceIds,
   relayUrl,
+  relayState,
   strictPqCalls,
   autoApplyUpdates,
   updateAvailable,
@@ -98,6 +101,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }, [open, initialTab, relayUrl]);
 
   useEffect(() => {
+    // Regenerate invite/link QR payloads whenever the configured relay URL changes
+    setContactInviteJson('');
+    setDeviceLinkJson('');
+  }, [relayUrl]);
+
+  useEffect(() => {
     if (!open) return;
     if (tab === 'contact' && contactMode === 'share' && !contactInviteJson) {
       void onGenerateContactInvite().then(setContactInviteJson);
@@ -115,14 +124,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setError(null);
     setFeedback(null);
     try {
-      const parsed = JSON.parse(raw) as AnyContactInvitePayload;
+      const cleaned = raw.trim();
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(cleaned) as Record<string, unknown>;
+      } catch {
+        throw new Error('Could not read QR data. Make sure you are scanning a MeshVault Contact Invite QR.');
+      }
+
+      if (parsed.k === 'dl' || parsed.kind === 'device_link') {
+        throw new Error(
+          'That is a "Link My Device" QR, not a Contact Invite. Ask your contact to open Settings → Add Contact → Share My Invite QR.'
+        );
+      }
+
       const isCompact = parsed.v === 2 && parsed.k === 'ci';
       const isLegacy = parsed.v === 1 && parsed.kind === 'contact_invite';
       if (!isCompact && !isLegacy) {
-        throw new Error('Invalid MeshVault Contact Invite QR payload.');
+        if (typeof parsed.v === 'number' && parsed.v > 2) {
+          throw new Error(
+            'This QR was created by a newer version of MeshVault. Update the app in Settings → Vault Data → Check for Updates.'
+          );
+        }
+        throw new Error(
+          'Invalid MeshVault Contact Invite QR payload. Make sure both devices are updated to the latest version and sharing a Contact Invite QR.'
+        );
       }
-      const addedName = await onImportContactInvite(parsed);
-      setFeedback(`Added "${addedName}" and subscribed to blind rendezvous topic.`);
+      const addedName = await onImportContactInvite(parsed as unknown as AnyContactInvitePayload);
+      setFeedback(`Paired with "${addedName}" and synced blind rendezvous topic.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to parse invite payload.');
     }
@@ -131,8 +160,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleSaveRelay = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    await onUpdateRelayUrl(relayDraft.trim());
-    setFeedback('Signaling relay updated and reconnecting.');
+    const normalized = normalizeRelayUrl(relayDraft);
+    setRelayDraft(normalized);
+    await onUpdateRelayUrl(normalized);
+    setFeedback(
+      normalized
+        ? `Saved relay (${normalized}) and connecting...`
+        : 'Cleared relay URL. Cross-device discovery requires a wss:// relay.'
+    );
   };
 
   const handleExportBackup = async () => {
@@ -239,6 +274,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               {contactMode === 'share' ? (
                 <div className="space-y-4">
+                  {relayState !== 'connected' && (
+                    <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+                      <span>
+                        Relay is not connected on this device. Connect your Cloudflare Worker relay
+                        first so your QR embeds the working relay URL.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setTab('network')}
+                        className="font-semibold text-[#E2A43B] underline whitespace-nowrap shrink-0"
+                      >
+                        Set Relay
+                      </button>
+                    </div>
+                  )}
                   <div className="flex items-center justify-between">
                     <p className="text-xs text-[#94A0B2]">
                       One-time out-of-band pairing bundle with a fresh blind rendezvous secret.
@@ -349,20 +399,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {tab === 'network' && (
             <div className="space-y-6">
               <form onSubmit={handleSaveRelay} className="space-y-3">
-                <label className="block text-sm font-semibold text-[#F2F4F7]">
-                  Stateless Blind Signaling Relay URL
-                </label>
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label className="block text-sm font-semibold text-[#F2F4F7]">
+                    Stateless Blind Signaling Relay URL
+                  </label>
+                  <span
+                    className={`text-xs font-medium ${
+                      relayState === 'connected'
+                        ? 'text-emerald-400'
+                        : relayState === 'connecting'
+                        ? 'text-[#E2A43B]'
+                        : 'text-rose-400'
+                    }`}
+                  >
+                    {relayState === 'connected'
+                      ? 'Connected'
+                      : relayState === 'connecting'
+                      ? 'Connecting...'
+                      : 'Not connected (same-device only)'}
+                  </span>
+                </div>
                 <p className="text-xs text-[#94A0B2] leading-relaxed">
-                  Only receives hourly SHA-256 blind topic hashes and AES-256-GCM encrypted
-                  SDP/ICE packets. Once WebRTC connects over Tailscale or LAN, the relay is no
-                  longer used for that session.
+                  Paste your Cloudflare Worker URL (e.g.{' '}
+                  <span className="font-mono text-[#CBD5E1]">wss://mesi-relay.yourname.workers.dev</span>
+                  ). Both devices must be connected to the same relay to discover each other.{' '}
+                  <span className="text-[#CBD5E1]">https://</span> links are converted to{' '}
+                  <span className="font-mono text-[#CBD5E1]">wss://</span> automatically.
                 </p>
                 <div className="flex flex-col gap-2 sm:flex-row">
                   <input
                     type="text"
                     value={relayDraft}
                     onChange={(e) => setRelayDraft(e.target.value)}
-                    placeholder={DEFAULT_RELAY_URL}
+                    placeholder="wss://mesi-relay.<subdomain>.workers.dev"
                     className="flex-1 rounded-xl border border-[#232A35] bg-[#090B0E] px-4 py-2.5 font-mono text-xs text-[#F2F4F7] focus:border-[#E2A43B] focus:outline-none"
                   />
                   <button
@@ -372,6 +441,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     Save Relay
                   </button>
                 </div>
+                {relayUrl === DEFAULT_RELAY_URL && relayState !== 'connected' && (
+                  <p className="text-xs text-amber-300/90">
+                    Currently set to the default placeholder URL. Enter your own deployed Cloudflare
+                    Worker URL on both devices so they can connect over the internet.
+                  </p>
+                )}
               </form>
 
               <div className="flex items-start justify-between gap-4 rounded-xl border border-[#232A35] bg-[#0C0F14] p-4">

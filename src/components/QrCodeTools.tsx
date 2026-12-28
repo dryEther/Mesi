@@ -108,6 +108,7 @@ export const QrScannerPanel: React.FC<QrScannerPanelProps> = ({
   const reactId = useId().replace(/:/g, '');
   const containerId = `mv-qr-reader-${reactId}`;
   const scannerRef = useRef<Html5Qrcode | null>(null);
+  const decodedGuardRef = useRef(false);
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [manualInput, setManualInput] = useState('');
@@ -136,6 +137,7 @@ export const QrScannerPanel: React.FC<QrScannerPanelProps> = ({
 
   const startCamera = async () => {
     setCameraError(null);
+    decodedGuardRef.current = false;
     try {
       const scanner = new Html5Qrcode(containerId);
       scannerRef.current = scanner;
@@ -144,8 +146,10 @@ export const QrScannerPanel: React.FC<QrScannerPanelProps> = ({
         { facingMode: 'environment' },
         { fps: 10, qrbox: { width: 220, height: 220 } },
         (decodedText) => {
+          if (decodedGuardRef.current) return;
+          decodedGuardRef.current = true;
           void stopCamera();
-          onResult(decodedText);
+          onResult(decodedText.trim());
         },
         () => {
           // Ignore per-frame decode misses

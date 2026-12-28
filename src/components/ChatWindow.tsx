@@ -11,6 +11,7 @@ import {
   Pause,
   Phone,
   Play,
+  RefreshCw,
   Send,
   Shield,
   Smartphone,
@@ -27,6 +28,7 @@ import type {
 } from '../types/protocol';
 import { loadDecryptedFile } from '../storage/db';
 import { triggerBlobDownload } from '../network/fileTransfer';
+import type { RelayConnectionState } from '../network/signaling';
 
 interface ChatWindowProps {
   identity: UserIdentitySecrets;
@@ -37,6 +39,7 @@ interface ChatWindowProps {
   messages: DecryptedMessage[];
   activeTransfers: ActiveFileTransfer[];
   strictPqCalls: boolean;
+  relayState: RelayConnectionState;
   getSessionFingerprint: (deviceId: string) => string | null;
   isDirectMesh: (deviceId: string) => boolean;
   onBack: () => void;
@@ -44,6 +47,7 @@ interface ChatWindowProps {
   onSendFiles: (files: FileList | File[]) => Promise<void>;
   onStartCall: (mediaType: 'audio' | 'video') => Promise<void>;
   onToggleStrictPqCalls: (enabled: boolean) => void;
+  onRetryConnection: () => Promise<void>;
   onPauseTransfer: (fileId: string) => void;
   onResumeTransfer: (fileId: string) => void;
   onCancelTransfer: (fileId: string) => void;
@@ -153,6 +157,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   messages,
   activeTransfers,
   strictPqCalls,
+  relayState,
   getSessionFingerprint,
   isDirectMesh,
   onBack,
@@ -160,6 +165,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   onSendFiles,
   onStartCall,
   onToggleStrictPqCalls,
+  onRetryConnection,
   onPauseTransfer,
   onResumeTransfer,
   onCancelTransfer,
@@ -167,6 +173,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 }) => {
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [inspectedDevice, setInspectedDevice] = useState<DeviceRecord | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -314,6 +321,33 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                         contactDevices.length === 1 ? 'device' : 'devices'
                       }`}
                 </span>
+                {!isSelfChat && onlineDevices.length === 0 && (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={reconnecting}
+                      onClick={() => {
+                        setReconnecting(true);
+                        void onRetryConnection().finally(() => {
+                          window.setTimeout(() => setReconnecting(false), 1200);
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-[#E2A43B] hover:text-[#F0B85A] disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${reconnecting ? 'animate-spin' : ''}`} />
+                      <span>{reconnecting ? 'Pinging...' : 'Reconnect'}</span>
+                    </button>
+                    {relayState !== 'connected' && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenSettings('network')}
+                        className="text-xs font-medium text-amber-300 underline hover:text-amber-200 whitespace-nowrap"
+                      >
+                        Connect Relay
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Clickable Interactive Device Selector Controls */}

@@ -10,7 +10,7 @@
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (request.headers.get('Upgrade') !== 'websocket') {
+    if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
       return new Response(
         JSON.stringify({ service: 'meshvault-blind-relay', status: 'ready' }),
         { headers: { 'content-type': 'application/json', 'access-control-allow-origin': '*' } }

@@ -57,6 +57,8 @@ export interface UserRecord {
   /** Full 256-bit SHA-256(ed25519_pub || mlDsa65_pub) commitment pinned from compact QR */
   expectedKeyHash?: string;
   rendezvousSecret: string; // base64 32-byte shared secret for blind topic hashing
+  /** Additional shared rendezvous secrets (e.g. when both peers scan each other's QR codes) */
+  extraRendezvousSecrets?: string[];
   safetyNumber: string; // 12-group human-verifiable fingerprint
   verified?: boolean;
 }
@@ -205,6 +207,7 @@ export type SignalingPayload =
       mlKem768Pub: string;
       sdp: RTCSessionDescriptionInit;
       deviceCert: DevicePublicKeyBundle;
+      userPublicKeys?: UserPublicKeyBundle;
     }
   | {
       type: 'pq_answer';
@@ -216,6 +219,7 @@ export type SignalingPayload =
       mlKem768Ciphertext: string;
       sdp: RTCSessionDescriptionInit;
       deviceCert: DevicePublicKeyBundle;
+      userPublicKeys?: UserPublicKeyBundle;
     }
   | {
       type: 'ice_candidate';

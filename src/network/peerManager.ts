@@ -11,6 +11,7 @@ import type {
   LocalDeviceSecrets,
   SignalingPayload,
   UserIdentitySecrets,
+  UserPublicKeyBundle,
   UserRecord,
 } from '../types/protocol';
 import {
@@ -36,6 +37,7 @@ import {
   DEFAULT_RELAY_URL,
   getAllDevices,
   getAllUsers,
+  getSetting,
   saveEncryptedFile,
   saveEncryptedMessage,
   setDeviceOnlineState,
@@ -44,8 +46,15 @@ import {
   upsertDevice,
   upsertUser,
 } from '../storage/db';
-import { BlindSignalingClient, type RelayConnectionState } from './signaling';
+import {
+  BlindSignalingClient,
+  normalizeRelayUrl,
+  type RelayConnectionState,
+} from './signaling';
 import { ChunkedFileTransferEngine } from './fileTransfer';
+
+const PENDING_INVITE_SECRETS_KEY = 'pendingInviteSecrets';
+const MAX_PENDING_INVITE_SECRETS = 20;
 
 interface PeerConnectionEntry {
   peerUserId: string;
@@ -60,6 +69,7 @@ interface PeerConnectionEntry {
   keys: HybridSessionKeys | null;
   isDirectMesh: boolean;
   connected: boolean;
+  createdAt: number;
   pendingIce: RTCIceCandidateInit[];
 }
 
@@ -106,6 +116,7 @@ const RTC_CONFIG: RTCConfiguration = {
     // Lightweight public STUN fallback; direct Tailscale/LAN host candidates are prioritized first
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ],
   iceCandidatePoolSize: 4,
 };
@@ -133,6 +144,8 @@ export class MeshPeerManager {
   private peers = new Map<string, PeerConnectionEntry>(); // keyed by peerDeviceId
   private presenceTimer: number | null = null;
   private pendingLinkToken: { token: string; challenge: string; expiresAt: number } | null = null;
+  private handleOnlineEvent: (() => void) | null = null;
+  private handleVisibilityEvent: (() => void) | null = null;
 
   // Voice / Video Call state
   private callState: CallState = { phase: 'idle' };
@@ -154,7 +167,13 @@ export class MeshPeerManager {
     this.events = events;
 
     this.signaling = new BlindSignalingClient(relayUrl);
-    this.signaling.onStateChange((state) => this.events.onRelayState?.(state));
+    this.signaling.onStateChange((state) => {
+      this.events.onRelayState?.(state);
+      // Immediately subscribe & announce presence whenever WebSocket finishes connecting/reconnecting
+      if (state === 'connected') {
+        void this.subscribeAllTopics().then(() => this.broadcastPresence());
+      }
+    });
     this.signaling.onMessage((payload, secret) => {
       void this.handleSignalingPayload(payload, secret);
     });
@@ -168,31 +187,68 @@ export class MeshPeerManager {
   }
 
   public async start(): Promise<void> {
-    this.signaling.connect();
     await this.subscribeAllTopics();
+    this.signaling.connect();
     await this.broadcastPresence();
 
     this.presenceTimer = window.setInterval(() => {
       void this.broadcastPresence();
-    }, 18_000);
+    }, 10_000);
+
+    this.handleOnlineEvent = () => {
+      this.signaling.ensureConnected();
+      void this.broadcastPresence();
+    };
+    this.handleVisibilityEvent = () => {
+      if (document.visibilityState === 'visible') {
+        this.signaling.ensureConnected();
+        void this.subscribeAllTopics().then(() => this.broadcastPresence());
+      }
+    };
+    window.addEventListener('online', this.handleOnlineEvent);
+    document.addEventListener('visibilitychange', this.handleVisibilityEvent);
+  }
+
+  private async getPendingInviteSecrets(): Promise<string[]> {
+    const saved = await getSetting<string[]>(PENDING_INVITE_SECRETS_KEY, []);
+    return Array.isArray(saved) ? saved.filter((s) => typeof s === 'string' && s.length > 0) : [];
+  }
+
+  private async savePendingInviteSecret(secret: string): Promise<void> {
+    const existing = await this.getPendingInviteSecrets();
+    const next = [secret, ...existing.filter((s) => s !== secret)].slice(0, MAX_PENDING_INVITE_SECRETS);
+    await setSetting(PENDING_INVITE_SECRETS_KEY, next);
+  }
+
+  private async collectAllRendezvousSecrets(): Promise<Set<string>> {
+    const [users, pendingSecrets] = await Promise.all([
+      getAllUsers(),
+      this.getPendingInviteSecrets(),
+    ]);
+    const secrets = new Set<string>([this.identity.networkSecret]);
+    for (const u of users) {
+      if (u.rendezvousSecret) secrets.add(u.rendezvousSecret);
+      if (Array.isArray(u.extraRendezvousSecrets)) {
+        for (const extra of u.extraRendezvousSecrets) {
+          if (extra) secrets.add(extra);
+        }
+      }
+    }
+    for (const pending of pendingSecrets) {
+      secrets.add(pending);
+    }
+    return secrets;
   }
 
   public async subscribeAllTopics(): Promise<void> {
-    await this.signaling.subscribeSecret(this.identity.networkSecret);
-    const users = await getAllUsers();
-    for (const u of users) {
-      if (u.rendezvousSecret) {
-        await this.signaling.subscribeSecret(u.rendezvousSecret);
-      }
+    const secrets = await this.collectAllRendezvousSecrets();
+    for (const secret of secrets) {
+      await this.signaling.subscribeSecret(secret);
     }
   }
 
   public async broadcastPresence(): Promise<void> {
-    const users = await getAllUsers();
-    const secrets = new Set<string>([this.identity.networkSecret]);
-    for (const u of users) {
-      if (u.rendezvousSecret) secrets.add(u.rendezvousSecret);
-    }
+    const secrets = await this.collectAllRendezvousSecrets();
 
     const hello: SignalingPayload = {
       type: 'presence_hello',
@@ -210,6 +266,24 @@ export class MeshPeerManager {
     for (const secret of secrets) {
       await this.signaling.publish(secret, hello);
     }
+  }
+
+  /** Reset any stalled unconnected peers, ensure relay connection, and immediately ping peers */
+  public async forceReconnect(): Promise<void> {
+    for (const [devId, entry] of this.peers.entries()) {
+      if (!entry.connected || entry.chatChannel?.readyState !== 'open') {
+        try {
+          entry.pc.close();
+        } catch {
+          // ignore
+        }
+        this.peers.delete(devId);
+      }
+    }
+    this.signaling.ensureConnected();
+    await this.subscribeAllTopics();
+    await this.broadcastPresence();
+    this.events.onRosterUpdated?.();
   }
 
   public getConnectedDeviceIds(): string[] {
@@ -277,6 +351,8 @@ export class MeshPeerManager {
 
   public async createContactInviteQR(): Promise<CompactContactInviteQR> {
     const rendezvousSecret = toBase64(randomBytes(32));
+    // Persist pending secret so reloading/backgrounding before contact scans never breaks pairing
+    await this.savePendingInviteSecret(rendezvousSecret);
     // Subscribe immediately so when the friend scans this QR, we hear their presence_hello right away!
     await this.signaling.subscribeSecret(rendezvousSecret);
 
@@ -302,47 +378,76 @@ export class MeshPeerManager {
     const userId = invite.v === 2 ? invite.u : invite.userId;
     const displayName = invite.v === 2 ? invite.n : invite.displayName;
     const rendezvousSecret = invite.v === 2 ? invite.s : invite.rendezvousSecret;
-    const inviteRelay = invite.v === 2 ? invite.r : invite.relayUrl;
+    const rawInviteRelay = invite.v === 2 ? invite.r : invite.relayUrl;
+    const inviteRelay = rawInviteRelay ? normalizeRelayUrl(rawInviteRelay) : '';
 
     if (userId === this.identity.userId) {
       throw new Error('This invite belongs to your own identity. Use "Link My Device" instead.');
     }
 
-    // Auto-adopt the inviter's relay URL if we haven't configured a custom one yet
-    if (inviteRelay && this.signaling.getRelayUrl() === DEFAULT_RELAY_URL) {
+    // Auto-adopt the inviter's custom relay URL if we are on default/empty relay or not connected
+    const currentRelay = this.signaling.getRelayUrl();
+    if (
+      inviteRelay &&
+      inviteRelay !== DEFAULT_RELAY_URL &&
+      (!currentRelay ||
+        currentRelay === DEFAULT_RELAY_URL ||
+        this.signaling.getState() !== 'connected')
+    ) {
       this.signaling.setRelayUrl(inviteRelay);
       await setSetting('signalingUrl', inviteRelay);
     }
 
-    const publicKeys =
-      invite.v === 2
-        ? { ed25519PublicKey: invite.e, mlDsa65PublicKey: '' }
-        : invite.userPublicKeys;
+    const existingUsers = await getAllUsers();
+    const existing = existingUsers.find((u) => u.userId === userId);
 
     const expectedKeyHash =
       invite.v === 2
         ? invite.h
         : await computeUserPublicKeyHash(invite.userPublicKeys);
 
-    const safetyNumber =
-      invite.v === 2
-        ? `PINNED ${invite.h.slice(0, 12).toUpperCase()}`
-        : await computeSafetyNumber(
-            {
-              ed25519PublicKey: this.identity.ed25519PublicKey,
-              mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
-            },
-            invite.userPublicKeys
-          );
+    // Preserve already-verified full ML-DSA-65 keys if re-scanning a compact v2 QR for the same key hash
+    const keepExistingKeys =
+      invite.v === 2 &&
+      existing &&
+      existing.publicKeys.mlDsa65PublicKey &&
+      (!existing.expectedKeyHash || existing.expectedKeyHash === expectedKeyHash);
+
+    const publicKeys = keepExistingKeys
+      ? existing.publicKeys
+      : invite.v === 2
+      ? { ed25519PublicKey: invite.e, mlDsa65PublicKey: '' }
+      : invite.userPublicKeys;
+
+    const safetyNumber = keepExistingKeys
+      ? existing.safetyNumber
+      : invite.v === 2
+      ? `PINNED ${invite.h.slice(0, 12).toUpperCase()}`
+      : await computeSafetyNumber(
+          {
+            ed25519PublicKey: this.identity.ed25519PublicKey,
+            mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
+          },
+          invite.userPublicKeys
+        );
+
+    // Merge rendezvous secrets so mutual QR scanning never drops the other peer's topic
+    const extraSet = new Set<string>(existing?.extraRendezvousSecrets ?? []);
+    if (existing?.rendezvousSecret && existing.rendezvousSecret !== rendezvousSecret) {
+      extraSet.add(existing.rendezvousSecret);
+    }
+    extraSet.delete(rendezvousSecret);
+    const extraRendezvousSecrets = Array.from(extraSet);
 
     const contact: UserRecord = {
       userId,
       displayName,
       isSelf: false,
-      addedAt: Date.now(),
+      addedAt: existing?.addedAt ?? Date.now(),
       publicKeys,
       expectedKeyHash,
       rendezvousSecret,
+      extraRendezvousSecrets,
       safetyNumber,
       verified: true,
     };
@@ -375,6 +480,9 @@ export class MeshPeerManager {
     }
 
     await this.signaling.subscribeSecret(rendezvousSecret);
+    for (const extra of extraRendezvousSecrets) {
+      await this.signaling.subscribeSecret(extra);
+    }
     await this.broadcastPresence();
     await this.syncRosterToOwnDevices();
     this.events.onRosterUpdated?.();
@@ -406,52 +514,14 @@ export class MeshPeerManager {
       const certValid = await verifyDeviceCertificate(payload.deviceCert, payload.userPublicKeys);
       if (!certValid) return;
 
-      const receivedKeyHash = await computeUserPublicKeyHash(payload.userPublicKeys);
-
-      // Ensure contact exists locally or upgrade a compact-QR pinned contact with verified full ML-DSA-65 keys
-      const users = await getAllUsers();
-      let knownUser = users.find((u) => u.userId === payload.fromUserId);
-      if (knownUser && knownUser.expectedKeyHash && knownUser.expectedKeyHash !== receivedKeyHash) {
-        // Key hash does not match out-of-band QR commitment — drop potential MITM
-        return;
-      }
-
-      if (knownUser && !knownUser.publicKeys.mlDsa65PublicKey) {
-        const safetyNumber = await computeSafetyNumber(
-          {
-            ed25519PublicKey: this.identity.ed25519PublicKey,
-            mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
-          },
-          payload.userPublicKeys
-        );
-        knownUser = {
-          ...knownUser,
-          publicKeys: payload.userPublicKeys,
-          safetyNumber,
-          verified: true,
-        };
-        await upsertUser(knownUser);
-      } else if (!knownUser && payload.fromUserId !== this.identity.userId) {
-        const safetyNumber = await computeSafetyNumber(
-          {
-            ed25519PublicKey: this.identity.ed25519PublicKey,
-            mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
-          },
-          payload.userPublicKeys
-        );
-        knownUser = {
-          userId: payload.fromUserId,
-          displayName: payload.displayName,
-          isSelf: false,
-          addedAt: Date.now(),
-          publicKeys: payload.userPublicKeys,
-          expectedKeyHash: receivedKeyHash,
-          rendezvousSecret: secretB64,
-          safetyNumber,
-          verified: true,
-        };
-        await upsertUser(knownUser);
-      }
+      const resolvedUser = await this.resolveAndUpgradePeerUser(
+        payload.fromUserId,
+        payload.displayName,
+        payload.userPublicKeys,
+        secretB64,
+        true
+      );
+      if (!resolvedUser && payload.fromUserId !== this.identity.userId) return;
 
       await upsertDevice({
         deviceId: payload.fromDeviceId,
@@ -466,11 +536,17 @@ export class MeshPeerManager {
 
       // Deterministic glare avoidance: lexicographically smaller deviceId initiates the PQ offer
       const existing = this.peers.get(payload.fromDeviceId);
+      const isStaleAttempt =
+        existing &&
+        (!existing.connected || existing.chatChannel?.readyState !== 'open') &&
+        Date.now() - existing.createdAt > 12_000;
       const needsConnection =
         !existing ||
         existing.pc.connectionState === 'failed' ||
         existing.pc.connectionState === 'closed' ||
-        existing.pc.connectionState === 'disconnected';
+        existing.pc.connectionState === 'disconnected' ||
+        existing.pc.iceConnectionState === 'failed' ||
+        Boolean(isStaleAttempt);
 
       if (needsConnection) {
         if (this.localDevice.deviceId < payload.fromDeviceId) {
@@ -575,6 +651,95 @@ export class MeshPeerManager {
     this.events.onRosterUpdated?.();
   }
 
+  /**
+   * Look up a peer UserRecord, verify any out-of-band compact QR key commitment,
+   * upgrade empty ML-DSA-65 keys when full userPublicKeys arrive, and persist any
+   * newly discovered rendezvous secret so mutual QR scans stay permanently linked.
+   */
+  private async resolveAndUpgradePeerUser(
+    fromUserId: string,
+    displayName: string | undefined,
+    incomingPublicKeys: UserPublicKeyBundle | undefined,
+    secretB64: string,
+    allowCreateIfMissing: boolean
+  ): Promise<UserRecord | null> {
+    const users = await getAllUsers();
+    let knownUser = users.find((u) => u.userId === fromUserId);
+
+    if (fromUserId === this.identity.userId) {
+      return knownUser ?? null;
+    }
+
+    if (incomingPublicKeys && incomingPublicKeys.mlDsa65PublicKey) {
+      const receivedKeyHash = await computeUserPublicKeyHash(incomingPublicKeys);
+      if (knownUser && knownUser.expectedKeyHash && knownUser.expectedKeyHash !== receivedKeyHash) {
+        // Key hash does not match out-of-band QR commitment — drop potential MITM
+        return null;
+      }
+
+      if (knownUser) {
+        let changed = false;
+        let updated = { ...knownUser };
+        if (!updated.publicKeys.mlDsa65PublicKey) {
+          const safetyNumber = await computeSafetyNumber(
+            {
+              ed25519PublicKey: this.identity.ed25519PublicKey,
+              mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
+            },
+            incomingPublicKeys
+          );
+          updated = {
+            ...updated,
+            publicKeys: incomingPublicKeys,
+            expectedKeyHash: updated.expectedKeyHash ?? receivedKeyHash,
+            safetyNumber,
+            verified: true,
+          };
+          changed = true;
+        }
+        // Permanently remember secretB64 if peer reached us on an alternate/pending secret
+        if (
+          secretB64 &&
+          updated.rendezvousSecret !== secretB64 &&
+          !(updated.extraRendezvousSecrets ?? []).includes(secretB64)
+        ) {
+          updated = {
+            ...updated,
+            extraRendezvousSecrets: [...(updated.extraRendezvousSecrets ?? []), secretB64],
+          };
+          changed = true;
+        }
+        if (changed) {
+          knownUser = updated;
+          await upsertUser(knownUser);
+        }
+      } else if (allowCreateIfMissing) {
+        const safetyNumber = await computeSafetyNumber(
+          {
+            ed25519PublicKey: this.identity.ed25519PublicKey,
+            mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
+          },
+          incomingPublicKeys
+        );
+        knownUser = {
+          userId: fromUserId,
+          displayName: displayName || fromUserId.slice(0, 12),
+          isSelf: false,
+          addedAt: Date.now(),
+          publicKeys: incomingPublicKeys,
+          expectedKeyHash: receivedKeyHash,
+          rendezvousSecret: secretB64,
+          extraRendezvousSecrets: [],
+          safetyNumber,
+          verified: true,
+        };
+        await upsertUser(knownUser);
+      }
+    }
+
+    return knownUser ?? null;
+  }
+
   private createPeerEntry(
     peerUserId: string,
     cert: DevicePublicKeyBundle,
@@ -603,6 +768,7 @@ export class MeshPeerManager {
       keys: null,
       isDirectMesh: false,
       connected: false,
+      createdAt: Date.now(),
       pendingIce: [],
     };
 
@@ -630,18 +796,30 @@ export class MeshPeerManager {
       }
     };
 
-    pc.onconnectionstatechange = () => {
+    const handleStateTransition = () => {
       const state = pc.connectionState;
-      if (state === 'connected') {
-        entry.connected = true;
-        void setDeviceOnlineState(cert.deviceId, true);
-        this.events.onRosterUpdated?.();
-      } else if (state === 'disconnected' || state === 'failed' || state === 'closed') {
+      const iceState = pc.iceConnectionState;
+      if (state === 'connected' || iceState === 'connected' || iceState === 'completed') {
+        if (entry.chatChannel?.readyState === 'open') {
+          entry.connected = true;
+          void setDeviceOnlineState(cert.deviceId, true);
+          this.events.onRosterUpdated?.();
+        }
+      } else if (
+        state === 'disconnected' ||
+        state === 'failed' ||
+        state === 'closed' ||
+        iceState === 'failed' ||
+        iceState === 'closed'
+      ) {
         entry.connected = false;
         void setDeviceOnlineState(cert.deviceId, false);
         this.events.onRosterUpdated?.();
       }
     };
+
+    pc.onconnectionstatechange = handleStateTransition;
+    pc.oniceconnectionstatechange = handleStateTransition;
 
     this.peers.set(cert.deviceId, entry);
     return entry;
@@ -705,6 +883,10 @@ export class MeshPeerManager {
       mlKem768Pub: hs.mlKem768PublicKey,
       sdp: offer,
       deviceCert: this.localDevice.cert,
+      userPublicKeys: {
+        ed25519PublicKey: this.identity.ed25519PublicKey,
+        mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
+      },
     });
   }
 
@@ -712,12 +894,27 @@ export class MeshPeerManager {
     offer: Extract<SignalingPayload, { type: 'pq_offer' }>,
     secretB64: string
   ): Promise<void> {
-    const users = await getAllUsers();
-    const peerUser = users.find((u) => u.userId === offer.fromUserId);
-    if (!peerUser) return;
+    const peerUser = await this.resolveAndUpgradePeerUser(
+      offer.fromUserId,
+      undefined,
+      offer.userPublicKeys,
+      secretB64,
+      true
+    );
+    if (!peerUser || !peerUser.publicKeys.mlDsa65PublicKey) return;
 
     const certValid = await verifyDeviceCertificate(offer.deviceCert, peerUser.publicKeys);
     if (!certValid) return;
+
+    await upsertDevice({
+      deviceId: offer.deviceCert.deviceId,
+      userId: offer.fromUserId,
+      label: offer.deviceCert.label,
+      os: offer.deviceCert.os,
+      lastSeen: Date.now(),
+      isOnline: true,
+      publicKeyBundle: offer.deviceCert,
+    });
 
     const entry = this.createPeerEntry(offer.fromUserId, offer.deviceCert, secretB64);
     entry.pc.ondatachannel = (event) => {
@@ -752,6 +949,10 @@ export class MeshPeerManager {
       mlKem768Ciphertext,
       sdp: answer,
       deviceCert: this.localDevice.cert,
+      userPublicKeys: {
+        ed25519PublicKey: this.identity.ed25519PublicKey,
+        mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
+      },
     });
   }
 
@@ -761,9 +962,14 @@ export class MeshPeerManager {
     const entry = this.peers.get(answer.fromDeviceId);
     if (!entry || !entry.handshakeState) return;
 
-    const users = await getAllUsers();
-    const peerUser = users.find((u) => u.userId === answer.fromUserId);
-    if (!peerUser) return;
+    const peerUser = await this.resolveAndUpgradePeerUser(
+      answer.fromUserId,
+      undefined,
+      answer.userPublicKeys,
+      entry.secretB64,
+      false
+    );
+    if (!peerUser || !peerUser.publicKeys.mlDsa65PublicKey) return;
 
     const certValid = await verifyDeviceCertificate(answer.deviceCert, peerUser.publicKeys);
     if (!certValid) return;
@@ -1087,6 +1293,9 @@ export class MeshPeerManager {
             if (!contact.isSelf) {
               await upsertUser(contact);
               await this.signaling.subscribeSecret(contact.rendezvousSecret);
+              for (const extra of contact.extraRendezvousSecrets ?? []) {
+                await this.signaling.subscribeSecret(extra);
+              }
             }
           }
         }
@@ -1563,6 +1772,14 @@ export class MeshPeerManager {
 
   public destroy(): void {
     if (this.presenceTimer !== null) window.clearInterval(this.presenceTimer);
+    if (this.handleOnlineEvent) {
+      window.removeEventListener('online', this.handleOnlineEvent);
+      this.handleOnlineEvent = null;
+    }
+    if (this.handleVisibilityEvent) {
+      document.removeEventListener('visibilitychange', this.handleVisibilityEvent);
+      this.handleVisibilityEvent = null;
+    }
     this.cleanupCallResources();
     for (const entry of this.peers.values()) {
       try {

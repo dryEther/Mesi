@@ -301,14 +301,24 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
       </div>
 
       {/* Minimal Signaling & Device Footer */}
-      <div className="flex items-center justify-between gap-3 border-t border-[#1D232D] px-4 py-3 text-xs text-[#6B778C] pb-safe">
-        <span className="truncate">
+      <div className="flex items-center justify-between gap-3 border-t border-[#1D232D] px-4 py-3 text-xs pb-safe">
+        <button
+          type="button"
+          onClick={() => onOpenSettings('network')}
+          className={`truncate text-left transition-colors hover:underline ${
+            relayState === 'connected'
+              ? 'text-emerald-400'
+              : relayState === 'connecting'
+              ? 'text-[#E2A43B]'
+              : 'text-amber-300'
+          }`}
+        >
           {relayState === 'connected'
-            ? 'Blind Relay Connected'
+            ? 'Relay Connected'
             : relayState === 'connecting'
             ? 'Connecting Relay...'
-            : 'Local Mesh Bus Active'}
-        </span>
+            : 'Relay Disconnected · Setup'}
+        </button>
         <button
           type="button"
           onClick={() => onOpenSettings('device')}
