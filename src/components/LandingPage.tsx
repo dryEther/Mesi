@@ -460,7 +460,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onDevBypass }) => {
                     </div>
                   </div>
                   <pre className="overflow-x-auto rounded-xl border border-[#232A35] bg-[#090B0E] p-4 font-mono text-xs text-[#CBD5E1]">
-                    {`npx wrangler deploy relay/worker.js\n# Point Settings → Signaling Relay URL to wss://your-worker.workers.dev`}
+                    {`npx wrangler login\nnpx wrangler deploy -c relay/wrangler.toml\n# Paste wss://meshvault-relay.<your-subdomain>.workers.dev into Settings → Network & PQ`}
                   </pre>
                 </div>
               )}
