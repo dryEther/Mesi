@@ -445,6 +445,13 @@ export default function App() {
           }}
           onRetryConnection={async () => {
             await peerManagerRef.current?.forceReconnect();
+            showToast('Pinged relay and retried peer handshake.');
+          }}
+          onDeleteContact={async (userId) => {
+            await peerManagerRef.current?.removeContact(userId);
+            setActiveChatUserId(null);
+            await refreshLocalStore();
+            showToast('Contact and local conversation deleted.');
           }}
           onPauseTransfer={(fileId) =>
             peerManagerRef.current?.fileEngine.pauseTransfer(fileId)

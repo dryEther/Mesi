@@ -8,8 +8,10 @@ interface TopicSubscription {
   secretB64: string;
   currentTopic: string;
   previousTopic: string;
+  nextTopic: string;
   currentKey: CryptoKey;
   previousKey: CryptoKey;
+  nextKey: CryptoKey;
 }
 
 export type SignalingMessageHandler = (
@@ -239,24 +241,32 @@ export class BlindSignalingClient {
 
   public async subscribeSecret(secretB64: string): Promise<void> {
     const existing = this.subscriptions.get(secretB64);
-    const current = await deriveBlindTopicAndKey(secretB64, 0);
-    const previous = await deriveBlindTopicAndKey(secretB64, -1);
+    const [previous, current, next] = await Promise.all([
+      deriveBlindTopicAndKey(secretB64, -1),
+      deriveBlindTopicAndKey(secretB64, 0),
+      deriveBlindTopicAndKey(secretB64, 1),
+    ]);
+
+    const activeTopics = new Set([previous.topic, current.topic, next.topic]);
 
     if (existing) {
-      if (existing.currentTopic === current.topic && existing.previousTopic === previous.topic) {
+      if (
+        existing.currentTopic === current.topic &&
+        existing.previousTopic === previous.topic &&
+        existing.nextTopic === next.topic
+      ) {
         // Re-assert subscriptions when socket is open (idempotent on relay)
-        this.sendRaw({ op: 'sub', topic: current.topic });
-        this.sendRaw({ op: 'sub', topic: previous.topic });
+        for (const t of activeTopics) {
+          this.sendRaw({ op: 'sub', topic: t });
+        }
         return;
       }
       // Clean up stale topics
-      if (existing.previousTopic !== current.topic && existing.previousTopic !== previous.topic) {
-        this.topicIndex.delete(existing.previousTopic);
-        this.sendRaw({ op: 'unsub', topic: existing.previousTopic });
-      }
-      if (existing.currentTopic !== current.topic && existing.currentTopic !== previous.topic) {
-        this.topicIndex.delete(existing.currentTopic);
-        this.sendRaw({ op: 'unsub', topic: existing.currentTopic });
+      for (const oldTopic of [existing.previousTopic, existing.currentTopic, existing.nextTopic]) {
+        if (oldTopic && !activeTopics.has(oldTopic)) {
+          this.topicIndex.delete(oldTopic);
+          this.sendRaw({ op: 'unsub', topic: oldTopic });
+        }
       }
     }
 
@@ -264,25 +274,29 @@ export class BlindSignalingClient {
       secretB64,
       currentTopic: current.topic,
       previousTopic: previous.topic,
+      nextTopic: next.topic,
       currentKey: current.envelopeKey,
       previousKey: previous.envelopeKey,
+      nextKey: next.envelopeKey,
     };
 
     this.subscriptions.set(secretB64, sub);
-    this.topicIndex.set(current.topic, { secretB64, key: current.envelopeKey });
     this.topicIndex.set(previous.topic, { secretB64, key: previous.envelopeKey });
+    this.topicIndex.set(current.topic, { secretB64, key: current.envelopeKey });
+    this.topicIndex.set(next.topic, { secretB64, key: next.envelopeKey });
 
-    this.sendRaw({ op: 'sub', topic: current.topic });
-    this.sendRaw({ op: 'sub', topic: previous.topic });
+    for (const t of activeTopics) {
+      this.sendRaw({ op: 'sub', topic: t });
+    }
   }
 
   public unsubscribeSecret(secretB64: string): void {
     const sub = this.subscriptions.get(secretB64);
     if (!sub) return;
-    this.topicIndex.delete(sub.currentTopic);
-    this.topicIndex.delete(sub.previousTopic);
-    this.sendRaw({ op: 'unsub', topic: sub.currentTopic });
-    this.sendRaw({ op: 'unsub', topic: sub.previousTopic });
+    for (const t of [sub.previousTopic, sub.currentTopic, sub.nextTopic]) {
+      this.topicIndex.delete(t);
+      this.sendRaw({ op: 'unsub', topic: t });
+    }
     this.subscriptions.delete(secretB64);
   }
 

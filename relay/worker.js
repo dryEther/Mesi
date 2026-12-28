@@ -56,7 +56,13 @@ export class RelayHub {
             ciphertext: frame.ciphertext,
           });
           for (const ws of peers) {
-            if (ws !== server && ws.readyState === 1) ws.send(out);
+            if (ws !== server && ws.readyState === 1) {
+              try {
+                ws.send(out);
+              } catch {
+                // Socket closed mid-broadcast; ignore
+              }
+            }
           }
         } else if (frame.op === 'ping') {
           server.send(JSON.stringify({ op: 'pong', ts: Date.now() }));

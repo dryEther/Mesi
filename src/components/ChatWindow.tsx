@@ -15,6 +15,7 @@ import {
   Send,
   Shield,
   Smartphone,
+  Trash2,
   Video,
   X,
 } from 'lucide-react';
@@ -48,6 +49,7 @@ interface ChatWindowProps {
   onStartCall: (mediaType: 'audio' | 'video') => Promise<void>;
   onToggleStrictPqCalls: (enabled: boolean) => void;
   onRetryConnection: () => Promise<void>;
+  onDeleteContact: (userId: string) => Promise<void>;
   onPauseTransfer: (fileId: string) => void;
   onResumeTransfer: (fileId: string) => void;
   onCancelTransfer: (fileId: string) => void;
@@ -166,6 +168,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   onStartCall,
   onToggleStrictPqCalls,
   onRetryConnection,
+  onDeleteContact,
   onPauseTransfer,
   onResumeTransfer,
   onCancelTransfer,
@@ -174,6 +177,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [inspectedDevice, setInspectedDevice] = useState<DeviceRecord | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -207,6 +212,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
   useEffect(() => {
     setInspectedDevice(null);
+    setConfirmDelete(false);
   }, [contact?.userId]);
 
   if (!contact) {
@@ -435,9 +441,53 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               >
                 <Video className="h-4 w-4" />
               </button>
+
+              <button
+                type="button"
+                onClick={() => setConfirmDelete((v) => !v)}
+                title={`Delete contact ${contact.displayName}`}
+                aria-label="Delete contact"
+                className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#232A35] bg-[#11151B] text-[#94A0B2] hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-300 transition-colors"
+              >
+                <Trash2 className="h-4 w-4" />
+              </button>
             </div>
           )}
         </div>
+
+        {/* Inline Two-Step Delete Contact Confirmation */}
+        {confirmDelete && !isSelfChat && (
+          <div className="mt-3 flex flex-col gap-3 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5 text-xs sm:flex-row sm:items-center sm:justify-between">
+            <p className="text-rose-200 leading-relaxed">
+              Delete <span className="font-semibold text-white">{contact.displayName}</span> and
+              all local chat history on this device?
+            </p>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(false)}
+                disabled={deleting}
+                className="rounded-lg border border-[#2A3342] bg-[#11151B] px-3 py-2 text-xs font-medium text-[#CBD5E1] hover:bg-[#1A212C] min-h-[36px]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => {
+                  setDeleting(true);
+                  void onDeleteContact(contact.userId).finally(() => {
+                    setDeleting(false);
+                    setConfirmDelete(false);
+                  });
+                }}
+                className="rounded-lg bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50 transition-colors min-h-[36px] whitespace-nowrap"
+              >
+                {deleting ? 'Deleting...' : 'Delete Contact'}
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Clickable Device Cryptographic Inspector Drawer */}
         {inspectedDevice && (

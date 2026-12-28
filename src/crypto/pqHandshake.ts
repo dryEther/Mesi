@@ -211,3 +211,22 @@ export async function deriveBlindTopicAndKey(
 
   return { topic, envelopeKey };
 }
+
+/**
+ * Derive a deterministic pairwise blind rendezvous secret from two paired users'
+ * out-of-band exchanged Ed25519 public keys and UserIDs.
+ * Allows mutually added contacts to rediscover each other reliably even if
+ * ephemeral QR invite secrets were rotated or lost across reloads.
+ */
+export async function derivePairwiseSecret(
+  userIdA: string,
+  ed25519PubA: string,
+  userIdB: string,
+  ed25519PubB: string
+): Promise<string> {
+  const a = `${userIdA}:${ed25519PubA}`;
+  const b = `${userIdB}:${ed25519PubB}`;
+  const ordered = a < b ? `${a}|${b}` : `${b}|${a}`;
+  const digest = await sha256(encoder.encode(`meshvault-pairwise-rendezvous-v1:${ordered}`));
+  return toBase64(digest);
+}

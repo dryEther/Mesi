@@ -27,6 +27,7 @@ import {
 import {
   createInitiatorHandshake,
   decryptChannelPacket,
+  derivePairwiseSecret,
   encryptChannelPacket,
   finalizeInitiatorHandshake,
   respondToHybridHandshake,
@@ -35,6 +36,7 @@ import {
 } from '../crypto/pqHandshake';
 import {
   DEFAULT_RELAY_URL,
+  deleteContact,
   getAllDevices,
   getAllUsers,
   getSetting,
@@ -142,6 +144,7 @@ export class MeshPeerManager {
   private events: PeerManagerEvents;
 
   private peers = new Map<string, PeerConnectionEntry>(); // keyed by peerDeviceId
+  private earlyIceBuffer = new Map<string, RTCIceCandidateInit[]>(); // keyed by fromDeviceId
   private presenceTimer: number | null = null;
   private pendingLinkToken: { token: string; challenge: string; expiresAt: number } | null = null;
   private handleOnlineEvent: (() => void) | null = null;
@@ -233,11 +236,60 @@ export class MeshPeerManager {
           if (extra) secrets.add(extra);
         }
       }
+      // Deterministic pairwise topic so mutually added contacts always share a matching blind topic
+      if (!u.isSelf && u.publicKeys?.ed25519PublicKey) {
+        const pairSecret = await derivePairwiseSecret(
+          this.identity.userId,
+          this.identity.ed25519PublicKey,
+          u.userId,
+          u.publicKeys.ed25519PublicKey
+        );
+        secrets.add(pairSecret);
+      }
     }
     for (const pending of pendingSecrets) {
       secrets.add(pending);
     }
     return secrets;
+  }
+
+  public async removeContact(userId: string): Promise<void> {
+    if (userId === this.identity.userId) return;
+    const users = await getAllUsers();
+    const target = users.find((u) => u.userId === userId);
+
+    for (const [devId, entry] of this.peers.entries()) {
+      if (entry.peerUserId === userId) {
+        try {
+          entry.pc.close();
+        } catch {
+          // ignore
+        }
+        this.peers.delete(devId);
+        this.earlyIceBuffer.delete(devId);
+      }
+    }
+
+    if (target) {
+      if (target.rendezvousSecret) {
+        this.signaling.unsubscribeSecret(target.rendezvousSecret);
+      }
+      for (const extra of target.extraRendezvousSecrets ?? []) {
+        this.signaling.unsubscribeSecret(extra);
+      }
+      if (target.publicKeys?.ed25519PublicKey) {
+        const pairSecret = await derivePairwiseSecret(
+          this.identity.userId,
+          this.identity.ed25519PublicKey,
+          target.userId,
+          target.publicKeys.ed25519PublicKey
+        );
+        this.signaling.unsubscribeSecret(pairSecret);
+      }
+    }
+
+    await deleteContact(userId);
+    this.events.onRosterUpdated?.();
   }
 
   public async subscribeAllTopics(): Promise<void> {
@@ -589,7 +641,14 @@ export class MeshPeerManager {
     if (payload.type === 'ice_candidate') {
       if (payload.toDeviceId !== this.localDevice.deviceId) return;
       const entry = this.peers.get(payload.fromDeviceId);
-      if (!entry) return;
+      if (!entry) {
+        const buf = this.earlyIceBuffer.get(payload.fromDeviceId) ?? [];
+        if (buf.length < 30) {
+          buf.push(payload.candidate);
+          this.earlyIceBuffer.set(payload.fromDeviceId, buf);
+        }
+        return;
+      }
       if (entry.pc.remoteDescription) {
         await entry.pc.addIceCandidate(payload.candidate).catch(() => {});
       } else {
@@ -754,6 +813,9 @@ export class MeshPeerManager {
       }
     }
 
+    const bufferedEarlyIce = this.earlyIceBuffer.get(cert.deviceId) ?? [];
+    this.earlyIceBuffer.delete(cert.deviceId);
+
     const pc = new RTCPeerConnection(RTC_CONFIG);
     const entry: PeerConnectionEntry = {
       peerUserId,
@@ -769,7 +831,7 @@ export class MeshPeerManager {
       isDirectMesh: false,
       connected: false,
       createdAt: Date.now(),
-      pendingIce: [],
+      pendingIce: [...bufferedEarlyIce],
     };
 
     pc.onicecandidate = (event) => {
@@ -828,13 +890,15 @@ export class MeshPeerManager {
   private wireDataChannel(entry: PeerConnectionEntry, dc: RTCDataChannel): void {
     if (dc.label === 'chat-control') {
       entry.chatChannel = dc;
-      dc.onopen = () => {
+      const markOpen = () => {
+        if (entry.connected) return;
         entry.connected = true;
         void setDeviceOnlineState(entry.peerDeviceId, true);
         this.events.onRosterUpdated?.();
         // Sync device roster automatically on connect
         void this.sendRosterSyncToPeer(entry);
       };
+      dc.onopen = markOpen;
       dc.onclose = () => {
         entry.connected = false;
         void setDeviceOnlineState(entry.peerDeviceId, false);
@@ -844,6 +908,10 @@ export class MeshPeerManager {
         if (typeof event.data !== 'string' || !entry.keys) return;
         void this.handleEncryptedChatPacket(entry, event.data);
       };
+      // Handle responder channels that arrive already in 'open' state
+      if (dc.readyState === 'open') {
+        markOpen();
+      }
     } else if (dc.label === 'file-transfer') {
       entry.fileChannel = dc;
       dc.onmessage = (event) => {

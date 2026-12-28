@@ -212,6 +212,19 @@ export async function getAllDevices(): Promise<DeviceRecord[]> {
   return db.devices.toArray();
 }
 
+export async function deleteContact(userId: string): Promise<void> {
+  await db.transaction('rw', [db.users, db.devices, db.messages, db.files], async () => {
+    const msgs = await db.messages.where('chatUserId').equals(userId).toArray();
+    const msgIds = msgs.map((m) => m.msgId);
+    if (msgIds.length > 0) {
+      await db.files.where('msgId').anyOf(msgIds).delete();
+      await db.messages.where('chatUserId').equals(userId).delete();
+    }
+    await db.devices.where('userId').equals(userId).delete();
+    await db.users.delete(userId);
+  });
+}
+
 export async function setDeviceOnlineState(deviceId: string, isOnline: boolean): Promise<void> {
   await db.devices.update(deviceId, {
     isOnline,
