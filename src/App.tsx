@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ActiveFileTransfer,
+  AnyContactInvitePayload,
   CallState,
-  ContactInviteQRPayload,
   DecryptedMessage,
   DeviceRecord,
   LocalDeviceSecrets,
@@ -24,6 +24,7 @@ import {
 import { MeshPeerManager } from './network/peerManager';
 import type { RelayConnectionState } from './network/signaling';
 import { hasDevBypass, isStandalonePWA, usePWAInstall } from './hooks/usePWAInstall';
+import { usePWAUpdate } from './hooks/usePWAUpdate';
 import { LandingPage } from './components/LandingPage';
 import { Onboarding } from './components/Onboarding';
 import { ChatSidebar } from './components/ChatSidebar';
@@ -33,6 +34,7 @@ import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 
 export default function App() {
   const { isInstalled, isOnline } = usePWAInstall();
+  const pwaUpdate = usePWAUpdate();
   const [devUnlocked, setDevUnlocked] = useState<boolean>(() => hasDevBypass());
 
   const [booting, setBooting] = useState(true);
@@ -47,6 +49,7 @@ export default function App() {
   const [relayState, setRelayState] = useState<RelayConnectionState>('disconnected');
   const [relayUrl, setRelayUrl] = useState<string>(DEFAULT_RELAY_URL);
   const [strictPqCalls, setStrictPqCalls] = useState<boolean>(false);
+  const [autoApplyUpdates, setAutoApplyUpdates] = useState<boolean>(false);
 
   const [activeChatUserId, setActiveChatUserId] = useState<string | null>(null);
   const [activeTransfers, setActiveTransfers] = useState<ActiveFileTransfer[]>([]);
@@ -141,14 +144,16 @@ export default function App() {
     let cancelled = false;
 
     void (async () => {
-      const [savedRelay, savedStrictPq] = await Promise.all([
+      const [savedRelay, savedStrictPq, savedAutoUpdate] = await Promise.all([
         getSetting<string>('signalingUrl', DEFAULT_RELAY_URL),
         getSetting<boolean>('strictPqCalls', false),
+        getSetting<boolean>('autoApplyUpdates', false),
       ]);
       if (cancelled) return;
 
       setRelayUrl(savedRelay);
       setStrictPqCalls(savedStrictPq);
+      setAutoApplyUpdates(savedAutoUpdate);
       await refreshLocalStore();
 
       const manager = new MeshPeerManager(identity, localDevice, savedRelay, {
@@ -275,9 +280,62 @@ export default function App() {
     [messages, activeChatUserId]
   );
 
+  // If Auto-Update When Idle is enabled, apply waiting update safely once no call or file transfer is active
+  const hasActiveFileTransfer = useMemo(
+    () => activeTransfers.some((t) => t.status === 'transferring'),
+    [activeTransfers]
+  );
+
+  useEffect(() => {
+    if (
+      autoApplyUpdates &&
+      pwaUpdate.updateAvailable &&
+      !pwaUpdate.updating &&
+      callState.phase === 'idle' &&
+      !hasActiveFileTransfer
+    ) {
+      void pwaUpdate.applyUpdate();
+    }
+  }, [autoApplyUpdates, pwaUpdate, callState.phase, hasActiveFileTransfer]);
+
+  const updateBanner = pwaUpdate.showBanner ? (
+    <div className="fixed bottom-4 left-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 rounded-2xl border border-[#2C3749] bg-[#11151B]/95 p-4 shadow-2xl backdrop-blur-md">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0">
+          <p className="text-sm font-semibold text-[#F2F4F7]">New MeshVault update ready</p>
+          <p className="mt-0.5 text-xs text-[#94A0B2]">
+            One-click reload — your encrypted contacts, keys, and chats stay intact.
+          </p>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={pwaUpdate.dismissPrompt}
+            className="rounded-lg px-3 py-2 text-xs font-medium text-[#94A0B2] hover:text-[#F2F4F7] min-h-[38px]"
+          >
+            Later
+          </button>
+          <button
+            type="button"
+            onClick={() => void pwaUpdate.applyUpdate()}
+            disabled={pwaUpdate.updating}
+            className="rounded-lg bg-[#E2A43B] px-3.5 py-2 text-xs font-semibold text-[#090B0E] hover:bg-[#ECA83E] disabled:opacity-50 transition-colors min-h-[38px] whitespace-nowrap"
+          >
+            {pwaUpdate.updating ? 'Updating...' : 'Update Now'}
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   // 1. Strict PWA Install Gate
   if (!isClientUnlocked) {
-    return <LandingPage onDevBypass={handleDevBypass} />;
+    return (
+      <>
+        <LandingPage onDevBypass={handleDevBypass} />
+        {updateBanner}
+      </>
+    );
   }
 
   // 2. Loading IndexedDB State
@@ -437,15 +495,21 @@ export default function App() {
         connectedDeviceIds={connectedDeviceIds}
         relayUrl={relayUrl}
         strictPqCalls={strictPqCalls}
+        autoApplyUpdates={autoApplyUpdates}
+        updateAvailable={pwaUpdate.updateAvailable}
+        checkingUpdate={pwaUpdate.checking}
+        applyingUpdate={pwaUpdate.updating}
+        updateCheckStatus={pwaUpdate.checkStatus}
         onClose={() => setSettingsOpen(false)}
         onGenerateContactInvite={async () => {
           if (!peerManagerRef.current) return '';
           const payload = await peerManagerRef.current.createContactInviteQR();
           return JSON.stringify(payload);
         }}
-        onImportContactInvite={async (invite: ContactInviteQRPayload) => {
+        onImportContactInvite={async (invite: AnyContactInvitePayload) => {
           if (!peerManagerRef.current) throw new Error('Peer engine not ready.');
           const added = await peerManagerRef.current.addContactFromInvite(invite);
+          setRelayUrl(peerManagerRef.current.signaling.getRelayUrl());
           await refreshLocalStore();
           setActiveChatUserId(added.userId);
           return added.displayName;
@@ -464,6 +528,12 @@ export default function App() {
           setStrictPqCalls(enabled);
           await setSetting('strictPqCalls', enabled);
         }}
+        onToggleAutoApplyUpdates={async (enabled) => {
+          setAutoApplyUpdates(enabled);
+          await setSetting('autoApplyUpdates', enabled);
+        }}
+        onCheckForUpdate={pwaUpdate.checkForUpdate}
+        onApplyUpdate={pwaUpdate.applyUpdate}
         onWipeDatabase={async () => {
           peerManagerRef.current?.destroy();
           peerManagerRef.current = null;
@@ -477,6 +547,9 @@ export default function App() {
           setActiveChatUserId(null);
         }}
       />
+
+      {/* Zero-Data-Loss One-Click Update Banner */}
+      {updateBanner}
 
       {/* Non-intrusive Offline Indicator */}
       {!isOnline && (

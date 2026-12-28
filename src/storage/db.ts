@@ -124,6 +124,9 @@ export async function saveLocalVaultIdentity(
   localDevice: LocalDeviceSecrets,
   passphrase?: string
 ): Promise<void> {
+  if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
+    void navigator.storage.persist().catch(() => {});
+  }
   const key = await ensureMasterKey(passphrase);
   const encId = await aesGcmEncryptJson(key, identity);
   const encDev = await aesGcmEncryptJson(key, localDevice);

@@ -15,13 +15,14 @@ import {
   X,
 } from 'lucide-react';
 import type {
-  ContactInviteQRPayload,
+  AnyContactInvitePayload,
   DeviceRecord,
   LocalDeviceSecrets,
   UserIdentitySecrets,
 } from '../types/protocol';
 import { DEFAULT_RELAY_URL, exportEncryptedVaultSnapshot } from '../storage/db';
 import { triggerBlobDownload } from '../network/fileTransfer';
+import type { UpdateCheckStatus } from '../hooks/usePWAUpdate';
 import { QrDisplayCard, QrScannerPanel } from './QrCodeTools';
 
 export type SettingsTab = 'contact' | 'device' | 'network' | 'vault';
@@ -35,12 +36,20 @@ interface SettingsModalProps {
   connectedDeviceIds: string[];
   relayUrl: string;
   strictPqCalls: boolean;
+  autoApplyUpdates: boolean;
+  updateAvailable: boolean;
+  checkingUpdate: boolean;
+  applyingUpdate: boolean;
+  updateCheckStatus: UpdateCheckStatus;
   onClose: () => void;
   onGenerateContactInvite: () => Promise<string>;
-  onImportContactInvite: (invite: ContactInviteQRPayload) => Promise<string>;
+  onImportContactInvite: (invite: AnyContactInvitePayload) => Promise<string>;
   onGenerateDeviceLinkQR: () => Promise<string>;
   onUpdateRelayUrl: (url: string) => Promise<void>;
   onToggleStrictPqCalls: (enabled: boolean) => Promise<void>;
+  onToggleAutoApplyUpdates: (enabled: boolean) => Promise<void>;
+  onCheckForUpdate: () => Promise<void>;
+  onApplyUpdate: () => Promise<void>;
   onWipeDatabase: () => Promise<void>;
 }
 
@@ -53,12 +62,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   connectedDeviceIds,
   relayUrl,
   strictPqCalls,
+  autoApplyUpdates,
+  updateAvailable,
+  checkingUpdate,
+  applyingUpdate,
+  updateCheckStatus,
   onClose,
   onGenerateContactInvite,
   onImportContactInvite,
   onGenerateDeviceLinkQR,
   onUpdateRelayUrl,
   onToggleStrictPqCalls,
+  onToggleAutoApplyUpdates,
+  onCheckForUpdate,
+  onApplyUpdate,
   onWipeDatabase,
 }) => {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
@@ -98,9 +115,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setError(null);
     setFeedback(null);
     try {
-      const parsed = JSON.parse(raw) as ContactInviteQRPayload;
-      if (parsed.v !== 1 || parsed.kind !== 'contact_invite') {
-        throw new Error('Invalid MeshVault Contact Invite payload.');
+      const parsed = JSON.parse(raw) as AnyContactInvitePayload;
+      const isCompact = parsed.v === 2 && parsed.k === 'ci';
+      const isLegacy = parsed.v === 1 && parsed.kind === 'contact_invite';
+      if (!isCompact && !isLegacy) {
+        throw new Error('Invalid MeshVault Contact Invite QR payload.');
       }
       const addedName = await onImportContactInvite(parsed);
       setFeedback(`Added "${addedName}" and subscribed to blind rendezvous topic.`);
@@ -403,6 +422,88 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* TAB 4: VAULT DATA */}
           {tab === 'vault' && (
             <div className="space-y-5">
+              {/* Zero-Data-Loss PWA Updates */}
+              <div className="rounded-xl border border-[#232A35] bg-[#0C0F14] p-5 space-y-4">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-semibold text-[#F2F4F7]">
+                      App Updates (Zero Data Loss)
+                    </h3>
+                    <p className="text-xs text-[#94A0B2] leading-relaxed">
+                      MeshVault automatically checks for new releases in the background. Updating
+                      refreshes only the static app shell—your encrypted IndexedDB vault, keys,
+                      contacts, and messages are never touched.
+                    </p>
+                  </div>
+
+                  {updateAvailable ? (
+                    <button
+                      type="button"
+                      onClick={() => void onApplyUpdate()}
+                      disabled={applyingUpdate}
+                      className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#E2A43B] px-4 py-2.5 text-xs font-semibold text-[#090B0E] hover:bg-[#ECA83E] disabled:opacity-50 transition-colors min-h-[42px] whitespace-nowrap shrink-0"
+                    >
+                      <RefreshCw className={`h-4 w-4 ${applyingUpdate ? 'animate-spin' : ''}`} />
+                      <span>{applyingUpdate ? 'Updating...' : 'Update Now'}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void onCheckForUpdate()}
+                      disabled={checkingUpdate}
+                      className="inline-flex items-center justify-center gap-2 rounded-xl border border-[#2A3342] bg-[#161B23] px-4 py-2.5 text-xs font-semibold text-[#F2F4F7] hover:bg-[#1E2530] disabled:opacity-50 transition-colors min-h-[42px] whitespace-nowrap shrink-0"
+                    >
+                      <RefreshCw
+                        className={`h-4 w-4 text-[#E2A43B] ${checkingUpdate ? 'animate-spin' : ''}`}
+                      />
+                      <span>{checkingUpdate ? 'Checking...' : 'Check for Updates'}</span>
+                    </button>
+                  )}
+                </div>
+
+                {updateCheckStatus === 'up-to-date' && !updateAvailable && (
+                  <p className="text-xs text-emerald-400">
+                    You are running the latest deployed version of MeshVault.
+                  </p>
+                )}
+                {updateAvailable && (
+                  <p className="text-xs text-[#E2A43B]">
+                    A new version is downloaded and ready. Click Update Now to reload safely.
+                  </p>
+                )}
+                {updateCheckStatus === 'error' && (
+                  <p className="text-xs text-rose-400">
+                    Could not reach update server. Check your internet connection and retry.
+                  </p>
+                )}
+
+                <div className="flex items-start justify-between gap-4 border-t border-[#1D232D] pt-4">
+                  <div className="space-y-0.5">
+                    <span className="text-xs font-semibold text-[#F2F4F7]">
+                      Auto-Update When Idle
+                    </span>
+                    <p className="text-xs text-[#94A0B2]">
+                      Automatically apply detected updates when no call or file transfer is active.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoApplyUpdates}
+                    onClick={() => void onToggleAutoApplyUpdates(!autoApplyUpdates)}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                      autoApplyUpdates ? 'bg-[#E2A43B]' : 'bg-[#232A35]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-[#090B0E] transition-transform ${
+                        autoApplyUpdates ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+
               <div className="rounded-xl border border-[#232A35] bg-[#0C0F14] p-5 space-y-3">
                 <h3 className="text-sm font-semibold text-[#F2F4F7]">
                   Export Encrypted Local Database

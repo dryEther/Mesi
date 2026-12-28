@@ -1,10 +1,11 @@
 import type {
   ActiveFileTransfer,
+  AnyContactInvitePayload,
   CallState,
-  ContactInviteQRPayload,
+  CompactContactInviteQR,
+  CompactDeviceLinkQR,
   DataChannelPacket,
   DecryptedMessage,
-  DeviceLinkQRPayload,
   DevicePublicKeyBundle,
   DeviceRecord,
   LocalDeviceSecrets,
@@ -14,6 +15,7 @@ import type {
 } from '../types/protocol';
 import {
   computeSafetyNumber,
+  computeUserPublicKeyHash,
   randomBytes,
   signChallengeEd25519,
   signDeviceCertificate,
@@ -31,11 +33,13 @@ import {
   type InitiatorHandshakeState,
 } from '../crypto/pqHandshake';
 import {
+  DEFAULT_RELAY_URL,
   getAllDevices,
   getAllUsers,
   saveEncryptedFile,
   saveEncryptedMessage,
   setDeviceOnlineState,
+  setSetting,
   updateMessageStatus,
   upsertDevice,
   upsertUser,
@@ -239,10 +243,14 @@ export class MeshPeerManager {
   // QR Invite & Device Linking Builders
   // ---------------------------------------------------------------------------
 
-  public async createDeviceLinkQR(): Promise<DeviceLinkQRPayload> {
+  public async createDeviceLinkQR(): Promise<CompactDeviceLinkQR> {
     const token = toBase64(randomBytes(24));
-    const challenge = `meshvault-link:${this.identity.userId}:${Date.now()}:${toBase64(randomBytes(12))}`;
+    const challenge = `mv:${this.identity.userId.slice(0, 12)}:${Date.now()}:${toBase64(randomBytes(8))}`;
     const ed25519Signature = signChallengeEd25519(challenge, this.identity.ed25519SecretKey);
+    const keyHash = await computeUserPublicKeyHash({
+      ed25519PublicKey: this.identity.ed25519PublicKey,
+      mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
+    });
 
     this.pendingLinkToken = {
       token,
@@ -252,106 +260,121 @@ export class MeshPeerManager {
 
     const currentRelay = this.signaling.getRelayUrl();
     return {
-      v: 1,
-      kind: 'device_link',
-      userId: this.identity.userId,
-      displayName: this.identity.displayName,
-      networkSecret: this.identity.networkSecret,
-      deviceLinkToken: token,
-      userPublicKeys: {
-        ed25519PublicKey: this.identity.ed25519PublicKey,
-        mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
-      },
-      challenge,
-      ed25519Signature,
-      sourceDeviceId: this.localDevice.deviceId,
-      sourceDeviceLabel: this.localDevice.label,
-      ...(currentRelay && currentRelay !== 'wss://meshvault-relay.workers.dev'
-        ? { relayUrl: currentRelay }
-        : {}),
+      v: 2,
+      k: 'dl',
+      u: this.identity.userId,
+      n: this.identity.displayName,
+      h: keyHash,
+      e: this.identity.ed25519PublicKey,
+      s: this.identity.networkSecret,
+      t: token,
+      c: challenge,
+      g: ed25519Signature,
+      d: this.localDevice.label,
+      ...(currentRelay && currentRelay !== DEFAULT_RELAY_URL ? { r: currentRelay } : {}),
     };
   }
 
-  public async createContactInviteQR(): Promise<ContactInviteQRPayload> {
-    const ownDevices = (await getAllDevices()).filter(
-      (d) => d.userId === this.identity.userId
-    );
+  public async createContactInviteQR(): Promise<CompactContactInviteQR> {
     const rendezvousSecret = toBase64(randomBytes(32));
     // Subscribe immediately so when the friend scans this QR, we hear their presence_hello right away!
     await this.signaling.subscribeSecret(rendezvousSecret);
 
+    const keyHash = await computeUserPublicKeyHash({
+      ed25519PublicKey: this.identity.ed25519PublicKey,
+      mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
+    });
     const currentRelay = this.signaling.getRelayUrl();
+
     return {
-      v: 1,
-      kind: 'contact_invite',
-      userId: this.identity.userId,
-      displayName: this.identity.displayName,
-      userPublicKeys: {
-        ed25519PublicKey: this.identity.ed25519PublicKey,
-        mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
-      },
-      rendezvousSecret,
-      activeDevices: ownDevices.map((d) => ({
-        deviceId: d.deviceId,
-        label: d.label,
-        os: d.os,
-      })),
-      ...(currentRelay && currentRelay !== 'wss://meshvault-relay.workers.dev'
-        ? { relayUrl: currentRelay }
-        : {}),
+      v: 2,
+      k: 'ci',
+      u: this.identity.userId,
+      n: this.identity.displayName,
+      h: keyHash,
+      e: this.identity.ed25519PublicKey,
+      s: rendezvousSecret,
+      ...(currentRelay && currentRelay !== DEFAULT_RELAY_URL ? { r: currentRelay } : {}),
     };
   }
 
-  public async addContactFromInvite(invite: ContactInviteQRPayload): Promise<UserRecord> {
-    if (invite.userId === this.identity.userId) {
+  public async addContactFromInvite(invite: AnyContactInvitePayload): Promise<UserRecord> {
+    const userId = invite.v === 2 ? invite.u : invite.userId;
+    const displayName = invite.v === 2 ? invite.n : invite.displayName;
+    const rendezvousSecret = invite.v === 2 ? invite.s : invite.rendezvousSecret;
+    const inviteRelay = invite.v === 2 ? invite.r : invite.relayUrl;
+
+    if (userId === this.identity.userId) {
       throw new Error('This invite belongs to your own identity. Use "Link My Device" instead.');
     }
 
-    const safetyNumber = await computeSafetyNumber(
-      {
-        ed25519PublicKey: this.identity.ed25519PublicKey,
-        mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
-      },
-      invite.userPublicKeys
-    );
+    // Auto-adopt the inviter's relay URL if we haven't configured a custom one yet
+    if (inviteRelay && this.signaling.getRelayUrl() === DEFAULT_RELAY_URL) {
+      this.signaling.setRelayUrl(inviteRelay);
+      await setSetting('signalingUrl', inviteRelay);
+    }
+
+    const publicKeys =
+      invite.v === 2
+        ? { ed25519PublicKey: invite.e, mlDsa65PublicKey: '' }
+        : invite.userPublicKeys;
+
+    const expectedKeyHash =
+      invite.v === 2
+        ? invite.h
+        : await computeUserPublicKeyHash(invite.userPublicKeys);
+
+    const safetyNumber =
+      invite.v === 2
+        ? `PINNED ${invite.h.slice(0, 12).toUpperCase()}`
+        : await computeSafetyNumber(
+            {
+              ed25519PublicKey: this.identity.ed25519PublicKey,
+              mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
+            },
+            invite.userPublicKeys
+          );
 
     const contact: UserRecord = {
-      userId: invite.userId,
-      displayName: invite.displayName,
+      userId,
+      displayName,
       isSelf: false,
       addedAt: Date.now(),
-      publicKeys: invite.userPublicKeys,
-      rendezvousSecret: invite.rendezvousSecret,
+      publicKeys,
+      expectedKeyHash,
+      rendezvousSecret,
       safetyNumber,
       verified: true,
     };
 
     await upsertUser(contact);
 
-    for (const dev of invite.activeDevices) {
-      await upsertDevice({
-        deviceId: dev.deviceId,
-        userId: invite.userId,
-        label: dev.label,
-        os: dev.os,
-        lastSeen: Date.now(),
-        isOnline: false,
-        publicKeyBundle: {
+    if (invite.v === 1) {
+      for (const dev of invite.activeDevices) {
+        await upsertDevice({
           deviceId: dev.deviceId,
-          userId: invite.userId,
+          userId,
           label: dev.label,
           os: dev.os,
-          x25519PublicKey: '',
-          mlKem768PublicKey: '',
-          ed25519PublicKey: '',
-          issuedAt: 0,
-          ed25519CertSignature: '',
-          mlDsa65CertSignature: '',
-        },
-      });
+          lastSeen: Date.now(),
+          isOnline: false,
+          publicKeyBundle: {
+            deviceId: dev.deviceId,
+            userId,
+            label: dev.label,
+            os: dev.os,
+            x25519PublicKey: '',
+            mlKem768PublicKey: '',
+            ed25519PublicKey: '',
+            issuedAt: 0,
+            ed25519CertSignature: '',
+            mlDsa65CertSignature: '',
+          },
+        });
+      }
     }
 
-    await this.signaling.subscribeSecret(invite.rendezvousSecret);
+    await this.signaling.subscribeSecret(rendezvousSecret);
     await this.broadcastPresence();
     await this.syncRosterToOwnDevices();
     this.events.onRosterUpdated?.();
@@ -383,10 +406,32 @@ export class MeshPeerManager {
       const certValid = await verifyDeviceCertificate(payload.deviceCert, payload.userPublicKeys);
       if (!certValid) return;
 
-      // Ensure contact exists locally if they joined via our issued contact invite rendezvousSecret
+      const receivedKeyHash = await computeUserPublicKeyHash(payload.userPublicKeys);
+
+      // Ensure contact exists locally or upgrade a compact-QR pinned contact with verified full ML-DSA-65 keys
       const users = await getAllUsers();
       let knownUser = users.find((u) => u.userId === payload.fromUserId);
-      if (!knownUser && payload.fromUserId !== this.identity.userId) {
+      if (knownUser && knownUser.expectedKeyHash && knownUser.expectedKeyHash !== receivedKeyHash) {
+        // Key hash does not match out-of-band QR commitment — drop potential MITM
+        return;
+      }
+
+      if (knownUser && !knownUser.publicKeys.mlDsa65PublicKey) {
+        const safetyNumber = await computeSafetyNumber(
+          {
+            ed25519PublicKey: this.identity.ed25519PublicKey,
+            mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
+          },
+          payload.userPublicKeys
+        );
+        knownUser = {
+          ...knownUser,
+          publicKeys: payload.userPublicKeys,
+          safetyNumber,
+          verified: true,
+        };
+        await upsertUser(knownUser);
+      } else if (!knownUser && payload.fromUserId !== this.identity.userId) {
         const safetyNumber = await computeSafetyNumber(
           {
             ed25519PublicKey: this.identity.ed25519PublicKey,
@@ -400,6 +445,7 @@ export class MeshPeerManager {
           isSelf: false,
           addedAt: Date.now(),
           publicKeys: payload.userPublicKeys,
+          expectedKeyHash: receivedKeyHash,
           rendezvousSecret: secretB64,
           safetyNumber,
           verified: true,

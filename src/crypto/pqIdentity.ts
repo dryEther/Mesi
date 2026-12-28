@@ -78,6 +78,18 @@ export async function deriveUserId(
 }
 
 /**
+ * Full 256-bit SHA-256 commitment over Ed25519 + ML-DSA-65 public keys for compact QR codes.
+ */
+export async function computeUserPublicKeyHash(
+  keys: UserPublicKeyBundle
+): Promise<string> {
+  const hash = await sha256(
+    concatBytes(fromBase64(keys.ed25519PublicKey), fromBase64(keys.mlDsa65PublicKey))
+  );
+  return toBase64(hash);
+}
+
+/**
  * Compute a deterministic human-verifiable safety number from two public key bundles.
  */
 export async function computeSafetyNumber(

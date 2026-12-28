@@ -1,12 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { KeyRound, Laptop, Lock, QrCode, Shield, Smartphone } from 'lucide-react';
 import type {
-  DeviceLinkQRPayload,
+  AnyDeviceLinkPayload,
   LocalDeviceSecrets,
   SignalingPayload,
   UserIdentitySecrets,
 } from '../types/protocol';
 import {
+  computeUserPublicKeyHash,
   detectDeviceOS,
   generateLocalDevice,
   generateUserIdentity,
@@ -108,18 +109,37 @@ export const Onboarding: React.FC<OnboardingProps> = ({
   const handleScannedLinkQR = async (rawText: string) => {
     setError(null);
     setBusy(true);
-    setStatusMessage('Verifying signed device link payload...');
+    setStatusMessage('Verifying signed device link QR...');
 
     try {
-      const parsed = JSON.parse(rawText) as DeviceLinkQRPayload;
-      if (parsed.v !== 1 || parsed.kind !== 'device_link') {
+      const parsed = JSON.parse(rawText) as AnyDeviceLinkPayload;
+      if (
+        !(parsed.v === 2 && parsed.k === 'dl') &&
+        !(parsed.v === 1 && parsed.kind === 'device_link')
+      ) {
         throw new Error('Not a valid MeshVault Device Link QR payload.');
       }
 
+      const userId = parsed.v === 2 ? parsed.u : parsed.userId;
+      const networkSecret = parsed.v === 2 ? parsed.s : parsed.networkSecret;
+      const deviceLinkToken = parsed.v === 2 ? parsed.t : parsed.deviceLinkToken;
+      const challenge = parsed.v === 2 ? parsed.c : parsed.challenge;
+      const ed25519Signature = parsed.v === 2 ? parsed.g : parsed.ed25519Signature;
+      const ed25519PublicKey =
+        parsed.v === 2 ? parsed.e : parsed.userPublicKeys.ed25519PublicKey;
+      const expectedKeyHash =
+        parsed.v === 2
+          ? parsed.h
+          : await computeUserPublicKeyHash(parsed.userPublicKeys);
+      const sourceDeviceLabel =
+        parsed.v === 2 ? parsed.d : parsed.sourceDeviceLabel;
+      const relayUrl =
+        (parsed.v === 2 ? parsed.r : parsed.relayUrl) || DEFAULT_RELAY_URL;
+
       const sigValid = verifyChallengeEd25519(
-        parsed.challenge,
-        parsed.ed25519Signature,
-        parsed.userPublicKeys.ed25519PublicKey
+        challenge,
+        ed25519Signature,
+        ed25519PublicKey
       );
       if (!sigValid) {
         throw new Error('Cryptographic challenge signature failed verification.');
@@ -127,21 +147,20 @@ export const Onboarding: React.FC<OnboardingProps> = ({
 
       const label = deviceLabel.trim() || `${detectDeviceOS()} Device`;
       setStatusMessage('Generating X25519 + ML-KEM-768 sub-keypair for this device...');
-      const localDevice = await generateLocalDevice(parsed.userId, label);
+      const localDevice = await generateLocalDevice(userId, label);
       const challengeSignature = signChallengeEd25519(
-        parsed.challenge,
+        challenge,
         localDevice.ed25519SecretKey
       );
 
-      const relayUrl = parsed.relayUrl || DEFAULT_RELAY_URL;
       linkingSignalingRef.current?.destroy();
       const sig = new BlindSignalingClient(relayUrl);
       linkingSignalingRef.current = sig;
       sig.connect();
-      await sig.subscribeSecret(parsed.networkSecret);
+      await sig.subscribeSecret(networkSecret);
 
       setStatusMessage(
-        `Waiting for "${parsed.sourceDeviceLabel}" to cross-sign this device's certificate...`
+        `Waiting for "${sourceDeviceLabel}" to cross-sign this device's certificate...`
       );
 
       const approved = await new Promise<
@@ -159,7 +178,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({
         const unsub = sig.onMessage((payload) => {
           if (
             payload.type === 'device_link_approved' &&
-            payload.token === parsed.deviceLinkToken &&
+            payload.token === deviceLinkToken &&
             payload.targetDeviceId === localDevice.deviceId
           ) {
             window.clearTimeout(timeout);
@@ -170,9 +189,9 @@ export const Onboarding: React.FC<OnboardingProps> = ({
 
         // Send device registration request and retry every 3s until approved
         const sendReq = () => {
-          void sig.publish(parsed.networkSecret, {
+          void sig.publish(networkSecret, {
             type: 'device_link_request',
-            token: parsed.deviceLinkToken,
+            token: deviceLinkToken,
             newDeviceId: localDevice.deviceId,
             label: localDevice.label,
             os: localDevice.os,
@@ -196,10 +215,16 @@ export const Onboarding: React.FC<OnboardingProps> = ({
         };
       });
 
-      const certOk = await verifyDeviceCertificate(
-        approved.deviceCert,
-        parsed.userPublicKeys
-      );
+      const approvedPubKeys = {
+        ed25519PublicKey: approved.identitySecrets.ed25519PublicKey,
+        mlDsa65PublicKey: approved.identitySecrets.mlDsa65PublicKey,
+      };
+      const approvedHash = await computeUserPublicKeyHash(approvedPubKeys);
+      if (approvedHash !== expectedKeyHash) {
+        throw new Error('Received identity key hash does not match scanned QR commitment.');
+      }
+
+      const certOk = await verifyDeviceCertificate(approved.deviceCert, approvedPubKeys);
       if (!certOk) {
         throw new Error('Received invalid cross-signed device certificate.');
       }

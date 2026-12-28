@@ -54,6 +54,8 @@ export interface UserRecord {
   isSelf: boolean;
   addedAt: number;
   publicKeys: UserPublicKeyBundle;
+  /** Full 256-bit SHA-256(ed25519_pub || mlDsa65_pub) commitment pinned from compact QR */
+  expectedKeyHash?: string;
   rendezvousSecret: string; // base64 32-byte shared secret for blind topic hashing
   safetyNumber: string; // 12-group human-verifiable fingerprint
   verified?: boolean;
@@ -115,7 +117,7 @@ export interface SettingRecord {
   value: unknown;
 }
 
-/** QR Code Payloads */
+/** QR Code Payloads (Full v1 JSON + Compact Scannable v2 QR with 256-bit PQ key commitment) */
 export interface DeviceLinkQRPayload {
   v: 1;
   kind: 'device_link';
@@ -132,6 +134,21 @@ export interface DeviceLinkQRPayload {
   relayUrl?: string;
 }
 
+export interface CompactDeviceLinkQR {
+  v: 2;
+  k: 'dl';
+  u: string; // userId
+  n: string; // displayName
+  h: string; // base64 SHA-256(ed25519_pub || mlDsa65_pub)
+  e: string; // base64 ed25519PublicKey
+  s: string; // base64 networkSecret
+  t: string; // deviceLinkToken
+  c: string; // challenge
+  g: string; // ed25519Signature
+  d: string; // sourceDeviceLabel
+  r?: string; // optional custom relayUrl
+}
+
 export interface ContactInviteQRPayload {
   v: 1;
   kind: 'contact_invite';
@@ -146,6 +163,20 @@ export interface ContactInviteQRPayload {
   }>;
   relayUrl?: string;
 }
+
+export interface CompactContactInviteQR {
+  v: 2;
+  k: 'ci';
+  u: string; // userId
+  n: string; // displayName
+  h: string; // base64 SHA-256(ed25519_pub || mlDsa65_pub) — full 256-bit PQ key commitment
+  e: string; // base64 ed25519PublicKey
+  s: string; // base64 rendezvousSecret
+  r?: string; // optional custom relayUrl
+}
+
+export type AnyContactInvitePayload = ContactInviteQRPayload | CompactContactInviteQR;
+export type AnyDeviceLinkPayload = DeviceLinkQRPayload | CompactDeviceLinkQR;
 
 /** Blind Signaling Wire Format */
 export interface BlindEnvelope {

@@ -11,24 +11,23 @@ interface QrDisplayCardProps {
 export const QrDisplayCard: React.FC<QrDisplayCardProps> = ({ payload, caption }) => {
   const [dataUrl, setDataUrl] = useState<string>('');
   const [copied, setCopied] = useState(false);
+  const [showRawBundle, setShowRawBundle] = useState(false);
 
   useEffect(() => {
     let active = true;
     QRCode.toDataURL(payload, {
-      errorCorrectionLevel: 'L',
+      errorCorrectionLevel: 'M',
       margin: 2,
-      width: 280,
+      width: 300,
       color: {
         dark: '#090B0E',
-        light: '#F8FAFC',
+        light: '#FFFFFF',
       },
     })
       .then((url) => {
         if (active) setDataUrl(url);
       })
       .catch(() => {
-        // Large ML-DSA-65 public keys exceed QR v40 binary limit when serialized uncompressed;
-        // compress display QR to a compact transport payload or fall back to copyable invite bundle.
         if (active) setDataUrl('');
       });
     return () => {
@@ -49,34 +48,50 @@ export const QrDisplayCard: React.FC<QrDisplayCardProps> = ({ payload, caption }
   return (
     <div className="flex flex-col items-center gap-4">
       {dataUrl ? (
-        <div className="rounded-xl bg-[#F8FAFC] p-3 border border-[#232A35]">
+        <div className="rounded-2xl bg-white p-3.5 border border-[#232A35] shadow-lg">
           <img
             src={dataUrl}
             alt={caption}
-            className="h-56 w-56 object-contain"
+            className="h-64 w-64 object-contain"
           />
         </div>
       ) : (
-        <div className="w-full rounded-xl border border-[#232A35] bg-[#0D1016] p-4 text-left">
-          <p className="text-xs text-[#94A0B2]">
-            Post-quantum ML-DSA-65 bundle ({payload.length.toLocaleString()} bytes) — copy the encrypted invite token below to share out-of-band.
+        <div className="flex h-64 w-64 items-center justify-center rounded-2xl border border-[#232A35] bg-[#0D1016] text-xs text-[#94A0B2]">
+          Generating QR code...
+        </div>
+      )}
+
+      <p className="text-center text-xs text-[#94A0B2] max-w-sm leading-relaxed">{caption}</p>
+
+      <div className="flex flex-wrap items-center justify-center gap-2.5">
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="inline-flex items-center justify-center gap-2 rounded-lg border border-[#2A3342] bg-[#161B23] px-4 py-2.5 text-xs font-medium text-[#F2F4F7] hover:bg-[#1E2530] transition-colors min-h-[42px] whitespace-nowrap shrink-0"
+        >
+          {copied ? <Check className="h-4 w-4 text-[#E2A43B]" /> : <Copy className="h-4 w-4 text-[#94A0B2]" />}
+          <span>{copied ? 'Invite Bundle Copied' : 'Copy Invite Bundle'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setShowRawBundle((v) => !v)}
+          className="inline-flex items-center justify-center rounded-lg px-3 py-2.5 text-xs font-medium text-[#94A0B2] hover:text-[#F2F4F7] transition-colors min-h-[42px] whitespace-nowrap shrink-0"
+        >
+          {showRawBundle ? 'Hide Bundle' : 'View Bundle Text'}
+        </button>
+      </div>
+
+      {showRawBundle && (
+        <div className="w-full rounded-xl border border-[#232A35] bg-[#0D1016] p-3 text-left">
+          <p className="text-[11px] text-[#94A0B2]">
+            For contacts who cannot scan a QR code ({payload.length} bytes):
           </p>
-          <pre className="mt-2 max-h-28 overflow-auto rounded-lg bg-[#090B0E] p-2.5 font-mono text-[11px] text-[#CBD5E1] break-all whitespace-pre-wrap">
+          <pre className="mt-1.5 max-h-24 overflow-auto rounded-lg bg-[#090B0E] p-2.5 font-mono text-[11px] text-[#CBD5E1] break-all whitespace-pre-wrap select-all">
             {payload}
           </pre>
         </div>
       )}
-
-      <p className="text-center text-xs text-[#94A0B2] max-w-xs">{caption}</p>
-
-      <button
-        type="button"
-        onClick={handleCopy}
-        className="inline-flex items-center justify-center gap-2 rounded-lg border border-[#2A3342] bg-[#161B23] px-4 py-2.5 text-sm font-medium text-[#F2F4F7] hover:bg-[#1E2530] transition-colors min-h-[44px] whitespace-nowrap shrink-0"
-      >
-        {copied ? <Check className="h-4 w-4 text-[#E2A43B]" /> : <Copy className="h-4 w-4 text-[#94A0B2]" />}
-        <span>{copied ? 'Bundle Copied' : 'Copy Signed Bundle'}</span>
-      </button>
     </div>
   );
 };
