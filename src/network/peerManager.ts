@@ -17,6 +17,7 @@ import type {
 import {
   computeSafetyNumber,
   computeUserPublicKeyHash,
+  fromBase64,
   randomBytes,
   signChallengeEd25519,
   signDeviceCertificate,
@@ -36,10 +37,13 @@ import {
 } from '../crypto/pqHandshake';
 import {
   DEFAULT_RELAY_URL,
+  PLACEHOLDER_RELAY_URL,
   deleteContact,
   getAllDevices,
   getAllUsers,
+  getPendingOutgoingMessages,
   getSetting,
+  loadDecryptedFile,
   saveEncryptedFile,
   saveEncryptedMessage,
   setDeviceOnlineState,
@@ -57,6 +61,27 @@ import { ChunkedFileTransferEngine } from './fileTransfer';
 
 const PENDING_INVITE_SECRETS_KEY = 'pendingInviteSecrets';
 const MAX_PENDING_INVITE_SECRETS = 20;
+const RELAY_FILE_CHUNK_SIZE = 32 * 1024; // 32 KB chunks for double-encrypted blind relay file fallback
+export const MAX_RELAY_FILE_BYTES = 5 * 1024 * 1024; // 5 MB max over cellular/NAT relay; unlimited over direct P2P
+
+export type PeerTransportMode = 'direct-mesh' | 'webrtc-p2p' | 'pq-relay' | 'offline';
+
+interface InboundRelayFile {
+  fileId: string;
+  msgId: string;
+  chatUserId: string;
+  senderUserId: string;
+  senderDeviceId: string;
+  fileName: string;
+  mimeType: string;
+  size: number;
+  totalChunks: number;
+  fileSha256: string;
+  chunks: Array<Uint8Array | null>;
+  receivedCount: number;
+  receivedBytes: number;
+  startedAt: number;
+}
 
 interface PeerConnectionEntry {
   peerUserId: string;
@@ -64,6 +89,7 @@ interface PeerConnectionEntry {
   peerDeviceLabel: string;
   peerOs: string;
   secretB64: string;
+  roomHash: string;
   pc: RTCPeerConnection;
   chatChannel: RTCDataChannel | null;
   fileChannel: RTCDataChannel | null;
@@ -71,7 +97,9 @@ interface PeerConnectionEntry {
   keys: HybridSessionKeys | null;
   isDirectMesh: boolean;
   connected: boolean;
+  relayConfirmed: boolean;
   createdAt: number;
+  lastSeenAt: number;
   pendingIce: RTCIceCandidateInit[];
 }
 
@@ -145,10 +173,15 @@ export class MeshPeerManager {
 
   private peers = new Map<string, PeerConnectionEntry>(); // keyed by peerDeviceId
   private earlyIceBuffer = new Map<string, RTCIceCandidateInit[]>(); // keyed by fromDeviceId
+  private initiatingPeers = new Set<string>(); // prevents duplicate concurrent offers to same device
+  private flushingPeers = new Set<string>(); // prevents concurrent outbox flushes per device
+  private inboundRelayFiles = new Map<string, InboundRelayFile>();
   private presenceTimer: number | null = null;
+  private livenessTimer: number | null = null;
   private pendingLinkToken: { token: string; challenge: string; expiresAt: number } | null = null;
   private handleOnlineEvent: (() => void) | null = null;
   private handleVisibilityEvent: (() => void) | null = null;
+  private handleWakeEvent: (() => void) | null = null;
 
   // Voice / Video Call state
   private callState: CallState = { phase: 'idle' };
@@ -175,6 +208,8 @@ export class MeshPeerManager {
       // Immediately subscribe & announce presence whenever WebSocket finishes connecting/reconnecting
       if (state === 'connected') {
         void this.subscribeAllTopics().then(() => this.broadcastPresence());
+      } else {
+        this.events.onRosterUpdated?.();
       }
     });
     this.signaling.onMessage((payload, secret) => {
@@ -198,17 +233,38 @@ export class MeshPeerManager {
       void this.broadcastPresence();
     }, 10_000);
 
-    this.handleOnlineEvent = () => {
-      this.signaling.ensureConnected();
-      void this.broadcastPresence();
+    // Expire relay-only peer sessions if the remote peer stops heartbeating for > 40s
+    this.livenessTimer = window.setInterval(() => {
+      const now = Date.now();
+      let changed = false;
+      for (const entry of this.peers.values()) {
+        const hasOpenDc = entry.chatChannel?.readyState === 'open';
+        if (!hasOpenDc && entry.relayConfirmed && now - entry.lastSeenAt > 40_000) {
+          entry.relayConfirmed = false;
+          entry.connected = false;
+          void setDeviceOnlineState(entry.peerDeviceId, false);
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.events.onRosterUpdated?.();
+      }
+    }, 15_000);
+
+    const wakeAndRefresh = () => {
+      this.signaling.pingNow();
+      void this.subscribeAllTopics().then(() => this.broadcastPresence());
     };
+    this.handleOnlineEvent = wakeAndRefresh;
+    this.handleWakeEvent = wakeAndRefresh;
     this.handleVisibilityEvent = () => {
       if (document.visibilityState === 'visible') {
-        this.signaling.ensureConnected();
-        void this.subscribeAllTopics().then(() => this.broadcastPresence());
+        wakeAndRefresh();
       }
     };
     window.addEventListener('online', this.handleOnlineEvent);
+    window.addEventListener('focus', this.handleWakeEvent);
+    window.addEventListener('pageshow', this.handleWakeEvent);
     document.addEventListener('visibilitychange', this.handleVisibilityEvent);
   }
 
@@ -320,18 +376,26 @@ export class MeshPeerManager {
     }
   }
 
+  private isEntryReachable(entry: PeerConnectionEntry): boolean {
+    if (!entry.keys) return false;
+    if (entry.chatChannel?.readyState === 'open') return true;
+    return entry.relayConfirmed && this.signaling.getState() === 'connected';
+  }
+
   /** Reset any stalled unconnected peers, ensure relay connection, and immediately ping peers */
   public async forceReconnect(): Promise<void> {
     for (const [devId, entry] of this.peers.entries()) {
-      if (!entry.connected || entry.chatChannel?.readyState !== 'open') {
+      if (!this.isEntryReachable(entry)) {
         try {
           entry.pc.close();
         } catch {
           // ignore
         }
         this.peers.delete(devId);
+        this.earlyIceBuffer.delete(devId);
       }
     }
+    this.initiatingPeers.clear();
     this.signaling.ensureConnected();
     await this.subscribeAllTopics();
     await this.broadcastPresence();
@@ -341,11 +405,23 @@ export class MeshPeerManager {
   public getConnectedDeviceIds(): string[] {
     const ids: string[] = [];
     for (const [devId, entry] of this.peers.entries()) {
-      if (entry.connected && entry.chatChannel?.readyState === 'open' && entry.keys) {
+      if (this.isEntryReachable(entry)) {
         ids.push(devId);
       }
     }
     return ids;
+  }
+
+  public getTransportModeForDevice(deviceId: string): PeerTransportMode {
+    const entry = this.peers.get(deviceId);
+    if (!entry || !entry.keys) return 'offline';
+    if (entry.chatChannel?.readyState === 'open') {
+      return entry.isDirectMesh ? 'direct-mesh' : 'webrtc-p2p';
+    }
+    if (entry.relayConfirmed && this.signaling.getState() === 'connected') {
+      return 'pq-relay';
+    }
+    return 'offline';
   }
 
   public getSessionFingerprintForDevice(deviceId: string): string | null {
@@ -353,7 +429,8 @@ export class MeshPeerManager {
   }
 
   public isDeviceDirectMesh(deviceId: string): boolean {
-    return this.peers.get(deviceId)?.isDirectMesh ?? false;
+    const entry = this.peers.get(deviceId);
+    return Boolean(entry?.isDirectMesh && entry.chatChannel?.readyState === 'open');
   }
 
   public getCallState(): CallState {
@@ -397,7 +474,7 @@ export class MeshPeerManager {
       c: challenge,
       g: ed25519Signature,
       d: this.localDevice.label,
-      ...(currentRelay && currentRelay !== DEFAULT_RELAY_URL ? { r: currentRelay } : {}),
+      ...(currentRelay && currentRelay !== PLACEHOLDER_RELAY_URL ? { r: currentRelay } : {}),
     };
   }
 
@@ -422,7 +499,7 @@ export class MeshPeerManager {
       h: keyHash,
       e: this.identity.ed25519PublicKey,
       s: rendezvousSecret,
-      ...(currentRelay && currentRelay !== DEFAULT_RELAY_URL ? { r: currentRelay } : {}),
+      ...(currentRelay && currentRelay !== PLACEHOLDER_RELAY_URL ? { r: currentRelay } : {}),
     };
   }
 
@@ -437,12 +514,13 @@ export class MeshPeerManager {
       throw new Error('This invite belongs to your own identity. Use "Link My Device" instead.');
     }
 
-    // Auto-adopt the inviter's custom relay URL if we are on default/empty relay or not connected
+    // Auto-adopt the inviter's working relay URL if we are on placeholder/empty relay or not connected
     const currentRelay = this.signaling.getRelayUrl();
     if (
       inviteRelay &&
-      inviteRelay !== DEFAULT_RELAY_URL &&
+      inviteRelay !== PLACEHOLDER_RELAY_URL &&
       (!currentRelay ||
+        currentRelay === PLACEHOLDER_RELAY_URL ||
         currentRelay === DEFAULT_RELAY_URL ||
         this.signaling.getState() !== 'connected')
     ) {
@@ -588,25 +666,42 @@ export class MeshPeerManager {
 
       // Deterministic glare avoidance: lexicographically smaller deviceId initiates the PQ offer
       const existing = this.peers.get(payload.fromDeviceId);
+      if (existing) {
+        existing.lastSeenAt = Date.now();
+        // Keep active secret aligned with the topic the peer actually reached us on
+        existing.secretB64 = secretB64;
+      }
+
+      const alreadyReachable = existing ? this.isEntryReachable(existing) : false;
+      const recentlyCreated = existing ? Date.now() - existing.createdAt < 8_000 : false;
       const isStaleAttempt =
         existing &&
-        (!existing.connected || existing.chatChannel?.readyState !== 'open') &&
+        !alreadyReachable &&
         Date.now() - existing.createdAt > 12_000;
       const needsConnection =
         !existing ||
-        existing.pc.connectionState === 'failed' ||
-        existing.pc.connectionState === 'closed' ||
-        existing.pc.connectionState === 'disconnected' ||
-        existing.pc.iceConnectionState === 'failed' ||
-        Boolean(isStaleAttempt);
+        (!alreadyReachable &&
+          !recentlyCreated &&
+          (existing.pc.connectionState === 'failed' ||
+            existing.pc.connectionState === 'closed' ||
+            existing.pc.connectionState === 'disconnected' ||
+            existing.pc.iceConnectionState === 'failed' ||
+            Boolean(isStaleAttempt)));
 
       if (needsConnection) {
         if (this.localDevice.deviceId < payload.fromDeviceId) {
-          await this.initiatePeerConnection(
-            payload.fromUserId,
-            payload.deviceCert,
-            secretB64
-          );
+          if (!this.initiatingPeers.has(payload.fromDeviceId)) {
+            this.initiatingPeers.add(payload.fromDeviceId);
+            try {
+              await this.initiatePeerConnection(
+                payload.fromUserId,
+                payload.deviceCert,
+                secretB64
+              );
+            } finally {
+              this.initiatingPeers.delete(payload.fromDeviceId);
+            }
+          }
         } else {
           // Reply with our own presence_hello so the smaller deviceId hears us immediately
           await this.signaling.publish(secretB64, {
@@ -635,6 +730,17 @@ export class MeshPeerManager {
     if (payload.type === 'pq_answer') {
       if (payload.toDeviceId !== this.localDevice.deviceId) return;
       await this.handlePqAnswer(payload);
+      return;
+    }
+
+    if (payload.type === 'pq_relay_packet') {
+      if (payload.toDeviceId !== this.localDevice.deviceId) return;
+      const entry = this.peers.get(payload.fromDeviceId);
+      if (!entry || !entry.keys) return;
+      if (entry.roomHash && payload.roomHash && entry.roomHash !== payload.roomHash) return;
+      entry.lastSeenAt = Date.now();
+      entry.secretB64 = secretB64;
+      await this.handleEncryptedChatPacket(entry, payload.frame);
       return;
     }
 
@@ -823,6 +929,7 @@ export class MeshPeerManager {
       peerDeviceLabel: cert.label,
       peerOs: cert.os,
       secretB64,
+      roomHash: '',
       pc,
       chatChannel: null,
       fileChannel: null,
@@ -830,7 +937,9 @@ export class MeshPeerManager {
       keys: null,
       isDirectMesh: false,
       connected: false,
+      relayConfirmed: false,
       createdAt: Date.now(),
+      lastSeenAt: Date.now(),
       pendingIce: [...bufferedEarlyIce],
     };
 
@@ -843,7 +952,7 @@ export class MeshPeerManager {
       }
       // Prioritize Tailscale/LAN host candidates immediately; slight 150ms yield for non-direct candidates
       const sendCand = () => {
-        void this.signaling.publish(secretB64, {
+        void this.signaling.publish(entry.secretB64, {
           type: 'ice_candidate',
           fromUserId: this.identity.userId,
           fromDeviceId: this.localDevice.deviceId,
@@ -864,6 +973,7 @@ export class MeshPeerManager {
       if (state === 'connected' || iceState === 'connected' || iceState === 'completed') {
         if (entry.chatChannel?.readyState === 'open') {
           entry.connected = true;
+          entry.lastSeenAt = Date.now();
           void setDeviceOnlineState(cert.deviceId, true);
           this.events.onRosterUpdated?.();
         }
@@ -874,8 +984,12 @@ export class MeshPeerManager {
         iceState === 'failed' ||
         iceState === 'closed'
       ) {
-        entry.connected = false;
-        void setDeviceOnlineState(cert.deviceId, false);
+        // Keep session online if PQ encrypted relay transport is confirmed and relay is connected
+        const stillReachable = entry.relayConfirmed && this.signaling.getState() === 'connected';
+        entry.connected = stillReachable;
+        if (!stillReachable) {
+          void setDeviceOnlineState(cert.deviceId, false);
+        }
         this.events.onRosterUpdated?.();
       }
     };
@@ -891,21 +1005,26 @@ export class MeshPeerManager {
     if (dc.label === 'chat-control') {
       entry.chatChannel = dc;
       const markOpen = () => {
-        if (entry.connected) return;
         entry.connected = true;
+        entry.lastSeenAt = Date.now();
         void setDeviceOnlineState(entry.peerDeviceId, true);
         this.events.onRosterUpdated?.();
-        // Sync device roster automatically on connect
+        // Sync device roster and flush any queued offline messages immediately
         void this.sendRosterSyncToPeer(entry);
+        void this.flushPendingMessagesToPeer(entry);
       };
       dc.onopen = markOpen;
       dc.onclose = () => {
-        entry.connected = false;
-        void setDeviceOnlineState(entry.peerDeviceId, false);
+        const stillReachable = entry.relayConfirmed && this.signaling.getState() === 'connected';
+        entry.connected = stillReachable;
+        if (!stillReachable) {
+          void setDeviceOnlineState(entry.peerDeviceId, false);
+        }
         this.events.onRosterUpdated?.();
       };
       dc.onmessage = (event) => {
         if (typeof event.data !== 'string' || !entry.keys) return;
+        entry.lastSeenAt = Date.now();
         void this.handleEncryptedChatPacket(entry, event.data);
       };
       // Handle responder channels that arrive already in 'open' state
@@ -916,6 +1035,7 @@ export class MeshPeerManager {
       entry.fileChannel = dc;
       dc.onmessage = (event) => {
         if (typeof event.data !== 'string' || !entry.keys) return;
+        entry.lastSeenAt = Date.now();
         void this.fileEngine.handleIncomingRawFrame(event.data, entry.keys.sessionKey, dc);
       };
     }
@@ -937,6 +1057,7 @@ export class MeshPeerManager {
     // Hybrid PQ Handshake Step 1: X25519 + ML-KEM-768
     const hs = await createInitiatorHandshake(this.localDevice.deviceId, cert.deviceId);
     entry.handshakeState = hs;
+    entry.roomHash = hs.roomHash;
 
     const offer = await entry.pc.createOffer();
     await entry.pc.setLocalDescription(offer);
@@ -985,6 +1106,7 @@ export class MeshPeerManager {
     });
 
     const entry = this.createPeerEntry(offer.fromUserId, offer.deviceCert, secretB64);
+    entry.roomHash = offer.roomHash;
     entry.pc.ondatachannel = (event) => {
       this.wireDataChannel(entry, event.channel);
     };
@@ -1029,6 +1151,8 @@ export class MeshPeerManager {
   ): Promise<void> {
     const entry = this.peers.get(answer.fromDeviceId);
     if (!entry || !entry.handshakeState) return;
+    // Ignore stale answers that don't match our current offer's roomHash
+    if (entry.handshakeState.roomHash !== answer.roomHash) return;
 
     const peerUser = await this.resolveAndUpgradePeerUser(
       answer.fromUserId,
@@ -1049,12 +1173,33 @@ export class MeshPeerManager {
       answer.mlKem768Ciphertext
     );
     entry.handshakeState = null;
+    entry.relayConfirmed = true;
+    entry.connected = true;
+    entry.lastSeenAt = Date.now();
 
-    await entry.pc.setRemoteDescription(new RTCSessionDescription(answer.sdp));
-    for (const c of entry.pendingIce) {
-      await entry.pc.addIceCandidate(c).catch(() => {});
+    void setDeviceOnlineState(entry.peerDeviceId, true);
+    this.events.onRosterUpdated?.();
+
+    // Confirm PQ session to responder immediately so chat works even behind strict cellular/symmetric NAT
+    await this.sendPacketToPeer(entry, {
+      type: 'pq_session_ack',
+      roomHash: entry.roomHash,
+      fromDeviceId: this.localDevice.deviceId,
+      ts: Date.now(),
+    });
+    void this.sendRosterSyncToPeer(entry);
+    void this.flushPendingMessagesToPeer(entry);
+
+    // Continue direct WebRTC ICE negotiation in background; upgrades seamlessly to direct P2P when open
+    try {
+      await entry.pc.setRemoteDescription(new RTCSessionDescription(answer.sdp));
+      for (const c of entry.pendingIce) {
+        await entry.pc.addIceCandidate(c).catch(() => {});
+      }
+      entry.pendingIce = [];
+    } catch {
+      // Direct WebRTC negotiation failed; PQ encrypted relay transport remains active
     }
-    entry.pendingIce = [];
   }
 
   // ---------------------------------------------------------------------------
@@ -1065,13 +1210,30 @@ export class MeshPeerManager {
     entry: PeerConnectionEntry,
     packet: DataChannelPacket
   ): Promise<boolean> {
-    if (!entry.chatChannel || entry.chatChannel.readyState !== 'open' || !entry.keys) {
-      return false;
-    }
+    if (!entry.keys) return false;
     try {
       const frame = await encryptChannelPacket(entry.keys.sessionKey, packet);
-      entry.chatChannel.send(frame);
-      return true;
+
+      // 1. Primary path: Direct WebRTC P2P DataChannel (LAN / Tailscale / STUN)
+      if (entry.chatChannel && entry.chatChannel.readyState === 'open') {
+        entry.chatChannel.send(frame);
+        return true;
+      }
+
+      // 2. Fallback path: Double-encrypted PQ frame over zero-knowledge blind relay (CGNAT / Cellular NAT)
+      if (entry.relayConfirmed && this.signaling.getState() === 'connected') {
+        await this.signaling.publish(entry.secretB64, {
+          type: 'pq_relay_packet',
+          fromUserId: this.identity.userId,
+          fromDeviceId: this.localDevice.deviceId,
+          toDeviceId: entry.peerDeviceId,
+          roomHash: entry.roomHash,
+          frame,
+        });
+        return true;
+      }
+
+      return false;
     } catch {
       return false;
     }
@@ -1121,7 +1283,8 @@ export class MeshPeerManager {
       senderUserId: this.identity.userId,
       senderDeviceId: this.localDevice.deviceId,
       timestamp,
-      status: deliveredToPeer > 0 ? 'delivered' : 'sent',
+      // Wait for receiver's delivered receipt on peer chats so dropped/offline packets auto-flush on reconnect
+      status: chatUserId === this.identity.userId && deliveredToPeer > 0 ? 'delivered' : 'sent',
       content,
     });
 
@@ -1129,7 +1292,180 @@ export class MeshPeerManager {
     return saved;
   }
 
+  /**
+   * Automatically deliver any locally queued outgoing messages/small files
+   * whenever a contact (or one of our own devices) comes online.
+   */
+  private async flushPendingMessagesToPeer(entry: PeerConnectionEntry): Promise<void> {
+    if (!this.isEntryReachable(entry)) return;
+    if (this.flushingPeers.has(entry.peerDeviceId)) return;
+    this.flushingPeers.add(entry.peerDeviceId);
+    try {
+      const pending = await getPendingOutgoingMessages(
+        entry.peerUserId,
+        this.identity.userId
+      );
+      for (const msg of pending) {
+        if (!this.isEntryReachable(entry)) break;
+        if (msg.content.kind === 'text') {
+          await this.sendPacketToPeer(entry, {
+            type: 'chat_message',
+            msgId: msg.msgId,
+            chatUserId: msg.chatUserId,
+            senderUserId: msg.senderUserId,
+            senderDeviceId: msg.senderDeviceId,
+            senderDeviceLabel: this.localDevice.label,
+            timestamp: msg.timestamp,
+            content: msg.content,
+          });
+        } else if (
+          msg.content.kind === 'file' &&
+          msg.content.fileId &&
+          (msg.content.fileSize ?? 0) <= MAX_RELAY_FILE_BYTES
+        ) {
+          const loaded = await loadDecryptedFile(msg.content.fileId);
+          if (loaded) {
+            const bytes = new Uint8Array(await loaded.blob.arrayBuffer());
+            await this.sendFileOverRelayToEntries({
+              bytes,
+              fileId: msg.content.fileId,
+              msgId: msg.msgId,
+              chatUserId: msg.chatUserId,
+              fileName: loaded.fileName,
+              mimeType: loaded.mimeType,
+              fileSha256: msg.content.fileHash ?? '',
+              entries: [entry],
+            });
+          }
+        }
+      }
+    } finally {
+      this.flushingPeers.delete(entry.peerDeviceId);
+    }
+  }
+
+  private async sendFileOverRelayToEntries(params: {
+    bytes: Uint8Array;
+    fileId: string;
+    msgId: string;
+    chatUserId: string;
+    fileName: string;
+    mimeType: string;
+    fileSha256: string;
+    entries: PeerConnectionEntry[];
+  }): Promise<boolean> {
+    const { bytes, fileId, msgId, chatUserId, fileName, mimeType, fileSha256, entries } = params;
+    const totalChunks = Math.max(1, Math.ceil(bytes.byteLength / RELAY_FILE_CHUNK_SIZE));
+    const startedAt = Date.now();
+
+    const emitProgress = (
+      chunksCompleted: number,
+      transferredBytes: number,
+      status: ActiveFileTransfer['status'],
+      error?: string
+    ) => {
+      const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
+      this.events.onFileTransferProgress?.({
+        fileId,
+        msgId,
+        chatUserId,
+        fileName,
+        mimeType,
+        size: bytes.byteLength,
+        direction: 'upload',
+        transferredBytes,
+        chunksCompleted,
+        totalChunks,
+        status,
+        speedBytesPerSec: Math.round(transferredBytes / elapsedSec),
+        error,
+      });
+    };
+
+    emitProgress(0, 0, 'transferring');
+
+    const startPacket: DataChannelPacket = {
+      type: 'relay_file_start',
+      fileId,
+      msgId,
+      chatUserId,
+      senderUserId: this.identity.userId,
+      senderDeviceId: this.localDevice.deviceId,
+      fileName,
+      mimeType,
+      size: bytes.byteLength,
+      totalChunks,
+      fileSha256,
+    };
+
+    let anySent = false;
+    for (const entry of entries) {
+      const ok = await this.sendPacketToPeer(entry, startPacket);
+      if (ok) anySent = true;
+    }
+    if (!anySent) {
+      emitProgress(0, 0, 'failed', 'Contact went offline before transfer started.');
+      return false;
+    }
+
+    let transferredBytes = 0;
+    for (let i = 0; i < totalChunks; i += 1) {
+      const slice = bytes.subarray(
+        i * RELAY_FILE_CHUNK_SIZE,
+        Math.min(bytes.byteLength, (i + 1) * RELAY_FILE_CHUNK_SIZE)
+      );
+      const chunkPacket: DataChannelPacket = {
+        type: 'relay_file_chunk',
+        fileId,
+        index: i,
+        totalChunks,
+        data: toBase64(slice),
+      };
+      for (const entry of entries) {
+        await this.sendPacketToPeer(entry, chunkPacket);
+      }
+      transferredBytes += slice.byteLength;
+      emitProgress(i + 1, transferredBytes, 'transferring');
+      // Yield gently every 4 chunks so UI and WebSocket stay smooth on mobile
+      if ((i + 1) % 4 === 0) {
+        await new Promise((r) => window.setTimeout(r, 15));
+      }
+    }
+
+    const endPacket: DataChannelPacket = {
+      type: 'relay_file_end',
+      fileId,
+      msgId,
+    };
+    for (const entry of entries) {
+      await this.sendPacketToPeer(entry, endPacket);
+    }
+
+    emitProgress(totalChunks, bytes.byteLength, 'completed');
+    return true;
+  }
+
   public async sendFileMessage(chatUserId: string, file: File): Promise<DecryptedMessage> {
+    const directTargets: Array<{ dc: RTCDataChannel; sessionKey: CryptoKey }> = [];
+    const relayTargets: PeerConnectionEntry[] = [];
+
+    for (const entry of this.peers.values()) {
+      const isRecipientOrOwn =
+        entry.peerUserId === chatUserId || entry.peerUserId === this.identity.userId;
+      if (!isRecipientOrOwn || !entry.keys) continue;
+      if (entry.fileChannel?.readyState === 'open') {
+        directTargets.push({ dc: entry.fileChannel, sessionKey: entry.keys.sessionKey });
+      } else if (this.isEntryReachable(entry)) {
+        relayTargets.push(entry);
+      }
+    }
+
+    if (directTargets.length === 0 && file.size > MAX_RELAY_FILE_BYTES) {
+      throw new Error(
+        'Files over 5 MB require a direct Wi-Fi or Tailscale connection. Send files up to 5 MB over cellular relay, or connect both devices on Wi-Fi.'
+      );
+    }
+
     const msgId = `msg_${crypto.randomUUID()}`;
     const fileId = `file_${crypto.randomUUID()}`;
     const timestamp = Date.now();
@@ -1154,16 +1490,7 @@ export class MeshPeerManager {
       fileHash: fileSha256,
     };
 
-    const targets: Array<{ dc: RTCDataChannel; sessionKey: CryptoKey }> = [];
-    for (const entry of this.peers.values()) {
-      if (
-        (entry.peerUserId === chatUserId || entry.peerUserId === this.identity.userId) &&
-        entry.fileChannel?.readyState === 'open' &&
-        entry.keys
-      ) {
-        targets.push({ dc: entry.fileChannel, sessionKey: entry.keys.sessionKey });
-      }
-    }
+    const hasTargets = directTargets.length > 0 || relayTargets.length > 0;
 
     const saved = await saveEncryptedMessage({
       msgId,
@@ -1171,12 +1498,12 @@ export class MeshPeerManager {
       senderUserId: this.identity.userId,
       senderDeviceId: this.localDevice.deviceId,
       timestamp,
-      status: targets.length > 0 ? 'sending' : 'sent',
+      status: hasTargets ? 'sending' : 'sent',
       content,
     });
     this.events.onMessage?.(saved);
 
-    if (targets.length > 0) {
+    if (directTargets.length > 0) {
       void this.fileEngine
         .sendFileOverChannels({
           file,
@@ -1186,12 +1513,30 @@ export class MeshPeerManager {
           senderUserId: this.identity.userId,
           senderDeviceId: this.localDevice.deviceId,
           fileSha256,
-          targets,
+          targets: directTargets,
         })
         .then(async () => {
           await updateMessageStatus(msgId, 'delivered');
           this.events.onReceipt?.(msgId, 'delivered', this.localDevice.label);
         });
+    }
+
+    if (relayTargets.length > 0 && file.size <= MAX_RELAY_FILE_BYTES) {
+      void this.sendFileOverRelayToEntries({
+        bytes: fileBytes,
+        fileId,
+        msgId,
+        chatUserId,
+        fileName: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        fileSha256,
+        entries: relayTargets,
+      }).then(async (ok) => {
+        if (ok) {
+          await updateMessageStatus(msgId, 'delivered');
+          this.events.onReceipt?.(msgId, 'delivered', this.localDevice.label);
+        }
+      });
     }
 
     return saved;
@@ -1347,6 +1692,194 @@ export class MeshPeerManager {
           readAt: packet.ts,
         });
         this.events.onReceipt?.(packet.msgId, packet.status, packet.byDevice);
+        break;
+      }
+
+      case 'pq_session_ack': {
+        if (!entry.relayConfirmed) {
+          entry.relayConfirmed = true;
+          entry.connected = true;
+          entry.lastSeenAt = Date.now();
+          void setDeviceOnlineState(entry.peerDeviceId, true);
+          this.events.onRosterUpdated?.();
+          void this.sendRosterSyncToPeer(entry);
+          void this.flushPendingMessagesToPeer(entry);
+        }
+        break;
+      }
+
+      case 'relay_file_start': {
+        if (packet.size > MAX_RELAY_FILE_BYTES) return;
+        const resolvedChatUserId =
+          packet.senderUserId === this.identity.userId
+            ? packet.chatUserId
+            : packet.senderUserId;
+        this.inboundRelayFiles.set(packet.fileId, {
+          fileId: packet.fileId,
+          msgId: packet.msgId,
+          chatUserId: resolvedChatUserId,
+          senderUserId: packet.senderUserId,
+          senderDeviceId: packet.senderDeviceId,
+          fileName: packet.fileName,
+          mimeType: packet.mimeType,
+          size: packet.size,
+          totalChunks: packet.totalChunks,
+          fileSha256: packet.fileSha256,
+          chunks: new Array<Uint8Array | null>(packet.totalChunks).fill(null),
+          receivedCount: 0,
+          receivedBytes: 0,
+          startedAt: Date.now(),
+        });
+        this.events.onFileTransferProgress?.({
+          fileId: packet.fileId,
+          msgId: packet.msgId,
+          chatUserId: resolvedChatUserId,
+          fileName: packet.fileName,
+          mimeType: packet.mimeType,
+          size: packet.size,
+          direction: 'download',
+          transferredBytes: 0,
+          chunksCompleted: 0,
+          totalChunks: packet.totalChunks,
+          status: 'transferring',
+          speedBytesPerSec: 0,
+        });
+        break;
+      }
+
+      case 'relay_file_chunk': {
+        const state = this.inboundRelayFiles.get(packet.fileId);
+        if (!state || packet.index < 0 || packet.index >= state.totalChunks) return;
+        if (state.chunks[packet.index] === null) {
+          const bytes = fromBase64(packet.data);
+          state.chunks[packet.index] = bytes;
+          state.receivedCount += 1;
+          state.receivedBytes += bytes.byteLength;
+          const elapsedSec = Math.max(0.1, (Date.now() - state.startedAt) / 1000);
+          this.events.onFileTransferProgress?.({
+            fileId: state.fileId,
+            msgId: state.msgId,
+            chatUserId: state.chatUserId,
+            fileName: state.fileName,
+            mimeType: state.mimeType,
+            size: state.size,
+            direction: 'download',
+            transferredBytes: state.receivedBytes,
+            chunksCompleted: state.receivedCount,
+            totalChunks: state.totalChunks,
+            status: 'transferring',
+            speedBytesPerSec: Math.round(state.receivedBytes / elapsedSec),
+          });
+        }
+        break;
+      }
+
+      case 'relay_file_end': {
+        const state = this.inboundRelayFiles.get(packet.fileId);
+        if (!state) return;
+        this.inboundRelayFiles.delete(packet.fileId);
+
+        if (state.receivedCount < state.totalChunks) {
+          this.events.onFileTransferProgress?.({
+            fileId: state.fileId,
+            msgId: state.msgId,
+            chatUserId: state.chatUserId,
+            fileName: state.fileName,
+            mimeType: state.mimeType,
+            size: state.size,
+            direction: 'download',
+            transferredBytes: state.receivedBytes,
+            chunksCompleted: state.receivedCount,
+            totalChunks: state.totalChunks,
+            status: 'failed',
+            speedBytesPerSec: 0,
+            error: 'Transfer incomplete. Ask sender to retry.',
+          });
+          return;
+        }
+
+        const merged = new Uint8Array(state.receivedBytes);
+        let offset = 0;
+        for (const chunk of state.chunks) {
+          if (chunk) {
+            merged.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
+        }
+
+        // Verify SHA-256 integrity if provided
+        if (state.fileSha256) {
+          const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', merged));
+          const computedHex = Array.from(digest)
+            .map((b) => b.toString(16).padStart(2, '0'))
+            .join('');
+          if (computedHex !== state.fileSha256) {
+            this.events.onFileTransferProgress?.({
+              fileId: state.fileId,
+              msgId: state.msgId,
+              chatUserId: state.chatUserId,
+              fileName: state.fileName,
+              mimeType: state.mimeType,
+              size: state.size,
+              direction: 'download',
+              transferredBytes: state.receivedBytes,
+              chunksCompleted: state.receivedCount,
+              totalChunks: state.totalChunks,
+              status: 'failed',
+              speedBytesPerSec: 0,
+              error: 'File SHA-256 integrity check failed.',
+            });
+            return;
+          }
+        }
+
+        await saveEncryptedFile({
+          fileId: state.fileId,
+          msgId: state.msgId,
+          fileName: state.fileName,
+          mimeType: state.mimeType,
+          bytes: merged,
+        });
+
+        await this.handleInboundFileCompleted({
+          fileId: state.fileId,
+          msgId: state.msgId,
+          chatUserId: state.chatUserId,
+          senderUserId: state.senderUserId,
+          senderDeviceId: state.senderDeviceId,
+          fileName: state.fileName,
+          mimeType: state.mimeType,
+          size: merged.byteLength,
+          fileHash: state.fileSha256,
+        });
+
+        this.events.onFileTransferProgress?.({
+          fileId: state.fileId,
+          msgId: state.msgId,
+          chatUserId: state.chatUserId,
+          fileName: state.fileName,
+          mimeType: state.mimeType,
+          size: merged.byteLength,
+          direction: 'download',
+          transferredBytes: merged.byteLength,
+          chunksCompleted: state.totalChunks,
+          totalChunks: state.totalChunks,
+          status: 'completed',
+          speedBytesPerSec: 0,
+        });
+
+        if (state.senderUserId !== this.identity.userId) {
+          await this.sendPacketToPeer(entry, {
+            type: 'receipt',
+            status: 'delivered',
+            msgId: state.msgId,
+            chatUserId: state.chatUserId,
+            byUserId: this.identity.userId,
+            byDevice: this.localDevice.label,
+            byDeviceId: this.localDevice.deviceId,
+            ts: Date.now(),
+          });
+        }
         break;
       }
 
@@ -1840,9 +2373,15 @@ export class MeshPeerManager {
 
   public destroy(): void {
     if (this.presenceTimer !== null) window.clearInterval(this.presenceTimer);
+    if (this.livenessTimer !== null) window.clearInterval(this.livenessTimer);
     if (this.handleOnlineEvent) {
       window.removeEventListener('online', this.handleOnlineEvent);
       this.handleOnlineEvent = null;
+    }
+    if (this.handleWakeEvent) {
+      window.removeEventListener('focus', this.handleWakeEvent);
+      window.removeEventListener('pageshow', this.handleWakeEvent);
+      this.handleWakeEvent = null;
     }
     if (this.handleVisibilityEvent) {
       document.removeEventListener('visibilitychange', this.handleVisibilityEvent);
@@ -1857,6 +2396,10 @@ export class MeshPeerManager {
       }
     }
     this.peers.clear();
+    this.earlyIceBuffer.clear();
+    this.initiatingPeers.clear();
+    this.flushingPeers.clear();
+    this.inboundRelayFiles.clear();
     this.signaling.destroy();
   }
 }

@@ -1,16 +1,24 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { Html5Qrcode } from 'html5-qrcode';
-import { Camera, CameraOff, Check, ClipboardPaste, Copy } from 'lucide-react';
+import { Camera, CameraOff, Check, ClipboardPaste, Copy, Share2 } from 'lucide-react';
 
 interface QrDisplayCardProps {
   payload: string;
   caption: string;
+  shareUrl?: string;
+  shareTitle?: string;
 }
 
-export const QrDisplayCard: React.FC<QrDisplayCardProps> = ({ payload, caption }) => {
+export const QrDisplayCard: React.FC<QrDisplayCardProps> = ({
+  payload,
+  caption,
+  shareUrl,
+  shareTitle = 'Join me on MeshVault',
+}) => {
   const [dataUrl, setDataUrl] = useState<string>('');
   const [copied, setCopied] = useState(false);
+  const [linkCopied, setLinkCopied] = useState(false);
   const [showRawBundle, setShowRawBundle] = useState(false);
 
   useEffect(() => {
@@ -45,6 +53,30 @@ export const QrDisplayCard: React.FC<QrDisplayCardProps> = ({ payload, caption }
     }
   };
 
+  const handleShareLink = async () => {
+    if (!shareUrl) return;
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: shareTitle,
+          text: 'Tap this private MeshVault invite link to pair with me:',
+          url: shareUrl,
+        });
+        return;
+      } catch (err) {
+        // If user cancelled the share sheet, do nothing; otherwise fall back to copy
+        if (err instanceof Error && err.name === 'AbortError') return;
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setLinkCopied(true);
+      window.setTimeout(() => setLinkCopied(false), 2200);
+    } catch {
+      // ignore clipboard denial
+    }
+  };
+
   return (
     <div className="flex flex-col items-center gap-4">
       {dataUrl ? (
@@ -64,13 +96,24 @@ export const QrDisplayCard: React.FC<QrDisplayCardProps> = ({ payload, caption }
       <p className="text-center text-xs text-[#94A0B2] max-w-sm leading-relaxed">{caption}</p>
 
       <div className="flex flex-wrap items-center justify-center gap-2.5">
+        {shareUrl && (
+          <button
+            type="button"
+            onClick={() => void handleShareLink()}
+            className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#E2A43B] px-4 py-2.5 text-xs font-semibold text-[#090B0E] hover:bg-[#ECA83E] transition-colors min-h-[42px] whitespace-nowrap shrink-0"
+          >
+            {linkCopied ? <Check className="h-4 w-4" /> : <Share2 className="h-4 w-4" />}
+            <span>{linkCopied ? 'Invite Link Copied' : 'Share Invite Link'}</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={handleCopy}
           className="inline-flex items-center justify-center gap-2 rounded-lg border border-[#2A3342] bg-[#161B23] px-4 py-2.5 text-xs font-medium text-[#F2F4F7] hover:bg-[#1E2530] transition-colors min-h-[42px] whitespace-nowrap shrink-0"
         >
           {copied ? <Check className="h-4 w-4 text-[#E2A43B]" /> : <Copy className="h-4 w-4 text-[#94A0B2]" />}
-          <span>{copied ? 'Invite Bundle Copied' : 'Copy Invite Bundle'}</span>
+          <span>{copied ? 'Code Copied' : 'Copy Code'}</span>
         </button>
 
         <button
@@ -78,7 +121,7 @@ export const QrDisplayCard: React.FC<QrDisplayCardProps> = ({ payload, caption }
           onClick={() => setShowRawBundle((v) => !v)}
           className="inline-flex items-center justify-center rounded-lg px-3 py-2.5 text-xs font-medium text-[#94A0B2] hover:text-[#F2F4F7] transition-colors min-h-[42px] whitespace-nowrap shrink-0"
         >
-          {showRawBundle ? 'Hide Bundle' : 'View Bundle Text'}
+          {showRawBundle ? 'Hide Text' : 'Show Text'}
         </button>
       </div>
 
@@ -222,7 +265,7 @@ export const QrScannerPanel: React.FC<QrScannerPanelProps> = ({
       <form onSubmit={handleManualSubmit} className="space-y-2.5">
         <div className="flex items-center justify-between">
           <label className="text-xs font-medium text-[#94A0B2]">
-            Or paste signed QR bundle directly
+            Or paste an invite link or code
           </label>
           <button
             type="button"
@@ -245,7 +288,7 @@ export const QrScannerPanel: React.FC<QrScannerPanelProps> = ({
           disabled={!manualInput.trim()}
           className="w-full rounded-xl bg-[#E2A43B] px-4 py-2.5 text-sm font-semibold text-[#090B0E] hover:bg-[#ECA83E] disabled:opacity-40 disabled:cursor-not-allowed transition-colors min-h-[44px]"
         >
-          Verify & Import Bundle
+          Add Contact
         </button>
       </form>
     </div>

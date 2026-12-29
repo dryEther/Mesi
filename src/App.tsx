@@ -11,6 +11,8 @@ import type {
 } from './types/protocol';
 import {
   DEFAULT_RELAY_URL,
+  HAS_CONFIGURED_DEFAULT_RELAY,
+  PLACEHOLDER_RELAY_URL,
   getAllDevices,
   getAllMessages,
   getAllUsers,
@@ -25,6 +27,10 @@ import { MeshPeerManager } from './network/peerManager';
 import { normalizeRelayUrl, type RelayConnectionState } from './network/signaling';
 import { hasDevBypass, isStandalonePWA, usePWAInstall } from './hooks/usePWAInstall';
 import { usePWAUpdate } from './hooks/usePWAUpdate';
+import {
+  capturePendingInviteFromUrl,
+  clearPendingInviteStorage,
+} from './utils/inviteLink';
 import { LandingPage } from './components/LandingPage';
 import { Onboarding } from './components/Onboarding';
 import { ChatSidebar } from './components/ChatSidebar';
@@ -60,6 +66,11 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('contact');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [pendingInvite, setPendingInvite] = useState<AnyContactInvitePayload | null>(() =>
+    capturePendingInviteFromUrl()
+  );
+  const [acceptingInvite, setAcceptingInvite] = useState(false);
+  const [peerManagerReady, setPeerManagerReady] = useState(false);
 
   const peerManagerRef = useRef<MeshPeerManager | null>(null);
   const activeChatRef = useRef<string | null>(null);
@@ -151,7 +162,16 @@ export default function App() {
       ]);
       if (cancelled) return;
 
-      const normalizedRelay = normalizeRelayUrl(savedRelay);
+      let effectiveRelay = savedRelay;
+      if (
+        HAS_CONFIGURED_DEFAULT_RELAY &&
+        (!savedRelay || savedRelay === PLACEHOLDER_RELAY_URL)
+      ) {
+        effectiveRelay = DEFAULT_RELAY_URL;
+        await setSetting('signalingUrl', DEFAULT_RELAY_URL);
+      }
+
+      const normalizedRelay = normalizeRelayUrl(effectiveRelay);
       setRelayUrl(normalizedRelay);
       setStrictPqCalls(savedStrictPq);
       setAutoApplyUpdates(savedAutoUpdate);
@@ -215,15 +235,29 @@ export default function App() {
 
       peerManagerRef.current = manager;
       await manager.start();
-      setConnectedDeviceIds(manager.getConnectedDeviceIds());
+      if (!cancelled) {
+        setPeerManagerReady(true);
+        setConnectedDeviceIds(manager.getConnectedDeviceIds());
+      }
     })();
 
     return () => {
       cancelled = true;
+      setPeerManagerReady(false);
       peerManagerRef.current?.destroy();
       peerManagerRef.current = null;
     };
   }, [identity, localDevice, refreshLocalStore, showToast]);
+
+  // Dismiss any pending invite link that belongs to our own identity
+  useEffect(() => {
+    if (!pendingInvite || !identity) return;
+    const inviteUserId = pendingInvite.v === 2 ? pendingInvite.u : pendingInvite.userId;
+    if (inviteUserId === identity.userId) {
+      clearPendingInviteStorage();
+      setPendingInvite(null);
+    }
+  }, [pendingInvite, identity]);
 
   // Sync read receipts across own devices & contacts whenever user opens a chat
   useEffect(() => {
@@ -407,8 +441,8 @@ export default function App() {
           getSessionFingerprint={(devId) =>
             peerManagerRef.current?.getSessionFingerprintForDevice(devId) ?? null
           }
-          isDirectMesh={(devId) =>
-            peerManagerRef.current?.isDeviceDirectMesh(devId) ?? false
+          getTransportMode={(devId) =>
+            peerManagerRef.current?.getTransportModeForDevice(devId) ?? 'offline'
           }
           onBack={() => setActiveChatUserId(null)}
           onSendMessage={async (text) => {
@@ -419,7 +453,13 @@ export default function App() {
             if (!activeChatUserId || !peerManagerRef.current) return;
             const arr = Array.from(files);
             for (const f of arr) {
-              await peerManagerRef.current.sendFileMessage(activeChatUserId, f);
+              try {
+                await peerManagerRef.current.sendFileMessage(activeChatUserId, f);
+              } catch (err) {
+                showToast(
+                  err instanceof Error ? err.message : `Could not send ${f.name}.`
+                );
+              }
             }
           }}
           onStartCall={async (mediaType) => {
@@ -562,13 +602,71 @@ export default function App() {
         }}
       />
 
+      {/* 1-Tap Invite Link Confirmation Prompt */}
+      {pendingInvite && peerManagerReady && (
+        <div className="fixed bottom-4 left-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 rounded-2xl border border-[#E2A43B]/45 bg-[#11151B]/95 p-4 shadow-2xl backdrop-blur-md">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-[#F2F4F7] truncate">
+                Add {pendingInvite.v === 2 ? pendingInvite.n : pendingInvite.displayName}?
+              </p>
+              <p className="mt-0.5 text-xs text-[#94A0B2]">
+                Tap once to pair privately and start messaging.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={acceptingInvite}
+                onClick={() => {
+                  clearPendingInviteStorage();
+                  setPendingInvite(null);
+                }}
+                className="rounded-lg px-3 py-2 text-xs font-medium text-[#94A0B2] hover:text-[#F2F4F7] min-h-[38px]"
+              >
+                Ignore
+              </button>
+              <button
+                type="button"
+                disabled={acceptingInvite}
+                onClick={() => {
+                  if (!peerManagerRef.current) return;
+                  setAcceptingInvite(true);
+                  void peerManagerRef.current
+                    .addContactFromInvite(pendingInvite)
+                    .then(async (added) => {
+                      if (peerManagerRef.current) {
+                        setRelayUrl(peerManagerRef.current.signaling.getRelayUrl());
+                      }
+                      clearPendingInviteStorage();
+                      setPendingInvite(null);
+                      await refreshLocalStore();
+                      setActiveChatUserId(added.userId);
+                      showToast(`Paired with ${added.displayName}.`);
+                    })
+                    .catch((err) => {
+                      showToast(
+                        err instanceof Error ? err.message : 'Could not add contact from invite link.'
+                      );
+                    })
+                    .finally(() => setAcceptingInvite(false));
+                }}
+                className="rounded-lg bg-[#E2A43B] px-3.5 py-2 text-xs font-semibold text-[#090B0E] hover:bg-[#ECA83E] disabled:opacity-50 transition-colors min-h-[38px] whitespace-nowrap"
+              >
+                {acceptingInvite ? 'Adding...' : 'Add Contact'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Zero-Data-Loss One-Click Update Banner */}
-      {updateBanner}
+      {!pendingInvite && updateBanner}
 
       {/* Non-intrusive Offline Indicator */}
       {!isOnline && (
         <div className="fixed bottom-4 left-4 z-50 rounded-xl border border-amber-500/40 bg-[#18140C] px-3.5 py-2 text-xs font-medium text-amber-200 shadow-lg">
-          Offline Mode — Encrypted local vault remains available
+          Offline — messages will send automatically once back online
         </div>
       )}
 

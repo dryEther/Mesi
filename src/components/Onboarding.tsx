@@ -25,6 +25,7 @@ import {
   upsertUser,
 } from '../storage/db';
 import { BlindSignalingClient } from '../network/signaling';
+import { parseInviteInput } from '../utils/inviteLink';
 import { QrScannerPanel } from './QrCodeTools';
 
 interface OnboardingProps {
@@ -112,7 +113,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({
     setStatusMessage('Verifying signed device link QR...');
 
     try {
-      const parsed = JSON.parse(rawText) as AnyDeviceLinkPayload;
+      const parsed = JSON.parse(parseInviteInput(rawText)) as AnyDeviceLinkPayload;
       if (
         !(parsed.v === 2 && parsed.k === 'dl') &&
         !(parsed.v === 1 && parsed.kind === 'device_link')
@@ -166,8 +167,18 @@ export const Onboarding: React.FC<OnboardingProps> = ({
       const approved = await new Promise<
         Extract<SignalingPayload, { type: 'device_link_approved' }>
       >((resolve, reject) => {
-        const timeout = window.setTimeout(() => {
+        let retryInterval = 0;
+        let unsubState: (() => void) | null = null;
+
+        const cleanup = () => {
+          window.clearTimeout(timeout);
+          if (retryInterval) window.clearInterval(retryInterval);
           unsub();
+          unsubState?.();
+        };
+
+        const timeout = window.setTimeout(() => {
+          cleanup();
           reject(
             new Error(
               'Timed out waiting for approval from your primary device. Keep the Link Device QR open on your other device and retry.'
@@ -181,13 +192,12 @@ export const Onboarding: React.FC<OnboardingProps> = ({
             payload.token === deviceLinkToken &&
             payload.targetDeviceId === localDevice.deviceId
           ) {
-            window.clearTimeout(timeout);
-            unsub();
+            cleanup();
             resolve(payload);
           }
         });
 
-        // Send device registration request and retry every 3s until approved
+        // Send device registration request immediately on connect and retry every 3s until approved
         const sendReq = () => {
           void sig.publish(networkSecret, {
             type: 'device_link_request',
@@ -201,18 +211,13 @@ export const Onboarding: React.FC<OnboardingProps> = ({
             challengeSignature,
           });
         };
+        unsubState = sig.onStateChange((state) => {
+          if (state === 'connected') {
+            sendReq();
+          }
+        });
         sendReq();
-        const retryInterval = window.setInterval(sendReq, 3000);
-        const origResolve = resolve;
-        resolve = (val) => {
-          window.clearInterval(retryInterval);
-          origResolve(val);
-        };
-        const origReject = reject;
-        reject = (err) => {
-          window.clearInterval(retryInterval);
-          origReject(err);
-        };
+        retryInterval = window.setInterval(sendReq, 3000);
       });
 
       const approvedPubKeys = {

@@ -30,6 +30,7 @@ import type {
 import { loadDecryptedFile } from '../storage/db';
 import { triggerBlobDownload } from '../network/fileTransfer';
 import type { RelayConnectionState } from '../network/signaling';
+import type { PeerTransportMode } from '../network/peerManager';
 
 interface ChatWindowProps {
   identity: UserIdentitySecrets;
@@ -42,7 +43,7 @@ interface ChatWindowProps {
   strictPqCalls: boolean;
   relayState: RelayConnectionState;
   getSessionFingerprint: (deviceId: string) => string | null;
-  isDirectMesh: (deviceId: string) => boolean;
+  getTransportMode: (deviceId: string) => PeerTransportMode;
   onBack: () => void;
   onSendMessage: (text: string) => Promise<void>;
   onSendFiles: (files: FileList | File[]) => Promise<void>;
@@ -161,7 +162,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   strictPqCalls,
   relayState,
   getSessionFingerprint,
-  isDirectMesh,
+  getTransportMode,
   onBack,
   onSendMessage,
   onSendFiles,
@@ -318,14 +319,16 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 <h2 className="font-display text-base font-bold text-[#F2F4F7] truncate">
                   {isSelfChat ? 'My Devices' : contact.displayName}
                 </h2>
-                <span className="text-xs text-[#94A0B2] whitespace-nowrap">
+                <span
+                  className={`text-xs whitespace-nowrap ${
+                    onlineDevices.length > 0 ? 'text-emerald-400' : 'text-[#94A0B2]'
+                  }`}
+                >
                   {onlineDevices.length > 0
                     ? `Online · ${onlineDevices.length} ${
                         onlineDevices.length === 1 ? 'device' : 'devices'
                       }`
-                    : `Offline · ${contactDevices.length} ${
-                        contactDevices.length === 1 ? 'device' : 'devices'
-                      }`}
+                    : 'Offline'}
                 </span>
                 {!isSelfChat && onlineDevices.length === 0 && (
                   <div className="flex items-center gap-2">
@@ -341,7 +344,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                       className="inline-flex items-center gap-1 text-xs font-medium text-[#E2A43B] hover:text-[#F0B85A] disabled:opacity-50 whitespace-nowrap"
                     >
                       <RefreshCw className={`h-3 w-3 ${reconnecting ? 'animate-spin' : ''}`} />
-                      <span>{reconnecting ? 'Pinging...' : 'Reconnect'}</span>
+                      <span>{reconnecting ? 'Checking...' : 'Retry'}</span>
                     </button>
                     {relayState !== 'connected' && (
                       <button
@@ -503,11 +506,19 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   : ' · Waiting for direct peer session'}
               </p>
               <p className="text-[11px] text-[#6B778C]">
-                {connectedSet.has(inspectedDevice.deviceId)
-                  ? isDirectMesh(inspectedDevice.deviceId)
-                    ? 'Connected via Direct Mesh / LAN (ML-KEM-768 + X25519 verified)'
-                    : 'Connected via WebRTC P2P (ML-KEM-768 + X25519 verified)'
-                  : `Last seen ${new Date(inspectedDevice.lastSeen).toLocaleString()}`}
+                {(() => {
+                  const mode = getTransportMode(inspectedDevice.deviceId);
+                  if (mode === 'direct-mesh') {
+                    return 'Connected via Direct Mesh / LAN (ML-KEM-768 + X25519 verified)';
+                  }
+                  if (mode === 'webrtc-p2p') {
+                    return 'Connected via Direct WebRTC P2P (ML-KEM-768 + X25519 verified)';
+                  }
+                  if (mode === 'pq-relay') {
+                    return 'Connected via PQ Encrypted Blind Relay · NAT Traversal (ML-KEM-768 + X25519 verified)';
+                  }
+                  return `Last seen ${new Date(inspectedDevice.lastSeen).toLocaleString()}`;
+                })()}
               </p>
             </div>
             <button
@@ -575,6 +586,10 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                       title={
                         msg.status === 'read' && msg.content.readByDevice
                           ? `Read on ${msg.content.readByDevice}`
+                          : msg.status === 'delivered'
+                          ? 'Delivered'
+                          : msg.status === 'sent'
+                          ? 'Queued — delivers automatically when online'
                           : msg.status
                       }
                       className="inline-flex items-center"
@@ -664,6 +679,12 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         onSubmit={handleSubmit}
         className="border-t border-[#1D232D] bg-[#0C0F14] px-4 py-3 pb-safe"
       >
+        {!isSelfChat && onlineDevices.length === 0 && (
+          <p className="mb-2 text-[11px] text-[#94A0B2]">
+            {contact.displayName} is currently offline. Messages you send stay encrypted on your
+            device and deliver automatically as soon as they open MeshVault.
+          </p>
+        )}
         <input
           ref={fileInputRef}
           type="file"

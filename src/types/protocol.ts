@@ -229,6 +229,14 @@ export type SignalingPayload =
       candidate: RTCIceCandidateInit;
     }
   | {
+      type: 'pq_relay_packet';
+      fromUserId: string;
+      fromDeviceId: string;
+      toDeviceId: string;
+      roomHash: string;
+      frame: string; // AES-256-GCM EncryptedChannelFrame JSON using hybrid ML-KEM-768 + X25519 sessionKey
+    }
+  | {
       type: 'device_link_request';
       token: string;
       newDeviceId: string;
@@ -281,6 +289,37 @@ export type DataChannelPacket =
       userId: string;
       devices: DeviceRecord[];
       contacts?: UserRecord[];
+    }
+  | {
+      type: 'pq_session_ack';
+      roomHash: string;
+      fromDeviceId: string;
+      ts: number;
+    }
+  | {
+      type: 'relay_file_start';
+      fileId: string;
+      msgId: string;
+      chatUserId: string;
+      senderUserId: string;
+      senderDeviceId: string;
+      fileName: string;
+      mimeType: string;
+      size: number;
+      totalChunks: number;
+      fileSha256: string;
+    }
+  | {
+      type: 'relay_file_chunk';
+      fileId: string;
+      index: number;
+      totalChunks: number;
+      data: string;
+    }
+  | {
+      type: 'relay_file_end';
+      fileId: string;
+      msgId: string;
     }
   | {
       type: 'call_offer';

@@ -274,17 +274,15 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
 
                   <div className="mt-0.5 flex items-center justify-between gap-2">
                     <p className="text-xs text-[#94A0B2] truncate">
-                      {isOnline
-                        ? `Online · ${onlineDevices.length} ${
-                            onlineDevices.length === 1 ? 'device' : 'devices'
-                          }`
-                        : summary?.lastMessage
+                      {summary?.lastMessage
                         ? summary.lastMessage.content.kind === 'file'
                           ? `File: ${summary.lastMessage.content.fileName}`
                           : summary.lastMessage.content.text
-                        : `Offline · ${peerDevices.length} ${
-                            peerDevices.length === 1 ? 'device' : 'devices'
-                          }`}
+                        : isOnline
+                        ? 'Online'
+                        : peerDevices.length > 0
+                        ? 'Offline'
+                        : 'Waiting to connect'}
                     </p>
 
                     {summary && summary.unreadCount > 0 && (
@@ -314,10 +312,10 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
           }`}
         >
           {relayState === 'connected'
-            ? 'Relay Connected'
+            ? 'Connected'
             : relayState === 'connecting'
-            ? 'Connecting Relay...'
-            : 'Relay Disconnected · Setup'}
+            ? 'Reconnecting...'
+            : 'Offline · Setup Relay'}
         </button>
         <button
           type="button"

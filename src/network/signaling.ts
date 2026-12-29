@@ -58,6 +58,7 @@ export class BlindSignalingClient {
   private reconnectTimer: number | null = null;
   private rotationTimer: number | null = null;
   private pingTimer: number | null = null;
+  private pongTimer: number | null = null;
   private reconnectAttempt = 0;
   private destroyed = false;
   private seenEnvelopeHashes = new Set<string>();
@@ -145,6 +146,10 @@ export class BlindSignalingClient {
         if (typeof event.data !== 'string') return;
         try {
           const parsed = JSON.parse(event.data);
+          if (parsed.op === 'pong') {
+            this.clearPongTimeout();
+            return;
+          }
           if (parsed.topic && parsed.nonce && parsed.ciphertext) {
             void this.handleIncomingEnvelope(parsed as BlindEnvelope);
           }
@@ -209,16 +214,48 @@ export class BlindSignalingClient {
     }, delay);
   }
 
+  private clearPongTimeout(): void {
+    if (this.pongTimer !== null) {
+      window.clearTimeout(this.pongTimer);
+      this.pongTimer = null;
+    }
+  }
+
+  /** Actively verify the WebSocket is alive; force-reconnect within 8s if it's a zombie mobile socket */
+  public pingNow(): void {
+    if (this.destroyed) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      this.ensureConnected();
+      return;
+    }
+    if (this.pongTimer !== null) return;
+    const activeSocket = this.ws;
+    this.sendRaw({ op: 'ping' });
+    this.pongTimer = window.setTimeout(() => {
+      this.pongTimer = null;
+      if (this.destroyed || this.ws !== activeSocket) return;
+      // Zombie socket detected (common after mobile wake or Wi-Fi <-> 5G handoff)
+      this.ws = null;
+      this.stopPingLoop();
+      try {
+        activeSocket.close();
+      } catch {
+        // ignore
+      }
+      this.reconnectAttempt = 0;
+      this.connect();
+    }, 8_000);
+  }
+
   private startPingLoop(): void {
     this.stopPingLoop();
     this.pingTimer = window.setInterval(() => {
-      if (this.ws?.readyState === WebSocket.OPEN) {
-        this.sendRaw({ op: 'ping' });
-      }
-    }, 25_000);
+      this.pingNow();
+    }, 20_000);
   }
 
   private stopPingLoop(): void {
+    this.clearPongTimeout();
     if (this.pingTimer !== null) {
       window.clearInterval(this.pingTimer);
       this.pingTimer = null;
@@ -337,7 +374,7 @@ export class BlindSignalingClient {
     const key = `${env.topic.slice(0, 12)}:${env.nonce}`;
     if (this.seenEnvelopeHashes.has(key)) return true;
     this.seenEnvelopeHashes.add(key);
-    if (this.seenEnvelopeHashes.size > 400) {
+    if (this.seenEnvelopeHashes.size > 1000) {
       const first = this.seenEnvelopeHashes.values().next().value;
       if (first) this.seenEnvelopeHashes.delete(first);
     }

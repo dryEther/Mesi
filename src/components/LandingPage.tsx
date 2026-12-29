@@ -7,6 +7,7 @@ import {
   ShieldCheck,
   Smartphone,
   Terminal,
+  X,
 } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
@@ -17,8 +18,9 @@ interface LandingPageProps {
 const HERO_IMAGE_URL = `${import.meta.env.BASE_URL}src/assets/images/hero_meshvault_architecture_1798306177047.jpg`;
 
 export const LandingPage: React.FC<LandingPageProps> = ({ onDevBypass }) => {
-  const { isInstallable, isIOS, install } = usePWAInstall();
+  const { isInstallable, isIOS, isAndroid, isInIframe, install } = usePWAInstall();
   const [installFeedback, setInstallFeedback] = useState<string | null>(null);
+  const [showInstallModal, setShowInstallModal] = useState(false);
   const [setupTab, setSetupTab] = useState<'desktop' | 'ios' | 'tailscale'>(
     isIOS ? 'ios' : 'desktop'
   );
@@ -28,21 +30,18 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onDevBypass }) => {
     if (isInstallable) {
       const outcome = await install();
       if (outcome === 'accepted') {
+        setShowInstallModal(false);
         setInstallFeedback('MeshVault installed. Launch it from your home screen or app dock.');
-      } else {
-        setInstallFeedback('Installation dismissed. You can install anytime from the browser bar.');
+        return;
       }
-      return;
+      if (outcome === 'dismissed') {
+        setInstallFeedback('Installation dismissed. Click Install App anytime to try again.');
+        return;
+      }
     }
 
     setSetupTab(isIOS ? 'ios' : 'desktop');
-    const el = document.getElementById('setup');
-    el?.scrollIntoView({ behavior: 'smooth' });
-    setInstallFeedback(
-      isIOS
-        ? 'On iOS Safari, tap Share then "Add to Home Screen" to unlock standalone mode.'
-        : 'Use your browser address bar install icon (or browser menu → Install MeshVault) to unlock the standalone vault.'
-    );
+    setShowInstallModal(true);
   };
 
   return (
@@ -496,6 +495,117 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onDevBypass }) => {
           <span>100% static client · IndexedDB AES-256-GCM · No telemetry</span>
         </div>
       </footer>
+
+      {/* Platform-Aware Install Instructions Modal when browser does not expose beforeinstallprompt */}
+      {showInstallModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-[#232A35] bg-[#11151B] p-6 shadow-2xl">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h2 className="font-display text-lg font-bold text-[#F2F4F7]">
+                  Install MeshVault App
+                </h2>
+                <p className="mt-1 text-xs text-[#94A0B2]">
+                  {isInIframe
+                    ? 'Embedded previews block native PWA install prompts.'
+                    : isIOS
+                    ? 'Safari requires adding to Home Screen manually.'
+                    : 'Install directly from your browser menu to unlock standalone mode.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowInstallModal(false)}
+                aria-label="Close install instructions"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#94A0B2] hover:bg-[#1A212C] hover:text-[#F2F4F7]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-5 space-y-3 rounded-xl border border-[#1E2530] bg-[#0C0F14] p-4 text-sm text-[#CBD5E1] leading-relaxed">
+              {isInIframe ? (
+                <p className="text-xs text-[#A3AEBF]">
+                  Open your deployed GitHub Pages URL directly in Chrome, Edge, or Safari (outside
+                  an embedded preview), or launch the vault directly below for testing.
+                </p>
+              ) : isIOS ? (
+                <ol className="list-decimal space-y-2 pl-4 text-xs text-[#A3AEBF]">
+                  <li>
+                    Tap the <strong className="text-[#F2F4F7]">Share</strong> icon in Safari&apos;s
+                    toolbar.
+                  </li>
+                  <li>
+                    Scroll down and tap <strong className="text-[#F2F4F7]">Add to Home Screen</strong>.
+                  </li>
+                  <li>
+                    Tap <strong className="text-[#F2F4F7]">Add</strong>, then launch{' '}
+                    <strong className="text-[#F2F4F7]">MeshVault</strong> from your Home Screen.
+                  </li>
+                </ol>
+              ) : isAndroid ? (
+                <ol className="list-decimal space-y-2 pl-4 text-xs text-[#A3AEBF]">
+                  <li>
+                    Tap the <strong className="text-[#F2F4F7]">three-dot menu (⋮)</strong> in
+                    Chrome or Edge.
+                  </li>
+                  <li>
+                    Tap <strong className="text-[#F2F4F7]">Install app</strong> or{' '}
+                    <strong className="text-[#F2F4F7]">Add to Home screen</strong>.
+                  </li>
+                  <li>
+                    If you already installed MeshVault, open it directly from your app drawer.
+                  </li>
+                </ol>
+              ) : (
+                <ol className="list-decimal space-y-2 pl-4 text-xs text-[#A3AEBF]">
+                  <li>
+                    Click the <strong className="text-[#F2F4F7]">install icon</strong> in the right
+                    side of your browser address bar, or open the browser menu and select{' '}
+                    <strong className="text-[#F2F4F7]">Install MeshVault</strong>.
+                  </li>
+                  <li>
+                    If MeshVault is already installed on this computer, launch it from your OS app
+                    launcher or look for the <strong className="text-[#F2F4F7]">Open in app</strong>{' '}
+                    icon in the address bar.
+                  </li>
+                </ol>
+              )}
+            </div>
+
+            <div className="mt-5 flex flex-wrap items-center justify-end gap-2.5">
+              {isInstallable && (
+                <button
+                  type="button"
+                  onClick={() => void handleInstallClick()}
+                  className="inline-flex items-center gap-2 rounded-xl bg-[#E2A43B] px-4 py-2.5 text-xs font-semibold text-[#090B0E] hover:bg-[#ECA83E] min-h-[40px]"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Install Now</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setShowInstallModal(false);
+                  onDevBypass();
+                }}
+                className="inline-flex items-center gap-2 rounded-xl border border-[#2A3342] bg-[#161B23] px-4 py-2.5 text-xs font-medium text-[#F2F4F7] hover:bg-[#1E2530] min-h-[40px]"
+              >
+                <span>Open in Browser (?dev=1)</span>
+                <ExternalLink className="h-3.5 w-3.5 text-[#E2A43B]" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowInstallModal(false)}
+                className="rounded-xl px-3.5 py-2.5 text-xs font-medium text-[#94A0B2] hover:text-[#F2F4F7] min-h-[40px]"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

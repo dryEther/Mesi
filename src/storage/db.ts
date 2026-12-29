@@ -24,7 +24,15 @@ import {
   toBase64,
 } from '../crypto/pqIdentity';
 
-export const DEFAULT_RELAY_URL = 'wss://meshvault-relay.workers.dev';
+const ENV_DEFAULT_RELAY_URL =
+  typeof import.meta !== 'undefined' &&
+  typeof import.meta.env?.VITE_DEFAULT_RELAY_URL === 'string'
+    ? import.meta.env.VITE_DEFAULT_RELAY_URL.trim()
+    : '';
+
+export const PLACEHOLDER_RELAY_URL = 'wss://meshvault-relay.workers.dev';
+export const DEFAULT_RELAY_URL = ENV_DEFAULT_RELAY_URL || PLACEHOLDER_RELAY_URL;
+export const HAS_CONFIGURED_DEFAULT_RELAY = Boolean(ENV_DEFAULT_RELAY_URL);
 
 const KEY_MASTER_HANDLE = '__vault_master_key';
 const KEY_PASSPHRASE_SALT = '__vault_passphrase_salt';
@@ -245,13 +253,26 @@ export async function saveEncryptedMessage(params: {
   const key = await ensureMasterKey();
   const encryptedPayload = await aesGcmEncryptJson(key, params.content);
 
+  const existing = await db.messages.get(params.msgId);
+  const rank: Record<MessageDeliveryStatus, number> = {
+    failed: 0,
+    sending: 1,
+    sent: 2,
+    delivered: 3,
+    read: 4,
+  };
+  const effectiveStatus =
+    existing && rank[existing.status] > rank[params.status]
+      ? existing.status
+      : params.status;
+
   const record: MessageRecord = {
     msgId: params.msgId,
     chatUserId: params.chatUserId,
     senderUserId: params.senderUserId,
     senderDeviceId: params.senderDeviceId,
     timestamp: params.timestamp,
-    status: params.status,
+    status: effectiveStatus,
     encryptedPayload,
   };
 
@@ -331,6 +352,18 @@ export async function getMessagesForChat(chatUserId: string): Promise<DecryptedM
     }
   }
   return decrypted;
+}
+
+export async function getPendingOutgoingMessages(
+  chatUserId: string,
+  senderUserId: string
+): Promise<DecryptedMessage[]> {
+  const msgs = await getMessagesForChat(chatUserId);
+  return msgs.filter(
+    (m) =>
+      m.senderUserId === senderUserId &&
+      (m.status === 'sent' || m.status === 'sending')
+  );
 }
 
 export async function getAllMessages(): Promise<DecryptedMessage[]> {

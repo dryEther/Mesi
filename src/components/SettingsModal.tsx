@@ -20,10 +20,11 @@ import type {
   LocalDeviceSecrets,
   UserIdentitySecrets,
 } from '../types/protocol';
-import { DEFAULT_RELAY_URL, exportEncryptedVaultSnapshot } from '../storage/db';
+import { DEFAULT_RELAY_URL, PLACEHOLDER_RELAY_URL, exportEncryptedVaultSnapshot } from '../storage/db';
 import { triggerBlobDownload } from '../network/fileTransfer';
 import { normalizeRelayUrl, type RelayConnectionState } from '../network/signaling';
 import type { UpdateCheckStatus } from '../hooks/usePWAUpdate';
+import { buildShareableInviteUrl, parseInviteInput } from '../utils/inviteLink';
 import { QrDisplayCard, QrScannerPanel } from './QrCodeTools';
 
 export type SettingsTab = 'contact' | 'device' | 'network' | 'vault';
@@ -124,12 +125,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setError(null);
     setFeedback(null);
     try {
-      const cleaned = raw.trim();
+      const cleaned = parseInviteInput(raw);
       let parsed: Record<string, unknown>;
       try {
         parsed = JSON.parse(cleaned) as Record<string, unknown>;
       } catch {
-        throw new Error('Could not read QR data. Make sure you are scanning a MeshVault Contact Invite QR.');
+        throw new Error(
+          'Could not read invite. Scan a MeshVault Contact Invite QR or paste a MeshVault invite link.'
+        );
       }
 
       if (parsed.k === 'dl' || parsed.kind === 'device_link') {
@@ -307,14 +310,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {contactInviteJson && (
                     <QrDisplayCard
                       payload={contactInviteJson}
-                      caption="Your contact scans or pastes this bundle to exchange Ed25519 + ML-DSA-65 keys without MITM risk."
+                      shareUrl={buildShareableInviteUrl(contactInviteJson)}
+                      shareTitle={`Connect with ${identity.displayName} on MeshVault`}
+                      caption="Scan this QR in person or tap Share Invite Link to send a private 1-tap pairing link."
                     />
                   )}
                 </div>
               ) : (
                 <QrScannerPanel
                   onResult={(decoded) => void handleImportContact(decoded)}
-                  placeholder="Paste your contact's signed MeshVault invite JSON bundle..."
+                  placeholder="Paste your friend's MeshVault invite link or code..."
                 />
               )}
             </div>
@@ -441,12 +446,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     Save Relay
                   </button>
                 </div>
-                {relayUrl === DEFAULT_RELAY_URL && relayState !== 'connected' && (
-                  <p className="text-xs text-amber-300/90">
-                    Currently set to the default placeholder URL. Enter your own deployed Cloudflare
-                    Worker URL on both devices so they can connect over the internet.
-                  </p>
-                )}
+                {(relayUrl === PLACEHOLDER_RELAY_URL || relayUrl === DEFAULT_RELAY_URL) &&
+                  relayState !== 'connected' && (
+                    <p className="text-xs text-amber-300/90">
+                      Not connected to a live relay yet. Enter your Cloudflare Worker URL above on
+                      both devices (or set VITE_DEFAULT_RELAY_URL in GitHub Actions Variables so all
+                      users connect automatically).
+                    </p>
+                  )}
               </form>
 
               <div className="flex items-start justify-between gap-4 rounded-xl border border-[#232A35] bg-[#0C0F14] p-4">
