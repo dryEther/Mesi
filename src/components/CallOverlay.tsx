@@ -1,275 +1,175 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  CheckCircle2,
   Lock,
   Mic,
   MicOff,
-  MonitorUp,
   Phone,
   PhoneOff,
   Video,
   VideoOff,
 } from 'lucide-react';
-import type { CallState } from '../types/protocol';
+import type { ActiveCallState } from '../network/callEngine';
 
 interface CallOverlayProps {
-  callState: CallState;
-  localStream: MediaStream | null;
-  remoteStream: MediaStream | null;
-  onAccept: () => Promise<void>;
-  onReject: () => Promise<void>;
-  onEnd: () => Promise<void>;
-  onToggleMute: (muted: boolean) => void;
-  onToggleCamera: (cameraOff: boolean) => void;
-  onToggleScreenShare: (enabled: boolean) => Promise<boolean>;
-  onDismissClaimed: () => void;
+  call: ActiveCallState;
+  onAccept: () => void;
+  onDecline: () => void;
+  onHangup: () => void;
+  onToggleMute: () => void;
+  onToggleCamera: () => void;
 }
 
 function formatDuration(sec: number): string {
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+  const m = Math.floor(sec / 60)
+    .toString()
+    .padStart(2, '0');
+  const s = (sec % 60).toString().padStart(2, '0');
+  return `${m}:${s}`;
 }
 
 export const CallOverlay: React.FC<CallOverlayProps> = ({
-  callState,
-  localStream,
-  remoteStream,
+  call,
   onAccept,
-  onReject,
-  onEnd,
+  onDecline,
+  onHangup,
   onToggleMute,
   onToggleCamera,
-  onToggleScreenShare,
-  onDismissClaimed,
 }) => {
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
-  const [muted, setMuted] = useState(false);
-  const [cameraOff, setCameraOff] = useState(false);
-  const [screenSharing, setScreenSharing] = useState(false);
-  const [elapsedSec, setElapsedSec] = useState(0);
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+  const [elapsed, setElapsed] = useState(0);
 
   useEffect(() => {
-    if (localVideoRef.current) {
-      localVideoRef.current.srcObject = localStream;
+    if (localVideoRef.current && call.localStream) {
+      localVideoRef.current.srcObject = call.localStream;
     }
-  }, [localStream, callState.phase]);
+  }, [call.localStream]);
 
   useEffect(() => {
-    if (remoteVideoRef.current) {
-      remoteVideoRef.current.srcObject = remoteStream;
+    if (remoteVideoRef.current && call.remoteStream) {
+      remoteVideoRef.current.srcObject = call.remoteStream;
     }
-  }, [remoteStream, callState.phase]);
+    if (remoteAudioRef.current && call.remoteStream) {
+      remoteAudioRef.current.srcObject = call.remoteStream;
+    }
+  }, [call.remoteStream]);
 
   useEffect(() => {
-    if (callState.phase !== 'active') {
-      setElapsedSec(0);
-      setMuted(false);
-      setCameraOff(false);
-      setScreenSharing(false);
+    if (call.phase !== 'active' || !call.startedAt) {
+      setElapsed(0);
       return;
     }
-    const timer = window.setInterval(() => {
-      setElapsedSec(Math.floor((Date.now() - callState.connectedAt) / 1000));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [callState]);
-
-  if (callState.phase === 'idle') return null;
-
-  if (callState.phase === 'claimed_elsewhere') {
-    return (
-      <div className="fixed inset-x-4 top-5 z-50 mx-auto max-w-md rounded-2xl border border-[#232A35] bg-[#11151B]/95 p-4 shadow-2xl backdrop-blur-md">
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <CheckCircle2 className="h-5 w-5 shrink-0 text-[#E2A43B]" />
-            <div>
-              <p className="text-sm font-semibold text-[#F2F4F7]">
-                Call answered on {callState.claimedBy}
-              </p>
-              <p className="text-xs text-[#94A0B2]">
-                Call with {callState.peerDisplayName} was claimed by your other device.
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onDismissClaimed}
-            className="rounded-lg border border-[#232A35] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:bg-[#1B222E]"
-          >
-            Dismiss
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  const isVideo = callState.mediaType === 'video';
-  const initials = callState.peerDisplayName.slice(0, 2).toUpperCase();
+    const tick = () => setElapsed(Math.max(0, Math.floor((Date.now() - call.startedAt!) / 1000)));
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [call.phase, call.startedAt]);
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-[#090B0E]/95 backdrop-blur-xl">
-      {/* Remote Video Surface (when active video call) */}
-      {callState.phase === 'active' && isVideo && (
+    <div className="fixed inset-0 z-50 bg-[#090B0E] text-[#F3F5F8] flex flex-col justify-between">
+      <audio ref={remoteAudioRef} autoPlay playsInline />
+
+      {call.mode === 'video' && call.remoteStream && (
         <video
           ref={remoteVideoRef}
           autoPlay
           playsInline
-          className="absolute inset-0 h-full w-full object-cover"
+          className="absolute inset-0 w-full h-full object-cover"
         />
       )}
 
-      {/* Hidden audio element for voice-only active calls */}
-      {callState.phase === 'active' && !isVideo && (
-        <video ref={remoteVideoRef} autoPlay playsInline className="hidden" />
-      )}
-
-      {/* Top Scrim Header */}
-      <div className="relative z-10 flex items-center justify-between bg-gradient-to-b from-black/80 via-black/40 to-transparent px-6 py-5 pt-safe">
-        <div>
-          <p className="font-display text-lg font-bold text-[#F2F4F7]">
-            {callState.peerDisplayName}
-          </p>
-          <div className="mt-0.5 flex items-center gap-2 text-xs text-[#CBD5E1]">
-            <Lock className="h-3.5 w-3.5 text-[#E2A43B]" />
-            <span>
-              {callState.strictPq
-                ? 'Strict PQ Frame AES-256-GCM'
-                : 'Hardware DTLS-SRTP · PQ Signaled'}
-            </span>
-            {callState.phase === 'active' && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono tabular-nums">{formatDuration(elapsedSec)}</span>
-              </>
-            )}
-          </div>
+      <div className="relative z-10 pt-safe px-6 pt-8 pb-6 bg-gradient-to-b from-[#090B0E]/90 to-transparent flex flex-col items-center text-center space-y-2">
+        <div className="flex items-center gap-1.5 text-xs text-[#8C96A6]">
+          <Lock className="w-3.5 h-3.5 text-[#34C77B]" />
+          <span>End-to-end encrypted</span>
         </div>
 
-        {callState.phase === 'active' && (
-          <span className="text-xs text-[#94A0B2]">{callState.peerDeviceLabel}</span>
-        )}
+        <h2 className="text-2xl font-bold tracking-tight">{call.peer.displayName}</h2>
+        <div className="text-sm font-medium text-[#E2A43B] pt-0.5 tabular-nums">
+          {call.phase === 'calling' && 'Calling...'}
+          {call.phase === 'ringing' &&
+            `Incoming ${call.mode === 'video' ? 'Video' : 'Voice'} Call`}
+          {call.phase === 'connecting' && 'Connecting...'}
+          {call.phase === 'active' && formatDuration(elapsed)}
+        </div>
       </div>
 
-      {/* Center Stage (Avatar for audio / ringing phases) */}
-      <div className="relative z-10 flex flex-1 flex-col items-center justify-center px-6 text-center">
-        {(!isVideo || callState.phase !== 'active') && (
-          <>
-            <div className="flex h-24 w-24 items-center justify-center rounded-3xl border border-[#2A3342] bg-[#141922] font-display text-3xl font-bold text-[#F2F4F7]">
-              {initials}
-            </div>
-            <h2 className="mt-5 font-display text-2xl font-bold text-[#F2F4F7]">
-              {callState.peerDisplayName}
-            </h2>
-            <p className="mt-1.5 text-sm text-[#94A0B2]">
-              {callState.phase === 'incoming'
-                ? `Incoming ${isVideo ? 'video' : 'voice'} call from ${callState.fromDeviceLabel}...`
-                : callState.phase === 'outgoing'
-                ? `Ringing all online devices (${isVideo ? 'Video' : 'Voice'})...`
-                : `Connected · ${formatDuration(elapsedSec)}`}
-            </p>
-          </>
-        )}
-
-        {/* Picture-in-Picture Local Camera Preview */}
-        {isVideo && localStream && (
-          <div className="absolute bottom-4 right-5 h-40 w-28 overflow-hidden rounded-2xl border border-[#2A3342] bg-black shadow-2xl sm:h-48 sm:w-36">
-            <video
-              ref={localVideoRef}
-              autoPlay
-              muted
-              playsInline
-              className="h-full w-full object-cover"
-            />
+      {(!call.remoteStream || call.mode === 'audio') && (
+        <div className="relative z-10 flex items-center justify-center my-auto">
+          <div className="w-28 h-28 rounded-full bg-[#171C24] border border-[#232A35] flex items-center justify-center text-4xl font-bold text-[#E2A43B]">
+            {call.peer.displayName.slice(0, 1).toUpperCase()}
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
-      {/* Bottom Controls Bar */}
-      <div className="relative z-10 bg-gradient-to-t from-black/85 via-black/50 to-transparent px-6 py-7 pb-safe">
-        {callState.phase === 'incoming' ? (
-          <div className="flex items-center justify-center gap-8">
+      {call.mode === 'video' && call.localStream && !call.cameraOff && (
+        <video
+          ref={localVideoRef}
+          autoPlay
+          muted
+          playsInline
+          className="fixed right-4 bottom-32 z-20 w-28 h-40 rounded-2xl object-cover border border-[#232A35] bg-[#11151B]"
+        />
+      )}
+
+      <div className="relative z-10 pb-safe px-6 pb-8 pt-6 bg-gradient-to-t from-[#090B0E]/95 to-transparent">
+        {call.phase === 'ringing' ? (
+          <div className="max-w-xs mx-auto flex items-center justify-around">
             <button
               type="button"
-              onClick={() => void onReject()}
-              className="flex h-16 w-16 items-center justify-center rounded-full bg-rose-600 text-white hover:bg-rose-500 transition-colors shadow-lg"
-              aria-label="Reject call"
+              onClick={onDecline}
+              className="w-16 h-16 rounded-full bg-[#E85D5D] hover:bg-[#DC4F4F] text-white flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer"
+              aria-label="Decline call"
             >
-              <PhoneOff className="h-6 w-6" />
+              <PhoneOff className="w-7 h-7" />
             </button>
             <button
               type="button"
-              onClick={() => void onAccept()}
-              className="flex h-16 w-16 items-center justify-center rounded-full bg-emerald-500 text-[#090B0E] hover:bg-emerald-400 transition-colors shadow-lg"
+              onClick={onAccept}
+              className="w-16 h-16 rounded-full bg-[#34C77B] hover:bg-[#2EB870] text-[#090B0E] flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer"
               aria-label="Accept call"
             >
-              {isVideo ? <Video className="h-6 w-6" /> : <Phone className="h-6 w-6" />}
+              <Phone className="w-7 h-7" />
             </button>
           </div>
         ) : (
-          <div className="flex items-center justify-center gap-4">
+          <div className="max-w-sm mx-auto flex items-center justify-around">
             <button
               type="button"
-              onClick={() => {
-                const next = !muted;
-                setMuted(next);
-                onToggleMute(next);
-              }}
-              aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
-              className={`flex h-13 w-13 items-center justify-center rounded-full border transition-colors ${
-                muted
-                  ? 'border-[#E2A43B] bg-[#E2A43B] text-[#090B0E]'
-                  : 'border-[#2A3342] bg-[#161B23]/90 text-[#F2F4F7] hover:bg-[#222936]'
+              onClick={onToggleMute}
+              className={`w-14 h-14 rounded-full border flex items-center justify-center transition-colors cursor-pointer ${
+                call.muted
+                  ? 'bg-[#F3F5F8] text-[#090B0E] border-[#F3F5F8]'
+                  : 'bg-[#171C24] text-[#F3F5F8] border-[#232A35] hover:bg-[#1E2530]'
               }`}
+              aria-label={call.muted ? 'Unmute microphone' : 'Mute microphone'}
             >
-              {muted ? <MicOff className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
+              {call.muted ? <MicOff className="w-6 h-6" /> : <Mic className="w-6 h-6" />}
             </button>
 
-            {isVideo && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = !cameraOff;
-                    setCameraOff(next);
-                    onToggleCamera(next);
-                  }}
-                  aria-label={cameraOff ? 'Turn camera on' : 'Turn camera off'}
-                  className={`flex h-13 w-13 items-center justify-center rounded-full border transition-colors ${
-                    cameraOff
-                      ? 'border-[#E2A43B] bg-[#E2A43B] text-[#090B0E]'
-                      : 'border-[#2A3342] bg-[#161B23]/90 text-[#F2F4F7] hover:bg-[#222936]'
-                  }`}
-                >
-                  {cameraOff ? <VideoOff className="h-5 w-5" /> : <Video className="h-5 w-5" />}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const active = await onToggleScreenShare(!screenSharing);
-                    setScreenSharing(active);
-                  }}
-                  aria-label="Toggle screen share"
-                  className={`flex h-13 w-13 items-center justify-center rounded-full border transition-colors ${
-                    screenSharing
-                      ? 'border-[#E2A43B] bg-[#E2A43B] text-[#090B0E]'
-                      : 'border-[#2A3342] bg-[#161B23]/90 text-[#F2F4F7] hover:bg-[#222936]'
-                  }`}
-                >
-                  <MonitorUp className="h-5 w-5" />
-                </button>
-              </>
+            {call.mode === 'video' && (
+              <button
+                type="button"
+                onClick={onToggleCamera}
+                className={`w-14 h-14 rounded-full border flex items-center justify-center transition-colors cursor-pointer ${
+                  call.cameraOff
+                    ? 'bg-[#F3F5F8] text-[#090B0E] border-[#F3F5F8]'
+                    : 'bg-[#171C24] text-[#F3F5F8] border-[#232A35] hover:bg-[#1E2530]'
+                }`}
+                aria-label={call.cameraOff ? 'Turn camera on' : 'Turn camera off'}
+              >
+                {call.cameraOff ? <VideoOff className="w-6 h-6" /> : <Video className="w-6 h-6" />}
+              </button>
             )}
 
             <button
               type="button"
-              onClick={() => void onEnd()}
+              onClick={onHangup}
+              className="w-16 h-16 rounded-full bg-[#E85D5D] hover:bg-[#DC4F4F] text-white flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer"
               aria-label="End call"
-              className="flex h-14 w-14 items-center justify-center rounded-full bg-rose-600 text-white hover:bg-rose-500 transition-colors shadow-lg"
             >
-              <PhoneOff className="h-6 w-6" />
+              <PhoneOff className="w-7 h-7" />
             </button>
           </div>
         )}

@@ -5,9 +5,17 @@ import type {
   DevicePublicKeyBundle,
   EncryptedBlobPayload,
   LocalDeviceSecrets,
+  OneTimePrekeySecrets,
+  SignedPrekeyPublic,
+  SignedPrekeySecrets,
   UserIdentitySecrets,
   UserPublicKeyBundle,
 } from '../types/protocol';
+import {
+  createRecoveryPhrase,
+  deriveRootMaterialFromPhrase,
+  normalizeRecoveryPhrase,
+} from './seedPhrase';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -22,7 +30,9 @@ export function toBase64(bytes: Uint8Array): string {
 }
 
 export function fromBase64(b64: string): Uint8Array<ArrayBuffer> {
-  const binary = atob(b64);
+  const norm = b64.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4));
+  const binary = atob(norm + pad);
   const buffer = new ArrayBuffer(binary.length);
   const out = new Uint8Array(buffer);
   for (let i = 0; i < binary.length; i++) {
@@ -66,9 +76,30 @@ export async function sha256Hex(data: Uint8Array | string): Promise<string> {
   return toHex(await sha256(bytes));
 }
 
-/**
- * Derive UserID = Hex(SHA-256(ed25519_pub || mldsa65_pub)).slice(0, 32) (16 bytes)
- */
+export async function hkdfSha256(
+  ikm: Uint8Array,
+  salt: Uint8Array,
+  info: string,
+  byteLength: number
+): Promise<Uint8Array<ArrayBuffer>> {
+  const ikmCopy = new Uint8Array(new ArrayBuffer(ikm.byteLength));
+  ikmCopy.set(ikm);
+  const saltCopy = new Uint8Array(new ArrayBuffer(salt.byteLength));
+  saltCopy.set(salt);
+  const baseKey = await crypto.subtle.importKey('raw', ikmCopy, 'HKDF', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: saltCopy,
+      info: encoder.encode(info),
+    },
+    baseKey,
+    byteLength * 8
+  );
+  return new Uint8Array(bits);
+}
+
 export async function deriveUserId(
   ed25519Pub: Uint8Array,
   mlDsa65Pub: Uint8Array
@@ -77,21 +108,13 @@ export async function deriveUserId(
   return toHex(hash.slice(0, 16));
 }
 
-/**
- * Full 256-bit SHA-256 commitment over Ed25519 + ML-DSA-65 public keys for compact QR codes.
- */
-export async function computeUserPublicKeyHash(
-  keys: UserPublicKeyBundle
-): Promise<string> {
+export async function computeUserPublicKeyHash(keys: UserPublicKeyBundle): Promise<string> {
   const hash = await sha256(
     concatBytes(fromBase64(keys.ed25519PublicKey), fromBase64(keys.mlDsa65PublicKey))
   );
   return toBase64(hash);
 }
 
-/**
- * Compute a deterministic human-verifiable safety number from two public key bundles.
- */
 export async function computeSafetyNumber(
   keysA: UserPublicKeyBundle,
   keysB: UserPublicKeyBundle
@@ -109,6 +132,7 @@ export async function computeSafetyNumber(
 }
 
 export function detectDeviceOS(): string {
+  if (typeof navigator === 'undefined') return 'Web';
   const ua = navigator.userAgent;
   if (/iPhone|iPad|iPod/i.test(ua)) return 'iOS';
   if (/Android/i.test(ua)) return 'Android';
@@ -119,43 +143,57 @@ export function detectDeviceOS(): string {
 }
 
 /**
- * Generate a new Logical User Identity Keypair (Ed25519 + ML-DSA-65).
+ * Deterministically create or restore a post-quantum User Identity (Ed25519 + ML-DSA-65)
+ * from a 12 or 24-word BIP-39 Seed Phrase.
  */
-export async function generateUserIdentity(displayName: string): Promise<UserIdentitySecrets> {
-  const edKeys = ed25519.keygen();
-  const dsaKeys = ml_dsa65.keygen();
+export async function deriveUserIdentityFromPhrase(params: {
+  seedPhrase?: string;
+  handle: string;
+  homeRelayUrl: string;
+  displayName: string;
+  wordCount?: 12 | 24;
+}): Promise<UserIdentitySecrets> {
+  const phrase = params.seedPhrase
+    ? normalizeRecoveryPhrase(params.seedPhrase)
+    : createRecoveryPhrase(params.wordCount ?? 12);
+
+  const { ed25519Seed, mlDsa65Seed, vaultBackupKey } = await deriveRootMaterialFromPhrase(phrase);
+  const edKeys = ed25519.keygen(ed25519Seed);
+  const dsaKeys = ml_dsa65.keygen(mlDsa65Seed);
   const userId = await deriveUserId(edKeys.publicKey, dsaKeys.publicKey);
-  const networkSecret = toBase64(randomBytes(32));
 
   return {
     userId,
-    displayName: displayName.trim(),
+    handle: params.handle.trim().toLowerCase().replace(/^@/, ''),
+    homeRelayUrl: params.homeRelayUrl.trim().replace(/\/+$/, ''),
+    displayName: params.displayName.trim() || params.handle.trim(),
+    seedPhrase: phrase,
     ed25519PublicKey: toBase64(edKeys.publicKey),
     ed25519SecretKey: toBase64(edKeys.secretKey),
     mlDsa65PublicKey: toBase64(dsaKeys.publicKey),
     mlDsa65SecretKey: toBase64(dsaKeys.secretKey),
-    networkSecret,
+    vaultBackupKeyB64: toBase64(vaultBackupKey),
     createdAt: Date.now(),
   };
 }
 
-function buildDeviceCertPayload(cert: Omit<DevicePublicKeyBundle, 'ed25519CertSignature' | 'mlDsa65CertSignature'>): Uint8Array {
+function buildDeviceCertPayload(
+  cert: Omit<DevicePublicKeyBundle, 'ed25519CertSignature' | 'mlDsa65CertSignature'>
+): Uint8Array {
   const canonical = JSON.stringify({
     deviceId: cert.deviceId,
+    mailboxId: cert.mailboxId,
     userId: cert.userId,
     label: cert.label,
     os: cert.os,
+    ed25519PublicKey: cert.ed25519PublicKey,
     x25519PublicKey: cert.x25519PublicKey,
     mlKem768PublicKey: cert.mlKem768PublicKey,
-    ed25519PublicKey: cert.ed25519PublicKey,
     issuedAt: cert.issuedAt,
   });
-  return encoder.encode(`meshvault-device-cert-v1:${canonical}`);
+  return encoder.encode(`meshvault-device-cert-v2:${canonical}`);
 }
 
-/**
- * Cross-sign a Device Sub-Keypair with the User Identity Keypair (Ed25519 + ML-DSA-65).
- */
 export function signDeviceCertificate(
   identity: UserIdentitySecrets,
   unsignedCert: Omit<DevicePublicKeyBundle, 'ed25519CertSignature' | 'mlDsa65CertSignature'>
@@ -163,7 +201,6 @@ export function signDeviceCertificate(
   const payload = buildDeviceCertPayload(unsignedCert);
   const edSig = ed25519.sign(payload, fromBase64(identity.ed25519SecretKey));
   const dsaSig = ml_dsa65.sign(payload, fromBase64(identity.mlDsa65SecretKey));
-
   return {
     ...unsignedCert,
     ed25519CertSignature: toBase64(edSig),
@@ -171,9 +208,6 @@ export function signDeviceCertificate(
   };
 }
 
-/**
- * Verify that a DevicePublicKeyBundle was legitimately signed by the User Identity Keypair.
- */
 export async function verifyDeviceCertificate(
   cert: DevicePublicKeyBundle,
   userPublicKeys: UserPublicKeyBundle
@@ -187,12 +221,13 @@ export async function verifyDeviceCertificate(
 
     const payload = buildDeviceCertPayload({
       deviceId: cert.deviceId,
+      mailboxId: cert.mailboxId,
       userId: cert.userId,
       label: cert.label,
       os: cert.os,
+      ed25519PublicKey: cert.ed25519PublicKey,
       x25519PublicKey: cert.x25519PublicKey,
       mlKem768PublicKey: cert.mlKem768PublicKey,
-      ed25519PublicKey: cert.ed25519PublicKey,
       issuedAt: cert.issuedAt,
     });
 
@@ -203,84 +238,146 @@ export async function verifyDeviceCertificate(
     );
     if (!edOk) return false;
 
-    const dsaOk = ml_dsa65.verify(
+    return ml_dsa65.verify(
       fromBase64(cert.mlDsa65CertSignature),
       payload,
       fromBase64(userPublicKeys.mlDsa65PublicKey)
     );
-    return dsaOk;
   } catch {
     return false;
   }
 }
 
-/**
- * Generate a physical Device Sub-Keypair (X25519 + ML-KEM-768 + Ed25519)
- * and optionally cross-sign it immediately when identity secrets are present.
- */
 export async function generateLocalDevice(
-  userId: string,
-  label: string,
-  identity?: UserIdentitySecrets
+  identity: UserIdentitySecrets,
+  label?: string
 ): Promise<LocalDeviceSecrets> {
+  const edKeys = ed25519.keygen();
   const xKeys = x25519.keygen();
   const kemKeys = ml_kem768.keygen();
-  const edKeys = ed25519.keygen();
   const os = detectDeviceOS();
 
-  const deviceIdHash = await sha256(
-    concatBytes(xKeys.publicKey, edKeys.publicKey, randomBytes(8))
+  const deviceDigest = await sha256(
+    concatBytes(edKeys.publicKey, xKeys.publicKey, randomBytes(12))
   );
-  const deviceId = `dev_${toHex(deviceIdHash.slice(0, 12))}`;
+  const deviceId = `dev_${toHex(deviceDigest.slice(0, 10))}`;
+  const mailboxDigest = await sha256(
+    concatBytes(encoder.encode('meshvault-mailbox-v2:'), edKeys.publicKey, randomBytes(16))
+  );
+  const mailboxId = toHex(mailboxDigest.slice(0, 16));
 
   const unsignedCert = {
     deviceId,
-    userId,
-    label: label.trim() || `${os} Device`,
+    mailboxId,
+    userId: identity.userId,
+    label: label?.trim() || `${os} Device`,
     os,
+    ed25519PublicKey: toBase64(edKeys.publicKey),
     x25519PublicKey: toBase64(xKeys.publicKey),
     mlKem768PublicKey: toBase64(kemKeys.publicKey),
-    ed25519PublicKey: toBase64(edKeys.publicKey),
     issuedAt: Date.now(),
   };
 
-  const cert: DevicePublicKeyBundle = identity
-    ? signDeviceCertificate(identity, unsignedCert)
-    : {
-        ...unsignedCert,
-        ed25519CertSignature: '',
-        mlDsa65CertSignature: '',
-      };
+  const cert = signDeviceCertificate(identity, unsignedCert);
 
   return {
     deviceId,
-    userId,
+    mailboxId,
+    userId: identity.userId,
     label: unsignedCert.label,
     os,
+    ed25519PublicKey: unsignedCert.ed25519PublicKey,
+    ed25519SecretKey: toBase64(edKeys.secretKey),
     x25519PublicKey: unsignedCert.x25519PublicKey,
     x25519SecretKey: toBase64(xKeys.secretKey),
     mlKem768PublicKey: unsignedCert.mlKem768PublicKey,
     mlKem768SecretKey: toBase64(kemKeys.secretKey),
-    ed25519PublicKey: unsignedCert.ed25519PublicKey,
-    ed25519SecretKey: toBase64(edKeys.secretKey),
     cert,
   };
 }
 
-export function signChallengeEd25519(challenge: string, ed25519SecretKeyB64: string): string {
-  const sig = ed25519.sign(encoder.encode(challenge), fromBase64(ed25519SecretKeyB64));
+function buildSignedPrekeyPayload(spk: Omit<SignedPrekeyPublic, 'ed25519Signature'>): Uint8Array {
+  return encoder.encode(
+    `meshvault-spk-v2:${spk.keyId}:${spk.x25519PublicKey}:${spk.mlKem768PublicKey}:${spk.createdAt}`
+  );
+}
+
+export function generateSignedPrekey(device: LocalDeviceSecrets): SignedPrekeySecrets {
+  const xKeys = x25519.keygen();
+  const kemKeys = ml_kem768.keygen();
+  const keyId = `spk_${toHex(randomBytes(6))}`;
+  const createdAt = Date.now();
+  const unsigned = {
+    keyId,
+    x25519PublicKey: toBase64(xKeys.publicKey),
+    mlKem768PublicKey: toBase64(kemKeys.publicKey),
+    createdAt,
+  };
+  const sig = ed25519.sign(
+    buildSignedPrekeyPayload(unsigned),
+    fromBase64(device.ed25519SecretKey)
+  );
+  return {
+    ...unsigned,
+    ed25519Signature: toBase64(sig),
+    x25519SecretKey: toBase64(xKeys.secretKey),
+    mlKem768SecretKey: toBase64(kemKeys.secretKey),
+  };
+}
+
+export function verifySignedPrekey(
+  spk: SignedPrekeyPublic,
+  deviceEd25519PublicKeyB64: string
+): boolean {
+  try {
+    const payload = buildSignedPrekeyPayload({
+      keyId: spk.keyId,
+      x25519PublicKey: spk.x25519PublicKey,
+      mlKem768PublicKey: spk.mlKem768PublicKey,
+      createdAt: spk.createdAt,
+    });
+    return ed25519.verify(
+      fromBase64(spk.ed25519Signature),
+      payload,
+      fromBase64(deviceEd25519PublicKeyB64)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function generateOneTimePrekeyBatch(count = 20): OneTimePrekeySecrets[] {
+  const out: OneTimePrekeySecrets[] = [];
+  const now = Date.now();
+  for (let i = 0; i < count; i++) {
+    const xKeys = x25519.keygen();
+    const kemKeys = ml_kem768.keygen();
+    out.push({
+      keyId: `otpk_${toHex(randomBytes(6))}`,
+      x25519PublicKey: toBase64(xKeys.publicKey),
+      x25519SecretKey: toBase64(xKeys.secretKey),
+      mlKem768PublicKey: toBase64(kemKeys.publicKey),
+      mlKem768SecretKey: toBase64(kemKeys.secretKey),
+      createdAt: now,
+    });
+  }
+  return out;
+}
+
+export function signEd25519Message(message: string, ed25519SecretKeyB64: string): string {
+  const sig = ed25519.sign(encoder.encode(message), fromBase64(ed25519SecretKeyB64));
   return toBase64(sig);
 }
 
-export function verifyChallengeEd25519(
-  challenge: string,
+export function verifyEd25519Message(
+  message: string,
   sigB64: string,
   ed25519PublicKeyB64: string
 ): boolean {
   try {
     return ed25519.verify(
       fromBase64(sigB64),
-      encoder.encode(challenge),
+      encoder.encode(message),
       fromBase64(ed25519PublicKeyB64)
     );
   } catch {
@@ -288,43 +385,25 @@ export function verifyChallengeEd25519(
   }
 }
 
-/**
- * Local Storage Master Key helpers (Web Crypto AES-256-GCM).
- * Generates a non-exportable CryptoKey stored directly in IndexedDB,
- * or derives one from an optional local passphrase via PBKDF2-SHA256.
- */
+/* -------------------------------------------------------------------------- */
+/*  Web Crypto AES-256-GCM Helpers (Local Vault & Backup Snapshots)           */
+/* -------------------------------------------------------------------------- */
+
 export async function generateNonExportableMasterKey(): Promise<CryptoKey> {
   return crypto.subtle.generateKey(
     { name: 'AES-GCM', length: 256 },
-    false, // non-exportable key handle
+    false,
     ['encrypt', 'decrypt']
   );
 }
 
-export async function deriveMasterKeyFromPassphrase(
-  passphrase: string,
-  salt: Uint8Array<ArrayBuffer>
-): Promise<CryptoKey> {
-  const keyMaterial = await crypto.subtle.importKey(
-    'raw',
-    encoder.encode(passphrase),
-    'PBKDF2',
-    false,
-    ['deriveKey']
-  );
-
-  return crypto.subtle.deriveKey(
-    {
-      name: 'PBKDF2',
-      salt,
-      iterations: 310_000,
-      hash: 'SHA-256',
-    },
-    keyMaterial,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
+export async function importRawAes256Key(rawKeyBytes: Uint8Array): Promise<CryptoKey> {
+  const copy = new Uint8Array(new ArrayBuffer(rawKeyBytes.byteLength));
+  copy.set(rawKeyBytes);
+  return crypto.subtle.importKey('raw', copy, { name: 'AES-GCM', length: 256 }, false, [
+    'encrypt',
+    'decrypt',
+  ]);
 }
 
 export async function aesGcmEncryptBytes(
@@ -334,11 +413,7 @@ export async function aesGcmEncryptBytes(
   const nonce = randomBytes(12);
   const copy = new Uint8Array(new ArrayBuffer(plaintext.byteLength));
   copy.set(plaintext);
-  const encrypted = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: nonce },
-    key,
-    copy
-  );
+  const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, key, copy);
   return {
     nonce: toBase64(nonce),
     ciphertext: toBase64(new Uint8Array(encrypted)),
@@ -372,4 +447,20 @@ export async function aesGcmDecryptJson<T>(
 ): Promise<T> {
   const bytes = await aesGcmDecryptBytes(key, payload);
   return JSON.parse(decoder.decode(bytes)) as T;
+}
+
+export async function encryptRawAesGcm(
+  rawKeyBytes: Uint8Array,
+  plaintext: Uint8Array
+): Promise<EncryptedBlobPayload> {
+  const key = await importRawAes256Key(rawKeyBytes);
+  return aesGcmEncryptBytes(key, plaintext);
+}
+
+export async function decryptRawAesGcm(
+  rawKeyBytes: Uint8Array,
+  payload: EncryptedBlobPayload
+): Promise<Uint8Array<ArrayBuffer>> {
+  const key = await importRawAes256Key(rawKeyBytes);
+  return aesGcmDecryptBytes(key, payload);
 }

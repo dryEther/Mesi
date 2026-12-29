@@ -1,6 +1,6 @@
 {
   "name": "MeshVault",
-  "description": "Serverless, zero-knowledge post-quantum mesh chat PWA with multi-device identity, chunked P2P file transfers, and encrypted voice/video calls.",
+  "description": "Enterprise zero-knowledge post-quantum federated messenger PWA with locked-phone Web Push, encrypted blind dropboxes, and TURN-over-TLS calling.",
   "requestFramePermissions": ["camera", "microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

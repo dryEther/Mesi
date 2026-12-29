@@ -1,474 +1,360 @@
 import Dexie, { type Table } from 'dexie';
 import type {
-  DecryptedMessage,
-  DecryptedMessageContent,
-  DeviceRecord,
+  CallLogRecord,
+  ContactRecord,
   EncryptedBlobPayload,
-  FileRecord,
   LocalDeviceSecrets,
-  MessageDeliveryStatus,
   MessageRecord,
-  SettingRecord,
+  MessageStatus,
+  OneTimePrekeySecrets,
+  OutboxRecord,
+  RatchetSessionState,
+  SignedPrekeySecrets,
   UserIdentitySecrets,
-  UserRecord,
+  VaultBackupSnapshot,
 } from '../types/protocol';
 import {
-  aesGcmDecryptBytes,
   aesGcmDecryptJson,
-  aesGcmEncryptBytes,
   aesGcmEncryptJson,
-  deriveMasterKeyFromPassphrase,
   fromBase64,
   generateNonExportableMasterKey,
-  randomBytes,
-  toBase64,
+  importRawAes256Key,
 } from '../crypto/pqIdentity';
 
-const ENV_DEFAULT_RELAY_URL =
-  typeof import.meta !== 'undefined' &&
-  typeof import.meta.env?.VITE_DEFAULT_RELAY_URL === 'string'
-    ? import.meta.env.VITE_DEFAULT_RELAY_URL.trim()
-    : '';
+interface KeyStoreRow {
+  id: 'master';
+  key: CryptoKey;
+}
 
-export const PLACEHOLDER_RELAY_URL = 'wss://meshvault-relay.workers.dev';
-export const DEFAULT_RELAY_URL = ENV_DEFAULT_RELAY_URL || PLACEHOLDER_RELAY_URL;
-export const HAS_CONFIGURED_DEFAULT_RELAY = Boolean(ENV_DEFAULT_RELAY_URL);
+interface EncryptedKvRow {
+  id: string;
+  payload: EncryptedBlobPayload;
+  updatedAt: number;
+}
 
-const KEY_MASTER_HANDLE = '__vault_master_key';
-const KEY_PASSPHRASE_SALT = '__vault_passphrase_salt';
-const KEY_PASSPHRASE_CHECK = '__vault_passphrase_check';
-const KEY_IDENTITY_SECRETS = '__vault_identity_secrets';
-const KEY_LOCAL_DEVICE = '__vault_local_device';
+interface EncryptedMessageRow {
+  id: string;
+  peerUserId: string;
+  timestamp: number;
+  payload: EncryptedBlobPayload;
+}
 
-export class MeshVaultDatabase extends Dexie {
-  users!: Table<UserRecord, string>;
-  devices!: Table<DeviceRecord, string>;
-  messages!: Table<MessageRecord, string>;
-  files!: Table<FileRecord, string>;
-  settings!: Table<SettingRecord, string>;
+class MeshVaultV2DB extends Dexie {
+  keyStore!: Table<KeyStoreRow, string>;
+  kv!: Table<EncryptedKvRow, string>;
+  signedPrekeys!: Table<EncryptedKvRow, string>;
+  oneTimePrekeys!: Table<EncryptedKvRow, string>;
+  sessions!: Table<EncryptedKvRow, string>;
+  contacts!: Table<EncryptedKvRow, string>;
+  messages!: Table<EncryptedMessageRow, string>;
+  outbox!: Table<EncryptedKvRow, string>;
+  callLogs!: Table<EncryptedKvRow, string>;
 
   constructor() {
-    super('MeshVaultDB');
+    super('MeshVaultV2DB');
     this.version(1).stores({
-      users: 'userId, displayName, isSelf, addedAt',
-      devices: 'deviceId, userId, label, os, lastSeen, isOnline, publicKeyBundle',
-      messages: 'msgId, chatUserId, senderUserId, senderDeviceId, timestamp, status, encryptedPayload',
-      files: 'fileId, msgId, fileName, mimeType, size, encryptedBlob',
-      settings: 'key, value',
+      keyStore: 'id',
+      kv: 'id',
+      signedPrekeys: 'id, updatedAt',
+      oneTimePrekeys: 'id, updatedAt',
+      sessions: 'id, updatedAt',
+      contacts: 'id, updatedAt',
+      messages: 'id, peerUserId, [peerUserId+timestamp], timestamp',
+      outbox: 'id, updatedAt',
+      callLogs: 'id, updatedAt',
     });
   }
 }
 
-export const db = new MeshVaultDatabase();
+const db = new MeshVaultV2DB();
+let cachedMasterKey: CryptoKey | null = null;
 
-let activeMasterKey: CryptoKey | null = null;
-
-/**
- * Initialize or unlock the AES-256-GCM Local Storage Master Key.
- * - Without passphrase: loads/creates a non-exportable CryptoKey handle inside IndexedDB.
- * - With passphrase: derives an AES-256-GCM key via PBKDF2-SHA256 (310k iterations).
- */
-export async function ensureMasterKey(passphrase?: string): Promise<CryptoKey> {
-  if (activeMasterKey && !passphrase) {
-    return activeMasterKey;
+async function getMasterKey(): Promise<CryptoKey> {
+  if (cachedMasterKey) return cachedMasterKey;
+  const row = await db.keyStore.get('master');
+  if (row?.key) {
+    cachedMasterKey = row.key;
+    return row.key;
   }
-
-  const saltRow = await db.settings.get(KEY_PASSPHRASE_SALT);
-
-  if (passphrase) {
-    const salt = saltRow
-      ? fromBase64(saltRow.value as string)
-      : randomBytes(16);
-    const derived = await deriveMasterKeyFromPassphrase(passphrase, salt);
-
-    const checkRow = await db.settings.get(KEY_PASSPHRASE_CHECK);
-    if (checkRow) {
-      const verified = await aesGcmDecryptJson<{ magic: string }>(
-        derived,
-        checkRow.value as EncryptedBlobPayload
-      );
-      if (verified.magic !== 'meshvault-ok') {
-        throw new Error('Incorrect local vault passphrase.');
-      }
-    } else {
-      await db.settings.put({ key: KEY_PASSPHRASE_SALT, value: toBase64(salt) });
-      const checkPayload = await aesGcmEncryptJson(derived, { magic: 'meshvault-ok' });
-      await db.settings.put({ key: KEY_PASSPHRASE_CHECK, value: checkPayload });
-    }
-    activeMasterKey = derived;
-    return derived;
-  }
-
-  if (saltRow) {
-    throw new Error('PASSPHRASE_REQUIRED');
-  }
-
-  const existingHandle = await db.settings.get(KEY_MASTER_HANDLE);
-  if (existingHandle?.value instanceof CryptoKey) {
-    activeMasterKey = existingHandle.value;
-    return activeMasterKey;
-  }
-
-  const freshKey = await generateNonExportableMasterKey();
-  await db.settings.put({ key: KEY_MASTER_HANDLE, value: freshKey });
-  activeMasterKey = freshKey;
-  return freshKey;
+  const key = await generateNonExportableMasterKey();
+  await db.keyStore.put({ id: 'master', key });
+  cachedMasterKey = key;
+  return key;
 }
 
-export async function isPassphraseProtected(): Promise<boolean> {
-  const row = await db.settings.get(KEY_PASSPHRASE_SALT);
-  return Boolean(row);
+/* -------------------------------------------------------------------------- */
+/*  Identity, Device & App Settings                                           */
+/* -------------------------------------------------------------------------- */
+
+export interface LocalAppSettings {
+  pushEnabled: boolean;
+  strictPqCalls: boolean;
+  readReceipts: boolean;
+  lastBackupAt?: number;
+  customRelays: string[];
 }
 
-export async function hasInitializedVault(): Promise<boolean> {
-  const idRow = await db.settings.get(KEY_IDENTITY_SECRETS);
-  const devRow = await db.settings.get(KEY_LOCAL_DEVICE);
-  return Boolean(idRow && devRow);
+export const DEFAULT_APP_SETTINGS: LocalAppSettings = {
+  pushEnabled: false,
+  strictPqCalls: true,
+  readReceipts: true,
+  customRelays: [],
+};
+
+export async function saveIdentity(identity: UserIdentitySecrets): Promise<void> {
+  const key = await getMasterKey();
+  const payload = await aesGcmEncryptJson(key, identity);
+  await db.kv.put({ id: 'identity', payload, updatedAt: Date.now() });
 }
 
-/** Identity & Local Device Encrypted Persistence */
-export async function saveLocalVaultIdentity(
-  identity: UserIdentitySecrets,
-  localDevice: LocalDeviceSecrets,
-  passphrase?: string
-): Promise<void> {
-  if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
-    void navigator.storage.persist().catch(() => {});
-  }
-  const key = await ensureMasterKey(passphrase);
-  const encId = await aesGcmEncryptJson(key, identity);
-  const encDev = await aesGcmEncryptJson(key, localDevice);
+export async function loadIdentity(): Promise<UserIdentitySecrets | null> {
+  const row = await db.kv.get('identity');
+  if (!row) return null;
+  const key = await getMasterKey();
+  return aesGcmDecryptJson<UserIdentitySecrets>(key, row.payload);
+}
 
-  await db.transaction('rw', [db.settings, db.users, db.devices], async () => {
-    await db.settings.put({ key: KEY_IDENTITY_SECRETS, value: encId });
-    await db.settings.put({ key: KEY_LOCAL_DEVICE, value: encDev });
+export async function saveLocalDevice(device: LocalDeviceSecrets): Promise<void> {
+  const key = await getMasterKey();
+  const payload = await aesGcmEncryptJson(key, device);
+  await db.kv.put({ id: 'localDevice', payload, updatedAt: Date.now() });
+}
 
-    await db.users.put({
-      userId: identity.userId,
-      displayName: identity.displayName,
-      isSelf: true,
-      addedAt: identity.createdAt,
-      publicKeys: {
-        ed25519PublicKey: identity.ed25519PublicKey,
-        mlDsa65PublicKey: identity.mlDsa65PublicKey,
-      },
-      rendezvousSecret: identity.networkSecret,
-      safetyNumber: 'LOCAL-IDENTITY',
-      verified: true,
+export async function loadLocalDevice(): Promise<LocalDeviceSecrets | null> {
+  const row = await db.kv.get('localDevice');
+  if (!row) return null;
+  const key = await getMasterKey();
+  return aesGcmDecryptJson<LocalDeviceSecrets>(key, row.payload);
+}
+
+export async function saveAppSettings(settings: LocalAppSettings): Promise<void> {
+  const key = await getMasterKey();
+  const payload = await aesGcmEncryptJson(key, settings);
+  await db.kv.put({ id: 'settings', payload, updatedAt: Date.now() });
+}
+
+export async function loadAppSettings(): Promise<LocalAppSettings> {
+  const row = await db.kv.get('settings');
+  if (!row) return { ...DEFAULT_APP_SETTINGS };
+  const key = await getMasterKey();
+  const saved = await aesGcmDecryptJson<Partial<LocalAppSettings>>(key, row.payload);
+  return { ...DEFAULT_APP_SETTINGS, ...saved };
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Prekeys & Ratchet Sessions                                                */
+/* -------------------------------------------------------------------------- */
+
+export async function saveSignedPrekey(spk: SignedPrekeySecrets): Promise<void> {
+  const key = await getMasterKey();
+  const payload = await aesGcmEncryptJson(key, spk);
+  await db.signedPrekeys.put({ id: spk.keyId, payload, updatedAt: Date.now() });
+}
+
+export async function getSignedPrekey(keyId: string): Promise<SignedPrekeySecrets | undefined> {
+  const row = await db.signedPrekeys.get(keyId);
+  if (!row) return undefined;
+  const key = await getMasterKey();
+  return aesGcmDecryptJson<SignedPrekeySecrets>(key, row.payload);
+}
+
+export async function getLatestSignedPrekey(): Promise<SignedPrekeySecrets | undefined> {
+  const rows = await db.signedPrekeys.orderBy('updatedAt').reverse().limit(1).toArray();
+  if (!rows[0]) return undefined;
+  const key = await getMasterKey();
+  return aesGcmDecryptJson<SignedPrekeySecrets>(key, rows[0].payload);
+}
+
+export async function saveOneTimePrekeys(list: OneTimePrekeySecrets[]): Promise<void> {
+  const key = await getMasterKey();
+  const rows: EncryptedKvRow[] = [];
+  const now = Date.now();
+  for (const pk of list) {
+    rows.push({
+      id: pk.keyId,
+      payload: await aesGcmEncryptJson(key, pk),
+      updatedAt: now,
     });
-
-    await db.devices.put({
-      deviceId: localDevice.deviceId,
-      userId: identity.userId,
-      label: localDevice.label,
-      os: localDevice.os,
-      lastSeen: Date.now(),
-      isOnline: true,
-      publicKeyBundle: localDevice.cert,
-    });
-  });
+  }
+  await db.oneTimePrekeys.bulkPut(rows);
 }
 
-export async function loadLocalVaultIdentity(): Promise<{
-  identity: UserIdentitySecrets;
-  localDevice: LocalDeviceSecrets;
-} | null> {
-  const idRow = await db.settings.get(KEY_IDENTITY_SECRETS);
-  const devRow = await db.settings.get(KEY_LOCAL_DEVICE);
-  if (!idRow || !devRow) return null;
+export async function getOneTimePrekey(keyId: string): Promise<OneTimePrekeySecrets | undefined> {
+  const row = await db.oneTimePrekeys.get(keyId);
+  if (!row) return undefined;
+  const key = await getMasterKey();
+  return aesGcmDecryptJson<OneTimePrekeySecrets>(key, row.payload);
+}
 
-  const key = await ensureMasterKey();
-  const identity = await aesGcmDecryptJson<UserIdentitySecrets>(
-    key,
-    idRow.value as EncryptedBlobPayload
+export async function deleteOneTimePrekey(keyId: string): Promise<void> {
+  await db.oneTimePrekeys.delete(keyId);
+}
+
+export async function countOneTimePrekeys(): Promise<number> {
+  return db.oneTimePrekeys.count();
+}
+
+export async function saveRatchetSession(session: RatchetSessionState): Promise<void> {
+  const key = await getMasterKey();
+  const payload = await aesGcmEncryptJson(key, session);
+  await db.sessions.put({ id: session.peerMailboxId, payload, updatedAt: Date.now() });
+}
+
+export async function getRatchetSession(
+  peerMailboxId: string
+): Promise<RatchetSessionState | undefined> {
+  const row = await db.sessions.get(peerMailboxId);
+  if (!row) return undefined;
+  const key = await getMasterKey();
+  return aesGcmDecryptJson<RatchetSessionState>(key, row.payload);
+}
+
+export async function listRatchetSessions(): Promise<RatchetSessionState[]> {
+  const rows = await db.sessions.toArray();
+  const key = await getMasterKey();
+  return Promise.all(rows.map((r) => aesGcmDecryptJson<RatchetSessionState>(key, r.payload)));
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Contacts, Messages, Outbox & Call Logs                                    */
+/* -------------------------------------------------------------------------- */
+
+export async function saveContact(contact: ContactRecord): Promise<void> {
+  const key = await getMasterKey();
+  const payload = await aesGcmEncryptJson(key, contact);
+  await db.contacts.put({ id: contact.userId, payload, updatedAt: Date.now() });
+}
+
+export async function getContact(userId: string): Promise<ContactRecord | undefined> {
+  const row = await db.contacts.get(userId);
+  if (!row) return undefined;
+  const key = await getMasterKey();
+  return aesGcmDecryptJson<ContactRecord>(key, row.payload);
+}
+
+export async function listContacts(): Promise<ContactRecord[]> {
+  const rows = await db.contacts.toArray();
+  const key = await getMasterKey();
+  const list = await Promise.all(
+    rows.map((r) => aesGcmDecryptJson<ContactRecord>(key, r.payload))
   );
-  const localDevice = await aesGcmDecryptJson<LocalDeviceSecrets>(
-    key,
-    devRow.value as EncryptedBlobPayload
-  );
-  return { identity, localDevice };
-}
-
-/** Settings Helpers */
-export async function getSetting<T>(key: string, fallback: T): Promise<T> {
-  const row = await db.settings.get(key);
-  return row ? (row.value as T) : fallback;
-}
-
-export async function setSetting<T>(key: string, value: T): Promise<void> {
-  await db.settings.put({ key, value });
-}
-
-/** Contacts & Devices */
-export async function upsertUser(user: UserRecord): Promise<void> {
-  await db.users.put(user);
-}
-
-export async function getAllUsers(): Promise<UserRecord[]> {
-  return db.users.orderBy('addedAt').toArray();
-}
-
-export async function upsertDevice(device: DeviceRecord): Promise<void> {
-  await db.devices.put(device);
-}
-
-export async function getDevicesForUser(userId: string): Promise<DeviceRecord[]> {
-  return db.devices.where('userId').equals(userId).toArray();
-}
-
-export async function getAllDevices(): Promise<DeviceRecord[]> {
-  return db.devices.toArray();
+  return list.sort((a, b) => (b.lastMessageAt ?? b.createdAt) - (a.lastMessageAt ?? a.createdAt));
 }
 
 export async function deleteContact(userId: string): Promise<void> {
-  await db.transaction('rw', [db.users, db.devices, db.messages, db.files], async () => {
-    const msgs = await db.messages.where('chatUserId').equals(userId).toArray();
-    const msgIds = msgs.map((m) => m.msgId);
-    if (msgIds.length > 0) {
-      await db.files.where('msgId').anyOf(msgIds).delete();
-      await db.messages.where('chatUserId').equals(userId).delete();
-    }
-    await db.devices.where('userId').equals(userId).delete();
-    await db.users.delete(userId);
-  });
+  await db.contacts.delete(userId);
+  await db.messages.where('peerUserId').equals(userId).delete();
 }
 
-export async function setDeviceOnlineState(deviceId: string, isOnline: boolean): Promise<void> {
-  await db.devices.update(deviceId, {
-    isOnline,
-    lastSeen: Date.now(),
+export async function saveMessage(msg: MessageRecord): Promise<void> {
+  const key = await getMasterKey();
+  const payload = await aesGcmEncryptJson(key, msg);
+  await db.messages.put({
+    id: msg.id,
+    peerUserId: msg.peerUserId,
+    timestamp: msg.timestamp,
+    payload,
   });
-}
-
-/** Encrypted Messages */
-export async function saveEncryptedMessage(params: {
-  msgId: string;
-  chatUserId: string;
-  senderUserId: string;
-  senderDeviceId: string;
-  timestamp: number;
-  status: MessageDeliveryStatus;
-  content: DecryptedMessageContent;
-}): Promise<DecryptedMessage> {
-  const key = await ensureMasterKey();
-  const encryptedPayload = await aesGcmEncryptJson(key, params.content);
-
-  const existing = await db.messages.get(params.msgId);
-  const rank: Record<MessageDeliveryStatus, number> = {
-    failed: 0,
-    sending: 1,
-    sent: 2,
-    delivered: 3,
-    read: 4,
-  };
-  const effectiveStatus =
-    existing && rank[existing.status] > rank[params.status]
-      ? existing.status
-      : params.status;
-
-  const record: MessageRecord = {
-    msgId: params.msgId,
-    chatUserId: params.chatUserId,
-    senderUserId: params.senderUserId,
-    senderDeviceId: params.senderDeviceId,
-    timestamp: params.timestamp,
-    status: effectiveStatus,
-    encryptedPayload,
-  };
-
-  await db.messages.put(record);
-  return {
-    msgId: record.msgId,
-    chatUserId: record.chatUserId,
-    senderUserId: record.senderUserId,
-    senderDeviceId: record.senderDeviceId,
-    timestamp: record.timestamp,
-    status: record.status,
-    content: params.content,
-  };
 }
 
 export async function updateMessageStatus(
-  msgId: string,
-  status: MessageDeliveryStatus,
-  readMeta?: { readByDevice?: string; readAt?: number }
-): Promise<void> {
-  const existing = await db.messages.get(msgId);
-  if (!existing) return;
-
-  // Never downgrade a read receipt back to delivered/sent
-  const rank: Record<MessageDeliveryStatus, number> = {
+  messageId: string,
+  status: MessageStatus
+): Promise<MessageRecord | null> {
+  const row = await db.messages.get(messageId);
+  if (!row) return null;
+  const key = await getMasterKey();
+  const msg = await aesGcmDecryptJson<MessageRecord>(key, row.payload);
+  // Prevent status downgrade (e.g. read -> delivered)
+  const rank: Record<MessageStatus, number> = {
     failed: 0,
-    sending: 1,
-    sent: 2,
+    queued: 1,
+    stored: 2,
     delivered: 3,
     read: 4,
   };
-  const nextStatus = rank[status] >= rank[existing.status] ? status : existing.status;
-
-  if (readMeta) {
-    const key = await ensureMasterKey();
-    const content = await aesGcmDecryptJson<DecryptedMessageContent>(
-      key,
-      existing.encryptedPayload
-    );
-    const updatedContent: DecryptedMessageContent = {
-      ...content,
-      readByDevice: readMeta.readByDevice ?? content.readByDevice,
-      readAt: readMeta.readAt ?? content.readAt,
-    };
-    const encryptedPayload = await aesGcmEncryptJson(key, updatedContent);
-    await db.messages.update(msgId, { status: nextStatus, encryptedPayload });
-  } else {
-    await db.messages.update(msgId, { status: nextStatus });
+  if (rank[status] < rank[msg.status] && status !== 'failed') {
+    return msg;
   }
+  const updated: MessageRecord = { ...msg, status };
+  await saveMessage(updated);
+  return updated;
 }
 
-export async function getMessagesForChat(chatUserId: string): Promise<DecryptedMessage[]> {
+export async function listMessages(peerUserId: string): Promise<MessageRecord[]> {
   const rows = await db.messages
-    .where('chatUserId')
-    .equals(chatUserId)
-    .sortBy('timestamp');
-
-  const key = await ensureMasterKey();
-  const decrypted: DecryptedMessage[] = [];
-  for (const row of rows) {
-    try {
-      const content = await aesGcmDecryptJson<DecryptedMessageContent>(
-        key,
-        row.encryptedPayload
-      );
-      decrypted.push({
-        msgId: row.msgId,
-        chatUserId: row.chatUserId,
-        senderUserId: row.senderUserId,
-        senderDeviceId: row.senderDeviceId,
-        timestamp: row.timestamp,
-        status: row.status,
-        content,
-      });
-    } catch {
-      // Skip unreadable corrupted row
-    }
-  }
-  return decrypted;
+    .where('[peerUserId+timestamp]')
+    .between([peerUserId, Dexie.minKey], [peerUserId, Dexie.maxKey])
+    .toArray();
+  const key = await getMasterKey();
+  return Promise.all(rows.map((r) => aesGcmDecryptJson<MessageRecord>(key, r.payload)));
 }
 
-export async function getPendingOutgoingMessages(
-  chatUserId: string,
-  senderUserId: string
-): Promise<DecryptedMessage[]> {
-  const msgs = await getMessagesForChat(chatUserId);
-  return msgs.filter(
-    (m) =>
-      m.senderUserId === senderUserId &&
-      (m.status === 'sent' || m.status === 'sending')
-  );
+export async function saveOutboxItem(item: OutboxRecord): Promise<void> {
+  const key = await getMasterKey();
+  const payload = await aesGcmEncryptJson(key, item);
+  await db.outbox.put({ id: item.id, payload, updatedAt: item.createdAt });
 }
 
-export async function getAllMessages(): Promise<DecryptedMessage[]> {
-  const rows = await db.messages.orderBy('timestamp').toArray();
-  const key = await ensureMasterKey();
-  const decrypted: DecryptedMessage[] = [];
-  for (const row of rows) {
-    try {
-      const content = await aesGcmDecryptJson<DecryptedMessageContent>(
-        key,
-        row.encryptedPayload
-      );
-      decrypted.push({
-        msgId: row.msgId,
-        chatUserId: row.chatUserId,
-        senderUserId: row.senderUserId,
-        senderDeviceId: row.senderDeviceId,
-        timestamp: row.timestamp,
-        status: row.status,
-        content,
-      });
-    } catch {
-      // Skip corrupted
-    }
-  }
-  return decrypted;
+export async function deleteOutboxItem(id: string): Promise<void> {
+  await db.outbox.delete(id);
 }
 
-/** Encrypted File Storage (AES-256-GCM at rest) */
-export async function saveEncryptedFile(params: {
-  fileId: string;
-  msgId: string;
-  fileName: string;
-  mimeType: string;
-  bytes: Uint8Array;
-}): Promise<void> {
-  const key = await ensureMasterKey();
-  const encryptedBlob = await aesGcmEncryptBytes(key, params.bytes);
-  await db.files.put({
-    fileId: params.fileId,
-    msgId: params.msgId,
-    fileName: params.fileName,
-    mimeType: params.mimeType,
-    size: params.bytes.byteLength,
-    encryptedBlob,
-  });
+export async function listOutboxItems(): Promise<OutboxRecord[]> {
+  const rows = await db.outbox.orderBy('updatedAt').toArray();
+  const key = await getMasterKey();
+  return Promise.all(rows.map((r) => aesGcmDecryptJson<OutboxRecord>(key, r.payload)));
 }
 
-export async function loadDecryptedFile(fileId: string): Promise<{
-  fileName: string;
-  mimeType: string;
-  size: number;
-  blob: Blob;
-} | null> {
-  const record = await db.files.get(fileId);
-  if (!record) return null;
+export async function saveCallLog(log: CallLogRecord): Promise<void> {
+  const key = await getMasterKey();
+  const payload = await aesGcmEncryptJson(key, log);
+  await db.callLogs.put({ id: log.id, payload, updatedAt: log.timestamp });
+}
 
-  const key = await ensureMasterKey();
-  const bytes = await aesGcmDecryptBytes(key, record.encryptedBlob);
-  return {
-    fileName: record.fileName,
-    mimeType: record.mimeType,
-    size: record.size,
-    blob: new Blob([bytes], { type: record.mimeType || 'application/octet-stream' }),
+export async function listCallLogs(): Promise<CallLogRecord[]> {
+  const rows = await db.callLogs.orderBy('updatedAt').reverse().limit(100).toArray();
+  const key = await getMasterKey();
+  return Promise.all(rows.map((r) => aesGcmDecryptJson<CallLogRecord>(key, r.payload)));
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Seed-Phrase Encrypted Cloud Vault Backup Snapshot                         */
+/* -------------------------------------------------------------------------- */
+
+export async function encryptVaultBackupSnapshot(
+  identity: UserIdentitySecrets,
+  contacts: ContactRecord[]
+): Promise<EncryptedBlobPayload> {
+  const snapshot: VaultBackupSnapshot = {
+    v: 2,
+    handle: identity.handle,
+    homeRelayUrl: identity.homeRelayUrl,
+    displayName: identity.displayName,
+    contacts: contacts.map((c) => ({
+      userId: c.userId,
+      handle: c.handle,
+      homeRelayUrl: c.homeRelayUrl,
+      displayName: c.displayName,
+      userPublicKeys: c.userPublicKeys,
+      verified: c.verified,
+    })),
+    updatedAt: Date.now(),
   };
+  const backupKey = await importRawAes256Key(fromBase64(identity.vaultBackupKeyB64));
+  return aesGcmEncryptJson(backupKey, snapshot);
 }
 
-/** Export Encrypted Vault Snapshot & Secure Wipe */
-export async function exportEncryptedVaultSnapshot(): Promise<string> {
-  const [users, devices, messages, files, settings] = await Promise.all([
-    db.users.toArray(),
-    db.devices.toArray(),
-    db.messages.toArray(),
-    db.files.toArray(),
-    db.settings.toArray(),
-  ]);
-
-  // Exclude non-serializable CryptoKey handle from JSON export
-  const exportableSettings = settings.filter((s) => s.key !== KEY_MASTER_HANDLE);
-
-  return JSON.stringify(
-    {
-      format: 'meshvault-encrypted-backup-v1',
-      exportedAt: new Date().toISOString(),
-      counts: {
-        users: users.length,
-        devices: devices.length,
-        messages: messages.length,
-        files: files.length,
-      },
-      data: {
-        users,
-        devices,
-        messages,
-        files,
-        settings: exportableSettings,
-      },
-    },
-    null,
-    2
-  );
+export async function decryptVaultBackupSnapshot(
+  vaultBackupKeyB64: string,
+  encryptedBlob: EncryptedBlobPayload
+): Promise<VaultBackupSnapshot> {
+  const backupKey = await importRawAes256Key(fromBase64(vaultBackupKeyB64));
+  return aesGcmDecryptJson<VaultBackupSnapshot>(backupKey, encryptedBlob);
 }
 
-export async function wipeLocalDatabase(): Promise<void> {
-  activeMasterKey = null;
+export async function wipeEntireVault(): Promise<void> {
+  cachedMasterKey = null;
   await db.delete();
   await db.open();
 }

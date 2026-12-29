@@ -1,127 +1,149 @@
-import type { AnyContactInvitePayload } from '../types/protocol';
+import type { InvitePayloadV2 } from '../types/protocol';
 
-const PENDING_INVITE_STORAGE_KEY = 'mv_pending_contact_invite_v1';
+export const DEFAULT_PUBLIC_RELAY_URL = 'https://mesi-relay.ritabanguha.workers.dev';
 
-function encodeUtf8ToBase64Url(input: string): string {
-  const bytes = new TextEncoder().encode(input);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 1) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+export const HANDLE_REGEX = /^[a-z0-9][a-z0-9._-]{1,28}[a-z0-9]$/;
+
+export function normalizeHandle(raw: string): string {
+  return raw.trim().toLowerCase().replace(/^@/, '');
 }
 
-function decodeBase64UrlToUtf8(encoded: string): string {
-  const padded = encoded
-    .replace(/-/g, '+')
-    .replace(/_/g, '/')
-    .padEnd(Math.ceil(encoded.length / 4) * 4, '=');
-  const binary = atob(padded);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return new TextDecoder().decode(bytes);
+export function isValidHandle(handle: string): boolean {
+  return HANDLE_REGEX.test(normalizeHandle(handle));
 }
 
 /**
- * Builds a zero-knowledge shareable invite link using the URL hash fragment (#invite=...).
- * Hash fragments are never transmitted in HTTP requests to static hosting servers.
+ * Validates and normalizes a federated relay URL.
+ * Enforces HTTPS (allowing http://localhost only for local developer testing)
+ * and rejects private/link-local/metadata IP ranges to prevent SSRF abuse.
  */
-export function buildShareableInviteUrl(payloadJson: string): string {
-  if (typeof window === 'undefined' || !payloadJson) return '';
-  const base = import.meta.env.BASE_URL || '/';
-  const normalizedBase = base.endsWith('/') ? base : `${base}/`;
-  const encoded = encodeUtf8ToBase64Url(payloadJson);
-  return `${window.location.origin}${normalizedBase}#invite=${encoded}`;
-}
-
-/**
- * Accepts either raw MeshVault JSON or a full shareable #invite=... link
- * and extracts the underlying JSON string.
- */
-export function parseInviteInput(raw: string): string {
+export function normalizeRelayUrl(raw: string): string | null {
   const trimmed = raw.trim();
-  const hashIdx = trimmed.indexOf('#invite=');
-  if (hashIdx !== -1) {
-    const tokenPart = trimmed.slice(hashIdx + '#invite='.length).split(/[\s&#]/)[0];
-    if (tokenPart) {
-      try {
-        return decodeBase64UrlToUtf8(tokenPart);
-      } catch {
-        return trimmed;
-      }
+  if (!trimmed) return null;
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withScheme);
+    const host = parsed.hostname.toLowerCase();
+    const isLocalhost = host === 'localhost' || host === '127.0.0.1';
+    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocalhost)) {
+      return null;
     }
+    // Block cloud metadata & RFC1918 private IPs in federated lookups
+    if (
+      /^169\.254\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      host === '0.0.0.0' ||
+      host === '[::1]'
+    ) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
   }
-  return trimmed;
 }
 
-export function isValidContactInvite(parsed: unknown): parsed is AnyContactInvitePayload {
-  if (!parsed || typeof parsed !== 'object') return false;
-  const obj = parsed as Record<string, unknown>;
-  const isCompact = obj.v === 2 && obj.k === 'ci' && typeof obj.u === 'string' && typeof obj.s === 'string';
-  const isLegacy =
-    obj.v === 1 &&
-    obj.kind === 'contact_invite' &&
-    typeof obj.userId === 'string' &&
-    typeof obj.rendezvousSecret === 'string';
-  return isCompact || isLegacy;
+export function getRelayHost(relayUrl: string): string {
+  try {
+    return new URL(relayUrl).host;
+  } catch {
+    return relayUrl.replace(/^https?:\/\//, '');
+  }
+}
+
+export function formatFullHandle(handle: string, relayUrl: string): string {
+  return `@${normalizeHandle(handle)}@${getRelayHost(relayUrl)}`;
 }
 
 /**
- * Reads any #invite=... fragment from window.location.hash (or previously captured sessionStorage),
- * cleans the URL bar so refreshes don't re-prompt, and returns the parsed invite.
+ * Parses either:
+ *  - `@alice@relay.college.edu`  (cross-relay federated handle)
+ *  - `alice@relay.college.edu`
+ *  - `@alice` or `alice`         (local handle on user's current Home Relay)
  */
-export function capturePendingInviteFromUrl(): AnyContactInvitePayload | null {
-  if (typeof window === 'undefined') return null;
+export function parseFederatedHandle(
+  input: string,
+  defaultHomeRelayUrl: string
+): { handle: string; relayUrl: string; fullHandle: string } | null {
+  const trimmed = input.trim().replace(/^@/, '');
+  if (!trimmed) return null;
 
-  const hash = window.location.hash || '';
-  if (hash.includes('#invite=')) {
-    try {
-      const jsonStr = parseInviteInput(hash);
-      const parsed: unknown = JSON.parse(jsonStr);
-      if (isValidContactInvite(parsed)) {
-        try {
-          window.sessionStorage.setItem(PENDING_INVITE_STORAGE_KEY, jsonStr);
-        } catch {
-          // ignore storage quota/privacy restrictions
-        }
-        try {
-          window.history.replaceState(
-            null,
-            '',
-            `${window.location.pathname}${window.location.search}`
-          );
-        } catch {
-          // ignore history restrictions
-        }
-        return parsed;
-      }
-    } catch {
-      // ignore invalid hash
-    }
+  const atIndex = trimmed.indexOf('@');
+  if (atIndex === -1) {
+    const handle = normalizeHandle(trimmed);
+    if (!isValidHandle(handle)) return null;
+    const relayUrl = normalizeRelayUrl(defaultHomeRelayUrl);
+    if (!relayUrl) return null;
+    return { handle, relayUrl, fullHandle: formatFullHandle(handle, relayUrl) };
   }
 
-  try {
-    const stored = window.sessionStorage.getItem(PENDING_INVITE_STORAGE_KEY);
-    if (stored) {
-      const parsed: unknown = JSON.parse(stored);
-      if (isValidContactInvite(parsed)) {
-        return parsed;
-      }
-    }
-  } catch {
-    // ignore
-  }
-
-  return null;
+  const handle = normalizeHandle(trimmed.slice(0, atIndex));
+  const rawHost = trimmed.slice(atIndex + 1).trim();
+  if (!isValidHandle(handle) || !rawHost) return null;
+  const relayUrl = normalizeRelayUrl(rawHost);
+  if (!relayUrl) return null;
+  return { handle, relayUrl, fullHandle: formatFullHandle(handle, relayUrl) };
 }
 
-export function clearPendingInviteStorage(): void {
-  if (typeof window === 'undefined') return;
+export function encodeInviteLink(payload: InvitePayloadV2): string {
+  const json = JSON.stringify(payload);
+  const bytes = new TextEncoder().encode(json);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  const encoded = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const base = `${window.location.origin}${window.location.pathname}`;
+  return `${base}#invite=${encoded}`;
+}
+
+export function decodeInviteLink(raw: string): InvitePayloadV2 | null {
   try {
-    window.sessionStorage.removeItem(PENDING_INVITE_STORAGE_KEY);
+    let token = raw.trim();
+    const marker = '#invite=';
+    const idx = token.indexOf(marker);
+    if (idx !== -1) {
+      token = token.slice(idx + marker.length);
+    }
+    const norm = token.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4));
+    const bin = atob(norm + pad);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as Partial<InvitePayloadV2>;
+    if (
+      parsed.v === 2 &&
+      typeof parsed.handle === 'string' &&
+      typeof parsed.relayUrl === 'string' &&
+      typeof parsed.userId === 'string' &&
+      typeof parsed.pkHash === 'string'
+    ) {
+      const safeRelay = normalizeRelayUrl(parsed.relayUrl);
+      if (!safeRelay) return null;
+      return {
+        v: 2,
+        handle: normalizeHandle(parsed.handle),
+        relayUrl: safeRelay,
+        userId: parsed.userId,
+        displayName: parsed.displayName || parsed.handle,
+        pkHash: parsed.pkHash,
+      };
+    }
+    return null;
   } catch {
-    // ignore
+    return null;
+  }
+}
+
+export function getInviteFromCurrentUrl(): InvitePayloadV2 | null {
+  if (typeof window === 'undefined') return null;
+  if (!window.location.hash.includes('#invite=')) return null;
+  return decodeInviteLink(window.location.hash);
+}
+
+export function clearInviteFromUrl(): void {
+  if (typeof window === 'undefined') return;
+  if (window.location.hash.includes('#invite=')) {
+    window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
   }
 }

@@ -14,7 +14,11 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
+        strategies: 'injectManifest',
+        srcDir: 'src',
+        filename: 'sw.ts',
         registerType: 'prompt',
+        injectRegister: false,
         includeAssets: [
           'icons/icon.svg',
           'icons/apple-touch-icon.png',
@@ -24,10 +28,10 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: base,
-          name: 'MeshVault — Post-Quantum Mesh Chat',
+          name: 'MeshVault — Federated Post-Quantum Messenger',
           short_name: 'MeshVault',
           description:
-            'Serverless, zero-knowledge post-quantum peer-to-peer mesh chat, file transfer, and encrypted calling.',
+            'Enterprise zero-knowledge post-quantum federated messenger with locked-phone Web Push, blind dropboxes, and TURN-encrypted calls.',
           theme_color: '#090B0E',
           background_color: '#090B0E',
           display: 'standalone',
@@ -56,48 +60,16 @@ export default defineConfig(() => {
             },
           ],
         },
-        workbox: {
-          cleanupOutdatedCaches: true,
-          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+        injectManifest: {
+          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,woff,woff2,wasm}'],
-          runtimeCaching: [
-            {
-              urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'meshvault-google-fonts',
-                expiration: {
-                  maxEntries: 10,
-                  maxAgeSeconds: 60 * 60 * 24 * 365,
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
-              },
-            },
-            {
-              urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'meshvault-gstatic-fonts',
-                expiration: {
-                  maxEntries: 10,
-                  maxAgeSeconds: 60 * 60 * 24 * 365,
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
-              },
-            },
-          ],
         },
         devOptions: {
           enabled: false,
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like
-      // "/src/assets/images/..." (e.g. generate_image output) still resolve
-      // in production builds. Do not remove.
+      // "/src/assets/images/..." still resolve in production builds.
       {
         name: 'copy-unbundled-src-assets',
         apply: 'build' as const,

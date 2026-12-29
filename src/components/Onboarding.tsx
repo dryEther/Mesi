@@ -1,504 +1,423 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { KeyRound, Laptop, Lock, QrCode, Shield, Smartphone } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowRight,
+  ChevronDown,
+  ChevronUp,
+  KeyRound,
+  ShieldCheck,
+} from 'lucide-react';
 import type {
-  AnyDeviceLinkPayload,
+  ContactRecord,
   LocalDeviceSecrets,
-  SignalingPayload,
+  RelayCapabilities,
   UserIdentitySecrets,
 } from '../types/protocol';
 import {
-  computeUserPublicKeyHash,
-  detectDeviceOS,
+  createRecoveryPhrase,
+  isValidRecoveryPhrase,
+  normalizeRecoveryPhrase,
+} from '../crypto/seedPhrase';
+import {
+  computeSafetyNumber,
+  deriveUserIdentityFromPhrase,
   generateLocalDevice,
-  generateUserIdentity,
-  signChallengeEd25519,
-  verifyChallengeEd25519,
-  verifyDeviceCertificate,
+  generateOneTimePrekeyBatch,
+  generateSignedPrekey,
 } from '../crypto/pqIdentity';
 import {
-  DEFAULT_RELAY_URL,
-  ensureMasterKey,
-  loadLocalVaultIdentity,
-  saveLocalVaultIdentity,
-  setSetting,
-  upsertDevice,
-  upsertUser,
+  decryptVaultBackupSnapshot,
+  saveAppSettings,
+  saveContact,
+  saveIdentity,
+  saveLocalDevice,
+  saveOneTimePrekeys,
+  saveSignedPrekey,
+  DEFAULT_APP_SETTINGS,
 } from '../storage/db';
-import { BlindSignalingClient } from '../network/signaling';
-import { parseInviteInput } from '../utils/inviteLink';
-import { QrScannerPanel } from './QrCodeTools';
+import {
+  checkHandleAvailable,
+  downloadEncryptedVaultBackup,
+  fetchRelayCapabilities,
+  registerAccountAndDevice,
+} from '../network/relayClient';
+import { enableWebPushForDevice } from '../network/pushManager';
+import {
+  DEFAULT_PUBLIC_RELAY_URL,
+  formatFullHandle,
+  isValidHandle,
+  normalizeHandle,
+  normalizeRelayUrl,
+} from '../utils/inviteLink';
 
 interface OnboardingProps {
-  requiresPassphraseUnlock: boolean;
-  onComplete: (identity: UserIdentitySecrets, localDevice: LocalDeviceSecrets) => void;
+  onComplete: (
+    identity: UserIdentitySecrets,
+    device: LocalDeviceSecrets,
+    relayCaps: RelayCapabilities | null
+  ) => void;
 }
 
-export const Onboarding: React.FC<OnboardingProps> = ({
-  requiresPassphraseUnlock,
-  onComplete,
-}) => {
-  const [mode, setMode] = useState<'create' | 'link'>('create');
+function suggestHandleFromName(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '.')
+    .replace(/^\.+|\.+$/g, '')
+    .slice(0, 24);
+}
+
+export const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
+  const [mode, setMode] = useState<'create' | 'restore'>('create');
   const [displayName, setDisplayName] = useState('');
-  const [deviceLabel, setDeviceLabel] = useState(() => `${detectDeviceOS()} Device`);
-  const [passphrase, setPassphrase] = useState('');
-  const [unlockPassphrase, setUnlockPassphrase] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [handleInput, setHandleInput] = useState('');
+  const [handleManuallyEdited, setHandleManuallyEdited] = useState(false);
+  const [handleStatus, setHandleStatus] = useState<'idle' | 'available' | 'taken'>('idle');
+
+  // Optional advanced server section (hidden by default so normal users never see it)
+  const [showCustomServer, setShowCustomServer] = useState(false);
+  const [customRelayInput, setCustomRelayInput] = useState('');
+  const [inviteCode, setInviteCode] = useState('');
+  const [relayCaps, setRelayCaps] = useState<RelayCapabilities | null>(null);
+
+  // Restore flow
+  const [recoveryPhrase, setRecoveryPhrase] = useState('');
+
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const linkingSignalingRef = useRef<BlindSignalingClient | null>(null);
 
+  const activeRelayUrl = useMemo(() => {
+    if (!showCustomServer || !customRelayInput.trim()) return DEFAULT_PUBLIC_RELAY_URL;
+    return normalizeRelayUrl(customRelayInput) || '';
+  }, [showCustomServer, customRelayInput]);
+
+  // Silently probe relay capabilities in background
   useEffect(() => {
+    if (!activeRelayUrl) {
+      setRelayCaps(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      const caps = await fetchRelayCapabilities(activeRelayUrl);
+      if (!cancelled) setRelayCaps(caps);
+    }, 300);
     return () => {
-      linkingSignalingRef.current?.destroy();
+      cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, []);
+  }, [activeRelayUrl]);
 
-  const handleUnlockVault = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!unlockPassphrase) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await ensureMasterKey(unlockPassphrase);
-      const loaded = await loadLocalVaultIdentity();
-      if (!loaded) {
-        throw new Error('Vault identity could not be loaded.');
+  // Quietly check username availability while typing
+  useEffect(() => {
+    if (mode !== 'create') return;
+    const norm = normalizeHandle(handleInput);
+    if (!isValidHandle(norm) || !relayCaps?.reachable || relayCaps.version.startsWith('1.0')) {
+      setHandleStatus('idle');
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await checkHandleAvailable(relayCaps.url, norm);
+        if (!cancelled) setHandleStatus(res.available ? 'available' : 'taken');
+      } catch {
+        if (!cancelled) setHandleStatus('idle');
       }
-      onComplete(loaded.identity, loaded.localDevice);
-    } catch {
-      setError('Incorrect local vault passphrase. Please try again.');
-    } finally {
-      setBusy(false);
+    }, 350);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [mode, handleInput, relayCaps]);
+
+  const handleNameChange = (value: string) => {
+    setDisplayName(value);
+    if (!handleManuallyEdited && mode === 'create') {
+      setHandleInput(suggestHandleFromName(value));
     }
   };
 
-  const handleCreateIdentity = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!displayName.trim() || !deviceLabel.trim()) return;
-    setBusy(true);
     setError(null);
-    setStatusMessage('Generating Ed25519 + ML-DSA-65 identity and ML-KEM-768 device keys...');
 
-    try {
-      // Allow UI paint before synchronous lattice key generation
-      await new Promise((r) => window.setTimeout(r, 40));
-      const identity = await generateUserIdentity(displayName.trim());
-      const localDevice = await generateLocalDevice(
-        identity.userId,
-        deviceLabel.trim(),
-        identity
-      );
-
-      setStatusMessage('Encrypting vault inside local IndexedDB (AES-256-GCM)...');
-      await saveLocalVaultIdentity(
-        identity,
-        localDevice,
-        passphrase.trim() || undefined
-      );
-      await setSetting('signalingUrl', DEFAULT_RELAY_URL);
-      await setSetting('strictPqCalls', false);
-
-      onComplete(identity, localDevice);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create post-quantum identity.');
-    } finally {
-      setBusy(false);
-      setStatusMessage(null);
+    const normHandle = normalizeHandle(handleInput);
+    if (!isValidHandle(normHandle)) {
+      setError('Choose a username (3–30 letters, numbers, dots, or hyphens).');
+      return;
     }
-  };
+    if (!activeRelayUrl) {
+      setError('Enter a valid private server address (starting with https://).');
+      return;
+    }
+    if (mode === 'create' && handleStatus === 'taken') {
+      setError(`@${normHandle} is already taken. Try adding a number or dot.`);
+      return;
+    }
 
-  const handleScannedLinkQR = async (rawText: string) => {
-    setError(null);
-    setBusy(true);
-    setStatusMessage('Verifying signed device link QR...');
+    const phrase =
+      mode === 'create'
+        ? createRecoveryPhrase(12)
+        : normalizeRecoveryPhrase(recoveryPhrase);
 
+    if (mode === 'restore' && !isValidRecoveryPhrase(phrase)) {
+      setError('Please enter your valid 12-word or 24-word recovery phrase.');
+      return;
+    }
+
+    setSubmitting(true);
     try {
-      const parsed = JSON.parse(parseInviteInput(rawText)) as AnyDeviceLinkPayload;
-      if (
-        !(parsed.v === 2 && parsed.k === 'dl') &&
-        !(parsed.v === 1 && parsed.kind === 'device_link')
-      ) {
-        throw new Error('Not a valid MeshVault Device Link QR payload.');
+      const caps = relayCaps ?? (await fetchRelayCapabilities(activeRelayUrl));
+      if (!caps.reachable) {
+        throw new Error('Could not connect to the server. Check your internet connection and try again.');
+      }
+      if (caps.version.startsWith('1.0')) {
+        throw new Error(
+          'This relay server needs to be updated to v2 (`cd relay && npx wrangler deploy`) before creating an account.'
+        );
+      }
+      if (caps.mode === 'invite-only' && !inviteCode.trim()) {
+        setShowCustomServer(true);
+        throw new Error('This private server requires an invite code.');
       }
 
-      const userId = parsed.v === 2 ? parsed.u : parsed.userId;
-      const networkSecret = parsed.v === 2 ? parsed.s : parsed.networkSecret;
-      const deviceLinkToken = parsed.v === 2 ? parsed.t : parsed.deviceLinkToken;
-      const challenge = parsed.v === 2 ? parsed.c : parsed.challenge;
-      const ed25519Signature = parsed.v === 2 ? parsed.g : parsed.ed25519Signature;
-      const ed25519PublicKey =
-        parsed.v === 2 ? parsed.e : parsed.userPublicKeys.ed25519PublicKey;
-      const expectedKeyHash =
-        parsed.v === 2
-          ? parsed.h
-          : await computeUserPublicKeyHash(parsed.userPublicKeys);
-      const sourceDeviceLabel =
-        parsed.v === 2 ? parsed.d : parsed.sourceDeviceLabel;
-      const relayUrl =
-        (parsed.v === 2 ? parsed.r : parsed.relayUrl) || DEFAULT_RELAY_URL;
-
-      const sigValid = verifyChallengeEd25519(
-        challenge,
-        ed25519Signature,
-        ed25519PublicKey
-      );
-      if (!sigValid) {
-        throw new Error('Cryptographic challenge signature failed verification.');
-      }
-
-      const label = deviceLabel.trim() || `${detectDeviceOS()} Device`;
-      setStatusMessage('Generating X25519 + ML-KEM-768 sub-keypair for this device...');
-      const localDevice = await generateLocalDevice(userId, label);
-      const challengeSignature = signChallengeEd25519(
-        challenge,
-        localDevice.ed25519SecretKey
-      );
-
-      linkingSignalingRef.current?.destroy();
-      const sig = new BlindSignalingClient(relayUrl);
-      linkingSignalingRef.current = sig;
-      sig.connect();
-      await sig.subscribeSecret(networkSecret);
-
-      setStatusMessage(
-        `Waiting for "${sourceDeviceLabel}" to cross-sign this device's certificate...`
-      );
-
-      const approved = await new Promise<
-        Extract<SignalingPayload, { type: 'device_link_approved' }>
-      >((resolve, reject) => {
-        let retryInterval = 0;
-        let unsubState: (() => void) | null = null;
-
-        const cleanup = () => {
-          window.clearTimeout(timeout);
-          if (retryInterval) window.clearInterval(retryInterval);
-          unsub();
-          unsubState?.();
-        };
-
-        const timeout = window.setTimeout(() => {
-          cleanup();
-          reject(
-            new Error(
-              'Timed out waiting for approval from your primary device. Keep the Link Device QR open on your other device and retry.'
-            )
-          );
-        }, 45_000);
-
-        const unsub = sig.onMessage((payload) => {
-          if (
-            payload.type === 'device_link_approved' &&
-            payload.token === deviceLinkToken &&
-            payload.targetDeviceId === localDevice.deviceId
-          ) {
-            cleanup();
-            resolve(payload);
-          }
-        });
-
-        // Send device registration request immediately on connect and retry every 3s until approved
-        const sendReq = () => {
-          void sig.publish(networkSecret, {
-            type: 'device_link_request',
-            token: deviceLinkToken,
-            newDeviceId: localDevice.deviceId,
-            label: localDevice.label,
-            os: localDevice.os,
-            x25519PublicKey: localDevice.x25519PublicKey,
-            mlKem768PublicKey: localDevice.mlKem768PublicKey,
-            ed25519PublicKey: localDevice.ed25519PublicKey,
-            challengeSignature,
-          });
-        };
-        unsubState = sig.onStateChange((state) => {
-          if (state === 'connected') {
-            sendReq();
-          }
-        });
-        sendReq();
-        retryInterval = window.setInterval(sendReq, 3000);
+      const identity = await deriveUserIdentityFromPhrase({
+        seedPhrase: phrase,
+        handle: normHandle,
+        homeRelayUrl: activeRelayUrl,
+        displayName: displayName.trim() || normHandle,
       });
 
-      const approvedPubKeys = {
-        ed25519PublicKey: approved.identitySecrets.ed25519PublicKey,
-        mlDsa65PublicKey: approved.identitySecrets.mlDsa65PublicKey,
-      };
-      const approvedHash = await computeUserPublicKeyHash(approvedPubKeys);
-      if (approvedHash !== expectedKeyHash) {
-        throw new Error('Received identity key hash does not match scanned QR commitment.');
-      }
+      const device = await generateLocalDevice(identity);
+      const spk = generateSignedPrekey(device);
+      const otpks = generateOneTimePrekeyBatch(30);
 
-      const certOk = await verifyDeviceCertificate(approved.deviceCert, approvedPubKeys);
-      if (!certOk) {
-        throw new Error('Received invalid cross-signed device certificate.');
-      }
+      await registerAccountAndDevice({
+        identity,
+        device,
+        signedPrekey: spk,
+        oneTimePrekeys: otpks,
+        inviteCode: inviteCode.trim() || undefined,
+      });
 
-      const finalizedDevice: LocalDeviceSecrets = {
-        ...localDevice,
-        cert: approved.deviceCert,
-      };
+      await saveIdentity(identity);
+      await saveLocalDevice(device);
+      await saveSignedPrekey(spk);
+      await saveOneTimePrekeys(otpks);
 
-      await saveLocalVaultIdentity(
-        approved.identitySecrets,
-        finalizedDevice,
-        passphrase.trim() || undefined
-      );
-      await setSetting('signalingUrl', relayUrl);
-      await setSetting('strictPqCalls', false);
-
-      for (const contact of approved.contacts) {
-        if (!contact.isSelf) {
-          await upsertUser(contact);
+      // Silently restore backed-up contacts when restoring with recovery phrase
+      if (mode === 'restore') {
+        try {
+          const backup = await downloadEncryptedVaultBackup(identity);
+          if (backup?.encryptedBlob) {
+            const snapshot = await decryptVaultBackupSnapshot(
+              identity.vaultBackupKeyB64,
+              backup.encryptedBlob
+            );
+            const myPub = {
+              ed25519PublicKey: identity.ed25519PublicKey,
+              mlDsa65PublicKey: identity.mlDsa65PublicKey,
+            };
+            for (const c of snapshot.contacts) {
+              const safetyNumber = await computeSafetyNumber(myPub, c.userPublicKeys);
+              const contact: ContactRecord = {
+                userId: c.userId,
+                handle: c.handle,
+                homeRelayUrl: c.homeRelayUrl,
+                fullHandle: formatFullHandle(c.handle, c.homeRelayUrl),
+                displayName: c.displayName,
+                userPublicKeys: c.userPublicKeys,
+                safetyNumber,
+                verified: c.verified,
+                devices: [],
+                unreadCount: 0,
+                createdAt: Date.now(),
+              };
+              await saveContact(contact);
+            }
+          }
+        } catch {
+          // Continue even if no previous cloud backup exists
         }
       }
-      for (const dev of approved.knownDevices) {
-        if (dev.deviceId !== finalizedDevice.deviceId) {
-          await upsertDevice(dev);
-        }
+
+      // Smoothly enable notifications if browser & server already support it
+      let pushEnabled = false;
+      if (caps.pushEnabled && 'Notification' in window && Notification.permission === 'granted') {
+        const res = await enableWebPushForDevice({
+          homeRelayUrl: identity.homeRelayUrl,
+          device,
+          vapidPublicKey: caps.vapidPublicKey,
+        }).catch(() => ({ enabled: false }));
+        pushEnabled = res.enabled;
       }
 
-      sig.destroy();
-      linkingSignalingRef.current = null;
-      onComplete(approved.identitySecrets, finalizedDevice);
+      await saveAppSettings({
+        ...DEFAULT_APP_SETTINGS,
+        pushEnabled,
+        customRelays: showCustomServer && customRelayInput.trim() ? [activeRelayUrl] : [],
+      });
+
+      onComplete(identity, device, caps);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Device linking failed.');
+      setError(err instanceof Error ? err.message : 'Something went wrong. Please try again.');
     } finally {
-      setBusy(false);
-      setStatusMessage(null);
+      setSubmitting(false);
     }
   };
 
-  if (requiresPassphraseUnlock) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-[#090B0E] px-4 py-10">
-        <div className="w-full max-w-md rounded-2xl border border-[#1E2530] bg-[#11151B] p-8">
-          <div className="flex items-center gap-3">
-            <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[#161B23] border border-[#232A35]">
-              <Lock className="h-5 w-5 text-[#E2A43B]" />
-            </div>
-            <div>
-              <h1 className="font-display text-xl font-bold text-[#F2F4F7]">Unlock MeshVault</h1>
-              <p className="text-xs text-[#94A0B2]">Enter your local IndexedDB vault passphrase</p>
-            </div>
-          </div>
-
-          <form onSubmit={handleUnlockVault} className="mt-6 space-y-4">
-            <div>
-              <label className="block text-xs font-medium text-[#94A0B2]">Vault Passphrase</label>
-              <input
-                type="password"
-                autoFocus
-                value={unlockPassphrase}
-                onChange={(e) => setUnlockPassphrase(e.target.value)}
-                placeholder="Enter passphrase"
-                className="mt-1.5 w-full rounded-xl border border-[#232A35] bg-[#090B0E] px-4 py-3 text-sm text-[#F2F4F7] placeholder:text-[#5B6778] focus:border-[#E2A43B] focus:outline-none"
-              />
-            </div>
-
-            {error && <p className="text-xs text-rose-400">{error}</p>}
-
-            <button
-              type="submit"
-              disabled={busy || !unlockPassphrase}
-              className="w-full rounded-xl bg-[#E2A43B] px-4 py-3 text-sm font-semibold text-[#090B0E] hover:bg-[#ECA83E] disabled:opacity-50 transition-colors min-h-[48px]"
-            >
-              {busy ? 'Deriving Key (PBKDF2)...' : 'Unlock Local Vault'}
-            </button>
-          </form>
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <div className="flex min-h-screen items-center justify-center bg-[#090B0E] px-4 py-10">
-      <div className="w-full max-w-4xl grid grid-cols-1 gap-8 lg:grid-cols-12 items-start">
-        {/* Left Identity Overview Column */}
-        <div className="lg:col-span-5 space-y-6 lg:pt-4">
-          <div className="flex items-center gap-3">
-            <img
-              src={`${import.meta.env.BASE_URL}icons/icon.svg`}
-              alt="MeshVault emblem"
-              className="h-10 w-10 rounded-xl"
-            />
-            <span className="font-display text-xl font-bold tracking-tight text-[#F2F4F7]">
-              MeshVault
-            </span>
+    <div className="min-h-[100dvh] bg-[#090B0E] text-[#F3F5F8] flex items-center justify-center px-4 py-8">
+      <div className="w-full max-w-md rounded-3xl bg-[#11151B] border border-[#232A35] p-6 sm:p-8 space-y-6">
+        <div className="space-y-2 text-center">
+          <div className="w-12 h-12 rounded-2xl bg-[#171C24] border border-[#232A35] flex items-center justify-center mx-auto">
+            <ShieldCheck className="w-6 h-6 text-[#E2A43B]" />
           </div>
-
-          <div>
-            <h1 className="font-display text-3xl font-bold tracking-tight text-[#F2F4F7] leading-tight">
-              Initialize your post-quantum vault
-            </h1>
-            <p className="mt-3 text-sm leading-relaxed text-[#94A0B2]">
-              Your identity lives solely inside this device&apos;s encrypted IndexedDB store. No
-              accounts, phone numbers, or central servers are ever created.
-            </p>
-          </div>
-
-          <div className="space-y-4 border-t border-[#1D232D] pt-6 text-xs text-[#94A0B2]">
-            <div className="flex items-start gap-3">
-              <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-[#E2A43B]" />
-              <div>
-                <p className="font-medium text-[#F2F4F7]">Ed25519 + ML-DSA-65 Identity</p>
-                <p className="mt-0.5 leading-relaxed">
-                  Derives your logical User ID and cross-signs each physical device certificate.
-                </p>
-              </div>
-            </div>
-            <div className="flex items-start gap-3">
-              <Shield className="mt-0.5 h-4 w-4 shrink-0 text-[#E2A43B]" />
-              <div>
-                <p className="font-medium text-[#F2F4F7]">X25519 + ML-KEM-768 Sessions</p>
-                <p className="mt-0.5 leading-relaxed">
-                  Per-peer hybrid encapsulation protects every chat message, file, and call signal.
-                </p>
-              </div>
-            </div>
-          </div>
+          <h1 className="text-2xl font-bold tracking-tight pt-1">
+            {mode === 'create' ? 'Welcome to MeshVault' : 'Restore Your Account'}
+          </h1>
+          <p className="text-sm text-[#8C96A6]">
+            {mode === 'create'
+              ? 'Pick a name and username to start messaging privately.'
+              : 'Enter your username and 12-word recovery phrase.'}
+          </p>
         </div>
 
-        {/* Right Interactive Setup Card */}
-        <div className="lg:col-span-7 rounded-2xl border border-[#1E2530] bg-[#11151B] p-6 sm:p-8">
-          {/* Interactive Mode Switch */}
-          <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-[#232A35] bg-[#090B0E] p-1">
-            <button
-              type="button"
-              onClick={() => {
-                setMode('create');
-                setError(null);
-              }}
-              className={`inline-flex items-center justify-center gap-2 rounded-lg px-3 py-2.5 text-xs font-semibold transition-colors min-h-[42px] whitespace-nowrap ${
-                mode === 'create'
-                  ? 'bg-[#E2A43B] text-[#090B0E]'
-                  : 'text-[#94A0B2] hover:text-[#F2F4F7]'
-              }`}
-            >
-              <Smartphone className="h-4 w-4 shrink-0" />
-              <span>Create New Identity</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMode('link');
-                setError(null);
-              }}
-              className={`inline-flex items-center justify-center gap-2 rounded-lg px-3 py-2.5 text-xs font-semibold transition-colors min-h-[42px] whitespace-nowrap ${
-                mode === 'link'
-                  ? 'bg-[#E2A43B] text-[#090B0E]'
-                  : 'text-[#94A0B2] hover:text-[#F2F4F7]'
-              }`}
-            >
-              <QrCode className="h-4 w-4 shrink-0" />
-              <span>Link Existing Device</span>
-            </button>
-          </div>
-
-          {mode === 'create' ? (
-            <form onSubmit={handleCreateIdentity} className="mt-6 space-y-5">
-              <div>
-                <label className="block text-xs font-medium text-[#CBD5E1]">
-                  Display Name
-                </label>
-                <input
-                  type="text"
-                  required
-                  maxLength={40}
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  placeholder="e.g., Ritaban"
-                  className="mt-1.5 w-full rounded-xl border border-[#232A35] bg-[#090B0E] px-4 py-3 text-sm text-[#F2F4F7] placeholder:text-[#5B6778] focus:border-[#E2A43B] focus:outline-none"
-                />
-                <p className="mt-1.5 text-xs text-[#6B778C]">
-                  Shared with contacts you pair with. Groups all your devices under one name.
-                </p>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-[#CBD5E1]">
-                  This Device Label
-                </label>
-                <div className="relative mt-1.5">
-                  <Laptop className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#6B778C]" />
-                  <input
-                    type="text"
-                    required
-                    maxLength={32}
-                    value={deviceLabel}
-                    onChange={(e) => setDeviceLabel(e.target.value)}
-                    placeholder="e.g., Pixel 7 Pro or MacBook Air"
-                    className="w-full rounded-xl border border-[#232A35] bg-[#090B0E] pl-10 pr-4 py-3 text-sm text-[#F2F4F7] placeholder:text-[#5B6778] focus:border-[#E2A43B] focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-[#CBD5E1]">
-                  Optional Local Vault Passphrase
-                </label>
-                <input
-                  type="password"
-                  value={passphrase}
-                  onChange={(e) => setPassphrase(e.target.value)}
-                  placeholder="Leave blank to use non-exportable Web Crypto key handle"
-                  className="mt-1.5 w-full rounded-xl border border-[#232A35] bg-[#090B0E] px-4 py-3 text-sm text-[#F2F4F7] placeholder:text-[#5B6778] focus:border-[#E2A43B] focus:outline-none"
-                />
-              </div>
-
-              {statusMessage && (
-                <p className="text-xs font-medium text-[#E2A43B]">{statusMessage}</p>
-              )}
-              {error && <p className="text-xs text-rose-400">{error}</p>}
-
-              <button
-                type="submit"
-                disabled={busy || !displayName.trim() || !deviceLabel.trim()}
-                className="w-full rounded-xl bg-[#E2A43B] px-5 py-3.5 text-sm font-semibold text-[#090B0E] hover:bg-[#ECA83E] disabled:opacity-45 disabled:cursor-not-allowed transition-colors min-h-[48px]"
-              >
-                {busy ? 'Generating Post-Quantum Keys...' : 'Create Encrypted Vault'}
-              </button>
-            </form>
-          ) : (
-            <div className="mt-6 space-y-5">
-              <div>
-                <label className="block text-xs font-medium text-[#CBD5E1]">
-                  Label for This Device
-                </label>
-                <input
-                  type="text"
-                  maxLength={32}
-                  value={deviceLabel}
-                  onChange={(e) => setDeviceLabel(e.target.value)}
-                  placeholder="e.g., Work Laptop"
-                  className="mt-1.5 w-full rounded-xl border border-[#232A35] bg-[#090B0E] px-4 py-3 text-sm text-[#F2F4F7] placeholder:text-[#5B6778] focus:border-[#E2A43B] focus:outline-none"
-                />
-              </div>
-
-              <p className="text-xs leading-relaxed text-[#94A0B2]">
-                On your already-initialized device, open{' '}
-                <strong className="text-[#F2F4F7]">Settings → Link My Device</strong> and scan the
-                QR code below. Your primary device will cross-sign this device&apos;s certificate
-                and sync contacts automatically.
-              </p>
-
-              {statusMessage && (
-                <div className="rounded-xl border border-[#E2A43B]/30 bg-[#E2A43B]/10 px-4 py-3 text-xs text-[#F2D08A]">
-                  {statusMessage}
-                </div>
-              )}
-              {error && (
-                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
-                  {error}
-                </div>
-              )}
-
-              <QrScannerPanel
-                onResult={(decoded) => void handleScannedLinkQR(decoded)}
-                placeholder="Paste the Link My Device signed JSON bundle from your primary device..."
+        <form onSubmit={handleSubmit} className="space-y-4">
+          {mode === 'create' && (
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-[#8C96A6]">Your Name</label>
+              <input
+                type="text"
+                autoFocus
+                value={displayName}
+                onChange={(e) => handleNameChange(e.target.value)}
+                placeholder="e.g. Maya Patel"
+                className="w-full min-h-[48px] px-4 rounded-xl bg-[#090B0E] border border-[#232A35] focus:border-[#E2A43B] outline-none text-sm text-[#F3F5F8] placeholder:text-[#5B6575]"
               />
             </div>
           )}
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-medium text-[#8C96A6]">Username</label>
+              {mode === 'create' && handleStatus === 'available' && (
+                <span className="text-xs text-[#34C77B] font-medium">Available</span>
+              )}
+              {mode === 'create' && handleStatus === 'taken' && (
+                <span className="text-xs text-[#E85D5D] font-medium">Already taken</span>
+              )}
+            </div>
+            <div className="relative flex items-center">
+              <span className="absolute left-4 text-sm text-[#8C96A6] font-mono">@</span>
+              <input
+                type="text"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                value={handleInput}
+                onChange={(e) => {
+                  setHandleManuallyEdited(true);
+                  setHandleInput(e.target.value.replace(/[^a-zA-Z0-9._-]/g, ''));
+                }}
+                placeholder="maya.patel"
+                className="w-full min-h-[48px] pl-9 pr-4 rounded-xl bg-[#090B0E] border border-[#232A35] focus:border-[#E2A43B] outline-none text-sm font-mono text-[#F3F5F8] placeholder:text-[#5B6575]"
+              />
+            </div>
+          </div>
+
+          {mode === 'restore' && (
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-[#8C96A6]">
+                12-Word Recovery Phrase
+              </label>
+              <textarea
+                rows={3}
+                value={recoveryPhrase}
+                onChange={(e) => setRecoveryPhrase(e.target.value)}
+                placeholder="Enter your 12 words separated by spaces"
+                className="w-full p-3.5 rounded-xl bg-[#090B0E] border border-[#232A35] focus:border-[#E2A43B] outline-none text-sm font-mono resize-none placeholder:text-[#5B6575]"
+              />
+            </div>
+          )}
+
+          {/* Optional Private Family / College / Company Server — collapsed by default */}
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={() => setShowCustomServer((v) => !v)}
+              className="w-full min-h-[40px] px-1 flex items-center justify-between text-xs text-[#8C96A6] hover:text-[#F3F5F8] transition-colors cursor-pointer"
+            >
+              <span>Using a private family, school, or team server?</span>
+              {showCustomServer ? (
+                <ChevronUp className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </button>
+
+            {showCustomServer && (
+              <div className="mt-2 p-3.5 rounded-2xl bg-[#090B0E] border border-[#232A35] space-y-2.5">
+                <input
+                  type="url"
+                  value={customRelayInput}
+                  onChange={(e) => setCustomRelayInput(e.target.value)}
+                  placeholder="https://relay.your-group.workers.dev"
+                  className="w-full min-h-[44px] px-3 rounded-xl bg-[#11151B] border border-[#232A35] focus:border-[#E2A43B] outline-none text-xs font-mono text-[#F3F5F8] placeholder:text-[#5B6575]"
+                />
+                {(relayCaps?.mode === 'invite-only' || inviteCode) && (
+                  <input
+                    type="password"
+                    value={inviteCode}
+                    onChange={(e) => setInviteCode(e.target.value)}
+                    placeholder="Group invite code"
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-[#11151B] border border-[#232A35] focus:border-[#E2A43B] outline-none text-xs text-[#F3F5F8] placeholder:text-[#5B6575]"
+                  />
+                )}
+              </div>
+            )}
+          </div>
+
+          {error && (
+            <div className="p-3 rounded-xl bg-[#E85D5D]/10 border border-[#E85D5D]/30 text-xs text-[#F8A5A5] flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={submitting}
+            className="w-full min-h-[48px] rounded-xl bg-[#E2A43B] hover:bg-[#EDA93E] text-[#090B0E] font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-60"
+          >
+            <span>
+              {submitting
+                ? 'Setting up...'
+                : mode === 'create'
+                  ? 'Get Started'
+                  : 'Restore Account'}
+            </span>
+            {!submitting && <ArrowRight className="w-4 h-4" />}
+          </button>
+        </form>
+
+        <div className="pt-2 border-t border-[#232A35] text-center">
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setMode(mode === 'create' ? 'restore' : 'create');
+            }}
+            className="min-h-[44px] px-3 text-xs font-medium text-[#8C96A6] hover:text-[#F3F5F8] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+          >
+            <KeyRound className="w-3.5 h-3.5 text-[#E2A43B]" />
+            <span>
+              {mode === 'create'
+                ? 'Already have a recovery phrase? Restore account'
+                : 'New here? Create a new account'}
+            </span>
+          </button>
         </div>
       </div>
     </div>

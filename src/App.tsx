@@ -1,684 +1,846 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  MessageSquare,
+  Phone,
+  PhoneIncoming,
+  PhoneMissed,
+  PhoneOutgoing,
+  Plus,
+  Search,
+  Settings,
+  ShieldCheck,
+  UserPlus,
+  Users,
+  Video,
+} from 'lucide-react';
 import type {
-  ActiveFileTransfer,
-  AnyContactInvitePayload,
-  CallState,
-  DecryptedMessage,
-  DeviceRecord,
+  CallLogRecord,
+  ContactRecord,
+  InvitePayloadV2,
   LocalDeviceSecrets,
+  MessageRecord,
+  RelayCapabilities,
   UserIdentitySecrets,
-  UserRecord,
 } from './types/protocol';
 import {
-  DEFAULT_RELAY_URL,
-  HAS_CONFIGURED_DEFAULT_RELAY,
-  PLACEHOLDER_RELAY_URL,
-  getAllDevices,
-  getAllMessages,
-  getAllUsers,
-  getSetting,
-  hasInitializedVault,
-  isPassphraseProtected,
-  loadLocalVaultIdentity,
-  setSetting,
-  wipeLocalDatabase,
+  DEFAULT_APP_SETTINGS,
+  listCallLogs,
+  listContacts,
+  listMessages,
+  loadAppSettings,
+  loadIdentity,
+  loadLocalDevice,
+  saveAppSettings,
+  saveCallLog,
+  saveContact,
+  wipeEntireVault,
+  type LocalAppSettings,
 } from './storage/db';
-import { MeshPeerManager } from './network/peerManager';
-import { normalizeRelayUrl, type RelayConnectionState } from './network/signaling';
-import { hasDevBypass, isStandalonePWA, usePWAInstall } from './hooks/usePWAInstall';
+import { fetchRelayCapabilities } from './network/relayClient';
+import { FederatedSyncEngine, type ConnectionPhase } from './network/syncEngine';
+import { FederatedCallEngine, type ActiveCallState } from './network/callEngine';
+import { hasDevBypass, usePWAInstall } from './hooks/usePWAInstall';
 import { usePWAUpdate } from './hooks/usePWAUpdate';
 import {
-  capturePendingInviteFromUrl,
-  clearPendingInviteStorage,
+  clearInviteFromUrl,
+  formatFullHandle,
+  getInviteFromCurrentUrl,
 } from './utils/inviteLink';
-import { LandingPage } from './components/LandingPage';
+import { InstallGate } from './components/InstallGate';
 import { Onboarding } from './components/Onboarding';
-import { ChatSidebar } from './components/ChatSidebar';
-import { ChatWindow } from './components/ChatWindow';
+import { ChatThread } from './components/ChatThread';
+import { AddContactSheet } from './components/AddContactSheet';
+import { SafetyNumberModal } from './components/SafetyNumberModal';
 import { CallOverlay } from './components/CallOverlay';
-import { SettingsModal, type SettingsTab } from './components/SettingsModal';
+import { SettingsView } from './components/SettingsView';
 
-export default function App() {
-  const { isInstalled, isOnline } = usePWAInstall();
-  const pwaUpdate = usePWAUpdate();
-  const [devUnlocked, setDevUnlocked] = useState<boolean>(() => hasDevBypass());
+type NavTab = 'chats' | 'calls' | 'contacts' | 'settings';
 
+function formatShortTime(ts?: number): string {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) {
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+  return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
+
+export function App() {
+  const { isInstalled, isInIframe } = usePWAInstall();
+  const {
+    showBanner: showUpdateBanner,
+    updating,
+    checkStatus: updateCheckStatus,
+    checkForUpdate,
+    applyUpdate,
+    dismissPrompt: dismissUpdate,
+  } = usePWAUpdate();
+
+  const [previewBypass, setPreviewBypass] = useState<boolean>(() => hasDevBypass());
   const [booting, setBooting] = useState(true);
-  const [needsPassphrase, setNeedsPassphrase] = useState(false);
   const [identity, setIdentity] = useState<UserIdentitySecrets | null>(null);
   const [localDevice, setLocalDevice] = useState<LocalDeviceSecrets | null>(null);
+  const [settings, setSettings] = useState<LocalAppSettings>(DEFAULT_APP_SETTINGS);
+  const [relayCaps, setRelayCaps] = useState<RelayCapabilities | null>(null);
+  const [connectionPhase, setConnectionPhase] = useState<ConnectionPhase>('offline');
 
-  const [users, setUsers] = useState<UserRecord[]>([]);
-  const [devices, setDevices] = useState<DeviceRecord[]>([]);
-  const [messages, setMessages] = useState<DecryptedMessage[]>([]);
-  const [connectedDeviceIds, setConnectedDeviceIds] = useState<string[]>([]);
-  const [relayState, setRelayState] = useState<RelayConnectionState>('disconnected');
-  const [relayUrl, setRelayUrl] = useState<string>(DEFAULT_RELAY_URL);
-  const [strictPqCalls, setStrictPqCalls] = useState<boolean>(false);
-  const [autoApplyUpdates, setAutoApplyUpdates] = useState<boolean>(false);
+  const [navTab, setNavTab] = useState<NavTab>('chats');
+  const [contacts, setContacts] = useState<ContactRecord[]>([]);
+  const [callLogs, setCallLogs] = useState<CallLogRecord[]>([]);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [activePeerId, setActivePeerId] = useState<string | null>(null);
+  const [activeMessages, setActiveMessages] = useState<MessageRecord[]>([]);
+  const [typingPeers, setTypingPeers] = useState<Record<string, boolean>>({});
 
-  const [activeChatUserId, setActiveChatUserId] = useState<string | null>(null);
-  const [activeTransfers, setActiveTransfers] = useState<ActiveFileTransfer[]>([]);
-  const [callState, setCallState] = useState<CallState>({ phase: 'idle' });
-  const [localMediaStream, setLocalMediaStream] = useState<MediaStream | null>(null);
-  const [remoteMediaStream, setRemoteMediaStream] = useState<MediaStream | null>(null);
-
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>('contact');
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const [pendingInvite, setPendingInvite] = useState<AnyContactInvitePayload | null>(() =>
-    capturePendingInviteFromUrl()
+  const [showAddContact, setShowAddContact] = useState(false);
+  const [pendingInvite, setPendingInvite] = useState<InvitePayloadV2 | null>(() =>
+    getInviteFromCurrentUrl()
   );
-  const [acceptingInvite, setAcceptingInvite] = useState(false);
-  const [peerManagerReady, setPeerManagerReady] = useState(false);
+  const [safetyContact, setSafetyContact] = useState<ContactRecord | null>(null);
+  const [activeCall, setActiveCall] = useState<ActiveCallState | null>(null);
+  const [toastError, setToastError] = useState<string | null>(null);
 
-  const peerManagerRef = useRef<MeshPeerManager | null>(null);
-  const activeChatRef = useRef<string | null>(null);
-  const sentReadReceiptsRef = useRef<Set<string>>(new Set());
-  activeChatRef.current = activeChatUserId;
+  const syncEngineRef = useRef<FederatedSyncEngine | null>(null);
+  const callEngineRef = useRef<FederatedCallEngine | null>(null);
+  const activePeerRef = useRef<string | null>(null);
 
-  const isClientUnlocked = isInstalled || isStandalonePWA() || devUnlocked;
-
-  const showToast = useCallback((msg: string) => {
-    setToastMessage(msg);
-    window.setTimeout(() => {
-      setToastMessage((prev) => (prev === msg ? null : prev));
-    }, 4000);
-  }, []);
-
-  const refreshLocalStore = useCallback(async () => {
-    const [allUsers, allDevices, allMessages] = await Promise.all([
-      getAllUsers(),
-      getAllDevices(),
-      getAllMessages(),
-    ]);
-    setUsers(allUsers);
-    setDevices(allDevices);
-    setMessages(allMessages);
-    if (peerManagerRef.current) {
-      setConnectedDeviceIds(peerManagerRef.current.getConnectedDeviceIds());
-    }
-  }, []);
-
-  // Boot local encrypted IndexedDB vault when unlocked
   useEffect(() => {
-    if (!isClientUnlocked) {
-      setBooting(false);
-      return;
-    }
+    activePeerRef.current = activePeerId;
+    syncEngineRef.current?.setActivePeer(activePeerId);
+  }, [activePeerId]);
 
-    let cancelled = false;
-    setBooting(true);
-
+  // Boot local encrypted vault
+  useEffect(() => {
+    let active = true;
     void (async () => {
       try {
-        const initialized = await hasInitializedVault();
-        if (!initialized) {
-          if (!cancelled) {
-            setNeedsPassphrase(false);
-            setBooting(false);
-          }
-          return;
-        }
-
-        const passphraseRequired = await isPassphraseProtected();
-        if (passphraseRequired) {
-          if (!cancelled) {
-            setNeedsPassphrase(true);
-            setBooting(false);
-          }
-          return;
-        }
-
-        const loaded = await loadLocalVaultIdentity();
-        if (!cancelled && loaded) {
-          setIdentity(loaded.identity);
-          setLocalDevice(loaded.localDevice);
-        }
-      } catch (err) {
-        if (err instanceof Error && err.message === 'PASSPHRASE_REQUIRED') {
-          if (!cancelled) setNeedsPassphrase(true);
-        }
+        const [savedId, savedDev, savedSettings, savedContacts, savedCalls] = await Promise.all([
+          loadIdentity(),
+          loadLocalDevice(),
+          loadAppSettings(),
+          listContacts(),
+          listCallLogs(),
+        ]);
+        if (!active) return;
+        setIdentity(savedId);
+        setLocalDevice(savedDev);
+        setSettings(savedSettings);
+        setContacts(savedContacts);
+        setCallLogs(savedCalls);
       } finally {
-        if (!cancelled) setBooting(false);
+        if (active) setBooting(false);
       }
     })();
-
     return () => {
-      cancelled = true;
+      active = false;
     };
-  }, [isClientUnlocked]);
+  }, []);
 
-  // Boot MeshPeerManager once identity & localDevice are decrypted
+  const reloadContacts = useCallback(async () => {
+    const list = await listContacts();
+    setContacts(list);
+  }, []);
+
+  const reloadActiveMessages = useCallback(async (peerUserId: string | null) => {
+    if (!peerUserId) {
+      setActiveMessages([]);
+      return;
+    }
+    const msgs = await listMessages(peerUserId);
+    setActiveMessages(msgs);
+  }, []);
+
+  const refreshRelayCaps = useCallback(async (url?: string) => {
+    const target = url || identity?.homeRelayUrl;
+    if (!target) return;
+    const caps = await fetchRelayCapabilities(target);
+    setRelayCaps(caps);
+  }, [identity?.homeRelayUrl]);
+
+  // Start FederatedSyncEngine + FederatedCallEngine once identity & local device exist
   useEffect(() => {
     if (!identity || !localDevice) return;
 
-    let cancelled = false;
+    void refreshRelayCaps(identity.homeRelayUrl);
 
-    void (async () => {
-      const [savedRelay, savedStrictPq, savedAutoUpdate] = await Promise.all([
-        getSetting<string>('signalingUrl', DEFAULT_RELAY_URL),
-        getSetting<boolean>('strictPqCalls', false),
-        getSetting<boolean>('autoApplyUpdates', false),
-      ]);
-      if (cancelled) return;
+    const syncEngine = new FederatedSyncEngine(identity, localDevice, {
+      onConnectionChange: (phase) => setConnectionPhase(phase),
+      onContactsChanged: () => {
+        void reloadContacts();
+      },
+      onMessageReceived: (msg) => {
+        if (activePeerRef.current === msg.peerUserId) {
+          void reloadActiveMessages(msg.peerUserId);
+        }
+      },
+      onMessageStatusChanged: (peerUserId) => {
+        if (activePeerRef.current === peerUserId) {
+          void reloadActiveMessages(peerUserId);
+        }
+      },
+      onTypingChanged: (peerUserId, isTyping) => {
+        setTypingPeers((prev) => ({ ...prev, [peerUserId]: isTyping }));
+      },
+      onCallSignal: (sender, signal) => {
+        void callEngineRef.current?.handleIncomingSignal(sender, signal);
+      },
+    });
 
-      let effectiveRelay = savedRelay;
-      if (
-        HAS_CONFIGURED_DEFAULT_RELAY &&
-        (!savedRelay || savedRelay === PLACEHOLDER_RELAY_URL)
-      ) {
-        effectiveRelay = DEFAULT_RELAY_URL;
-        await setSetting('signalingUrl', DEFAULT_RELAY_URL);
-      }
+    const callEngine = new FederatedCallEngine({
+      homeRelayUrl: identity.homeRelayUrl,
+      localDevice,
+      syncEngine,
+      strictPqEnabled: settings.strictPqCalls,
+      onStateChange: (nextCall) => setActiveCall(nextCall),
+      onCallFinished: async (summary) => {
+        const log: CallLogRecord = {
+          id: `clog_${Date.now()}`,
+          peerUserId: summary.peer.userId,
+          peerName: summary.peer.displayName,
+          peerFullHandle: summary.peer.fullHandle,
+          direction: summary.direction,
+          mode: summary.mode,
+          outcome: summary.outcome,
+          durationSec: summary.durationSec,
+          timestamp: Date.now(),
+        };
+        await saveCallLog(log);
+        setCallLogs(await listCallLogs());
+      },
+    });
 
-      const normalizedRelay = normalizeRelayUrl(effectiveRelay);
-      setRelayUrl(normalizedRelay);
-      setStrictPqCalls(savedStrictPq);
-      setAutoApplyUpdates(savedAutoUpdate);
-      await refreshLocalStore();
+    syncEngine.setReadReceiptsEnabled(settings.readReceipts);
+    syncEngine.setActivePeer(activePeerRef.current);
 
-      const manager = new MeshPeerManager(identity, localDevice, normalizedRelay, {
-        onRelayState: (state) => setRelayState(state),
-        onRosterUpdated: () => {
-          void refreshLocalStore();
-        },
-        onMessage: (msg) => {
-          setMessages((prev) => {
-            const exists = prev.some((m) => m.msgId === msg.msgId);
-            if (exists) {
-              return prev.map((m) => (m.msgId === msg.msgId ? msg : m));
-            }
-            return [...prev, msg];
-          });
-
-          // If user is currently viewing this chat, immediately sync read receipt to own devices & sender
-          if (
-            activeChatRef.current === msg.chatUserId &&
-            msg.senderUserId !== identity.userId
-          ) {
-            void manager.sendReadReceipts(msg.chatUserId, [msg.msgId]);
-          }
-        },
-        onReceipt: (msgId, status, byDevice) => {
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.msgId === msgId
-                ? {
-                    ...m,
-                    status,
-                    content: { ...m.content, readByDevice: byDevice, readAt: Date.now() },
-                  }
-                : m
-            )
-          );
-        },
-        onFileTransferProgress: (transfer) => {
-          setActiveTransfers((prev) => {
-            const idx = prev.findIndex((t) => t.fileId === transfer.fileId);
-            if (idx === -1) return [...prev, transfer];
-            const copy = [...prev];
-            copy[idx] = transfer;
-            return copy;
-          });
-        },
-        onCallStateChange: (nextCallState) => {
-          setCallState(nextCallState);
-        },
-        onMediaStreamsChange: (localS, remoteS) => {
-          setLocalMediaStream(localS);
-          setRemoteMediaStream(remoteS);
-        },
-        onDeviceLinked: (label) => {
-          showToast(`Linked new device "${label}" and synced your contact roster.`);
-        },
-      });
-
-      peerManagerRef.current = manager;
-      await manager.start();
-      if (!cancelled) {
-        setPeerManagerReady(true);
-        setConnectedDeviceIds(manager.getConnectedDeviceIds());
-      }
-    })();
+    syncEngineRef.current = syncEngine;
+    callEngineRef.current = callEngine;
+    syncEngine.start();
 
     return () => {
-      cancelled = true;
-      setPeerManagerReady(false);
-      peerManagerRef.current?.destroy();
-      peerManagerRef.current = null;
+      syncEngine.stop();
+      syncEngineRef.current = null;
+      callEngineRef.current = null;
     };
-  }, [identity, localDevice, refreshLocalStore, showToast]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [identity?.userId, localDevice?.mailboxId]);
 
-  // Dismiss any pending invite link that belongs to our own identity
   useEffect(() => {
-    if (!pendingInvite || !identity) return;
-    const inviteUserId = pendingInvite.v === 2 ? pendingInvite.u : pendingInvite.userId;
-    if (inviteUserId === identity.userId) {
-      clearPendingInviteStorage();
-      setPendingInvite(null);
-    }
-  }, [pendingInvite, identity]);
+    syncEngineRef.current?.setReadReceiptsEnabled(settings.readReceipts);
+    callEngineRef.current?.setStrictPqEnabled(settings.strictPqCalls);
+  }, [settings.readReceipts, settings.strictPqCalls]);
 
-  // Sync read receipts across own devices & contacts whenever user opens a chat
+  // Open pending #invite= automatically once signed in
   useEffect(() => {
-    if (!activeChatUserId || !identity || !peerManagerRef.current) return;
-    const unreadIds = messages
-      .filter(
-        (m) =>
-          m.chatUserId === activeChatUserId &&
-          m.senderUserId !== identity.userId &&
-          m.status !== 'read' &&
-          !sentReadReceiptsRef.current.has(m.msgId)
-      )
-      .map((m) => m.msgId);
-
-    if (unreadIds.length > 0) {
-      for (const id of unreadIds) sentReadReceiptsRef.current.add(id);
-      void peerManagerRef.current.sendReadReceipts(activeChatUserId, unreadIds).then(() => {
-        setMessages((prev) =>
-          prev.map((m) =>
-            unreadIds.includes(m.msgId) ? { ...m, status: 'read' } : m
-          )
-        );
-      });
+    if (identity && pendingInvite) {
+      setShowAddContact(true);
+      clearInviteFromUrl();
     }
-  }, [activeChatUserId, identity, messages]);
-
-  const handleDevBypass = () => {
-    const url = new URL(window.location.href);
-    url.searchParams.set('dev', '1');
-    window.history.replaceState({}, '', url.toString());
-    setDevUnlocked(true);
-  };
+  }, [identity, pendingInvite]);
 
   const activeContact = useMemo(
-    () => users.find((u) => u.userId === activeChatUserId) ?? null,
-    [users, activeChatUserId]
+    () => contacts.find((c) => c.userId === activePeerId) || null,
+    [contacts, activePeerId]
   );
 
-  const activeContactDevices = useMemo(
-    () =>
-      activeChatUserId
-        ? devices.filter((d) => d.userId === activeChatUserId)
-        : [],
-    [devices, activeChatUserId]
-  );
+  const openChat = async (contact: ContactRecord) => {
+    setNavTab('chats');
+    setActivePeerId(contact.userId);
+    const msgs = await listMessages(contact.userId);
+    setActiveMessages(msgs);
 
-  const ownDevices = useMemo(
-    () => (identity ? devices.filter((d) => d.userId === identity.userId) : []),
-    [devices, identity]
-  );
-
-  const activeMessages = useMemo(
-    () =>
-      activeChatUserId
-        ? messages.filter((m) => m.chatUserId === activeChatUserId)
-        : [],
-    [messages, activeChatUserId]
-  );
-
-  // If Auto-Update When Idle is enabled, apply waiting update safely once no call or file transfer is active
-  const hasActiveFileTransfer = useMemo(
-    () => activeTransfers.some((t) => t.status === 'transferring'),
-    [activeTransfers]
-  );
-
-  useEffect(() => {
-    if (
-      autoApplyUpdates &&
-      pwaUpdate.updateAvailable &&
-      !pwaUpdate.updating &&
-      callState.phase === 'idle' &&
-      !hasActiveFileTransfer
-    ) {
-      void pwaUpdate.applyUpdate();
+    if (contact.unreadCount > 0) {
+      const updated = { ...contact, unreadCount: 0 };
+      await saveContact(updated);
+      await reloadContacts();
+      const unreadIncomingIds = msgs
+        .filter((m) => m.direction === 'incoming' && m.status !== 'read')
+        .map((m) => m.id);
+      if (unreadIncomingIds.length > 0) {
+        void syncEngineRef.current?.sendReadReceipt(updated, unreadIncomingIds);
+      }
     }
-  }, [autoApplyUpdates, pwaUpdate, callState.phase, hasActiveFileTransfer]);
+  };
 
-  const updateBanner = pwaUpdate.showBanner ? (
-    <div className="fixed bottom-4 left-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 rounded-2xl border border-[#2C3749] bg-[#11151B]/95 p-4 shadow-2xl backdrop-blur-md">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="min-w-0">
-          <p className="text-sm font-semibold text-[#F2F4F7]">New MeshVault update ready</p>
-          <p className="mt-0.5 text-xs text-[#94A0B2]">
-            One-click reload — your encrypted contacts, keys, and chats stay intact.
-          </p>
-        </div>
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={pwaUpdate.dismissPrompt}
-            className="rounded-lg px-3 py-2 text-xs font-medium text-[#94A0B2] hover:text-[#F2F4F7] min-h-[38px]"
-          >
-            Later
-          </button>
-          <button
-            type="button"
-            onClick={() => void pwaUpdate.applyUpdate()}
-            disabled={pwaUpdate.updating}
-            className="rounded-lg bg-[#E2A43B] px-3.5 py-2 text-xs font-semibold text-[#090B0E] hover:bg-[#ECA83E] disabled:opacity-50 transition-colors min-h-[38px] whitespace-nowrap"
-          >
-            {pwaUpdate.updating ? 'Updating...' : 'Update Now'}
-          </button>
-        </div>
-      </div>
-    </div>
-  ) : null;
+  const handleAddContact = async (contact: ContactRecord) => {
+    await saveContact(contact);
+    await reloadContacts();
+    setPendingInvite(null);
+    await openChat(contact);
+  };
 
-  // 1. Strict PWA Install Gate
-  if (!isClientUnlocked) {
+  const handleSendText = async (text: string) => {
+    if (!activeContact || !syncEngineRef.current) return;
+    await syncEngineRef.current.sendTextMessage(activeContact, text);
+    await reloadActiveMessages(activeContact.userId);
+  };
+
+  const handleSendFile = async (file: File) => {
+    if (!activeContact || !syncEngineRef.current) return;
+    await syncEngineRef.current.sendEncryptedMediaMessage(activeContact, file);
+    await reloadActiveMessages(activeContact.userId);
+  };
+
+  const handleStartCall = async (contact: ContactRecord, mode: 'audio' | 'video') => {
+    if (!callEngineRef.current) return;
+    try {
+      setToastError(null);
+      await callEngineRef.current.startCall(contact, mode);
+    } catch (err) {
+      setToastError(err instanceof Error ? err.message : 'Unable to place call.');
+    }
+  };
+
+  const handleToggleVerified = async (contact: ContactRecord, verified: boolean) => {
+    const updated: ContactRecord = {
+      ...contact,
+      verified,
+      keyChangedWarning: false,
+    };
+    await saveContact(updated);
+    await reloadContacts();
+    setSafetyContact(updated);
+  };
+
+  const handleUpdateSettings = async (next: LocalAppSettings) => {
+    setSettings(next);
+    await saveAppSettings(next);
+  };
+
+  const handleWipeVault = async () => {
+    syncEngineRef.current?.stop();
+    await wipeEntireVault();
+    setIdentity(null);
+    setLocalDevice(null);
+    setContacts([]);
+    setCallLogs([]);
+    setActivePeerId(null);
+    setActiveMessages([]);
+    setSettings(DEFAULT_APP_SETTINGS);
+  };
+
+  const filteredContacts = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    if (!q) return contacts;
+    return contacts.filter(
+      (c) =>
+        c.displayName.toLowerCase().includes(q) ||
+        c.fullHandle.toLowerCase().includes(q)
+    );
+  }, [contacts, searchTerm]);
+
+  const totalUnread = useMemo(
+    () => contacts.reduce((sum, c) => sum + (c.unreadCount || 0), 0),
+    [contacts]
+  );
+
+  // 1. Strict PWA Installation Gate (allow preview entry inside embedded iframe or ?dev=1)
+  if (!isInstalled && !previewBypass) {
     return (
-      <>
-        <LandingPage onDevBypass={handleDevBypass} />
-        {updateBanner}
-      </>
+      <InstallGate
+        hasPendingInvite={Boolean(pendingInvite)}
+        onBypassPreview={isInIframe || hasDevBypass() ? () => setPreviewBypass(true) : undefined}
+      />
     );
   }
 
-  // 2. Loading IndexedDB State
   if (booting) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#090B0E] text-sm text-[#94A0B2]">
-        Unlocking encrypted local vault...
+      <div className="min-h-[100dvh] bg-[#090B0E] flex items-center justify-center">
+        <div className="flex items-center gap-2.5 text-sm text-[#8C96A6]">
+          <ShieldCheck className="w-5 h-5 text-[#E2A43B]" />
+          <span>Unlocking Encrypted Vault...</span>
+        </div>
       </div>
     );
   }
 
-  // 3. First Launch Onboarding or Passphrase Unlock
+  // 2. Guided Onboarding (New Vault or Seed Phrase Restore)
   if (!identity || !localDevice) {
     return (
       <Onboarding
-        requiresPassphraseUnlock={needsPassphrase}
-        onComplete={(id, dev) => {
-          setNeedsPassphrase(false);
-          setIdentity(id);
-          setLocalDevice(dev);
+        onComplete={(newId, newDev, caps) => {
+          setIdentity(newId);
+          setLocalDevice(newDev);
+          if (caps) setRelayCaps(caps);
+          void reloadContacts();
         }}
       />
     );
   }
 
-  // 4. Standalone Post-Quantum Chat Client
+  const showMobileThread = navTab === 'chats' && Boolean(activeContact);
+
   return (
-    <div className="flex h-dvh w-screen overflow-hidden bg-[#090B0E] text-[#F2F4F7]">
-      {/* Sidebar: visible full-width on mobile when no chat active; fixed column on md+ */}
-      <div
-        className={`${
-          activeChatUserId ? 'hidden md:flex' : 'flex w-full md:w-auto'
-        } h-full shrink-0`}
-      >
-        <ChatSidebar
-          identity={identity}
-          localDevice={localDevice}
-          users={users}
-          devices={devices}
-          messages={messages}
-          connectedDeviceIds={connectedDeviceIds}
-          activeChatUserId={activeChatUserId}
-          relayState={relayState}
-          onSelectChat={(uid) => setActiveChatUserId(uid)}
-          onOpenSettings={(tab = 'contact') => {
-            setSettingsTab(tab);
-            setSettingsOpen(true);
-          }}
-        />
-      </div>
-
-      {/* Main Chat Window */}
-      <div
-        className={`${
-          activeChatUserId ? 'flex' : 'hidden md:flex'
-        } h-full flex-1 min-w-0`}
-      >
-        <ChatWindow
-          identity={identity}
-          localDevice={localDevice}
-          contact={activeContact}
-          contactDevices={activeContactDevices}
-          connectedDeviceIds={connectedDeviceIds}
-          messages={activeMessages}
-          activeTransfers={activeTransfers}
-          strictPqCalls={strictPqCalls}
-          relayState={relayState}
-          getSessionFingerprint={(devId) =>
-            peerManagerRef.current?.getSessionFingerprintForDevice(devId) ?? null
-          }
-          getTransportMode={(devId) =>
-            peerManagerRef.current?.getTransportModeForDevice(devId) ?? 'offline'
-          }
-          onBack={() => setActiveChatUserId(null)}
-          onSendMessage={async (text) => {
-            if (!activeChatUserId || !peerManagerRef.current) return;
-            await peerManagerRef.current.sendTextMessage(activeChatUserId, text);
-          }}
-          onSendFiles={async (files) => {
-            if (!activeChatUserId || !peerManagerRef.current) return;
-            const arr = Array.from(files);
-            for (const f of arr) {
-              try {
-                await peerManagerRef.current.sendFileMessage(activeChatUserId, f);
-              } catch (err) {
-                showToast(
-                  err instanceof Error ? err.message : `Could not send ${f.name}.`
-                );
-              }
-            }
-          }}
-          onStartCall={async (mediaType) => {
-            if (!activeContact || !peerManagerRef.current) return;
-            try {
-              await peerManagerRef.current.startCall(
-                activeContact.userId,
-                activeContact.displayName,
-                mediaType,
-                strictPqCalls
-              );
-            } catch (err) {
-              showToast(
-                err instanceof Error
-                  ? `Call failed: ${err.message}`
-                  : 'Camera or microphone permission denied.'
-              );
-            }
-          }}
-          onToggleStrictPqCalls={(enabled) => {
-            setStrictPqCalls(enabled);
-            void setSetting('strictPqCalls', enabled);
-          }}
-          onRetryConnection={async () => {
-            await peerManagerRef.current?.forceReconnect();
-            showToast('Pinged relay and retried peer handshake.');
-          }}
-          onDeleteContact={async (userId) => {
-            await peerManagerRef.current?.removeContact(userId);
-            setActiveChatUserId(null);
-            await refreshLocalStore();
-            showToast('Contact and local conversation deleted.');
-          }}
-          onPauseTransfer={(fileId) =>
-            peerManagerRef.current?.fileEngine.pauseTransfer(fileId)
-          }
-          onResumeTransfer={(fileId) =>
-            peerManagerRef.current?.fileEngine.resumeTransfer(fileId)
-          }
-          onCancelTransfer={(fileId) =>
-            peerManagerRef.current?.fileEngine.cancelTransfer(fileId)
-          }
-          onOpenSettings={(tab = 'contact') => {
-            setSettingsTab(tab);
-            setSettingsOpen(true);
-          }}
-        />
-      </div>
-
-      {/* Incoming / Active Call Fullscreen Overlay */}
-      <CallOverlay
-        callState={callState}
-        localStream={localMediaStream}
-        remoteStream={remoteMediaStream}
-        onAccept={async () => {
-          try {
-            await peerManagerRef.current?.acceptIncomingCall();
-          } catch (err) {
-            showToast(
-              err instanceof Error ? `Unable to answer call: ${err.message}` : 'Media permission denied.'
-            );
-          }
-        }}
-        onReject={async () => {
-          await peerManagerRef.current?.rejectIncomingCall();
-        }}
-        onEnd={async () => {
-          await peerManagerRef.current?.endCall();
-        }}
-        onToggleMute={(muted) => peerManagerRef.current?.toggleMute(muted)}
-        onToggleCamera={(off) => peerManagerRef.current?.toggleCamera(off)}
-        onToggleScreenShare={async (enable) =>
-          (await peerManagerRef.current?.toggleScreenShare(enable)) ?? false
-        }
-        onDismissClaimed={() => setCallState({ phase: 'idle' })}
-      />
-
-      {/* Settings & Pairing Modal */}
-      <SettingsModal
-        open={settingsOpen}
-        initialTab={settingsTab}
-        identity={identity}
-        localDevice={localDevice}
-        ownDevices={ownDevices}
-        connectedDeviceIds={connectedDeviceIds}
-        relayUrl={relayUrl}
-        relayState={relayState}
-        strictPqCalls={strictPqCalls}
-        autoApplyUpdates={autoApplyUpdates}
-        updateAvailable={pwaUpdate.updateAvailable}
-        checkingUpdate={pwaUpdate.checking}
-        applyingUpdate={pwaUpdate.updating}
-        updateCheckStatus={pwaUpdate.checkStatus}
-        onClose={() => setSettingsOpen(false)}
-        onGenerateContactInvite={async () => {
-          if (!peerManagerRef.current) return '';
-          const payload = await peerManagerRef.current.createContactInviteQR();
-          return JSON.stringify(payload);
-        }}
-        onImportContactInvite={async (invite: AnyContactInvitePayload) => {
-          if (!peerManagerRef.current) throw new Error('Peer engine not ready.');
-          const added = await peerManagerRef.current.addContactFromInvite(invite);
-          setRelayUrl(peerManagerRef.current.signaling.getRelayUrl());
-          await refreshLocalStore();
-          setActiveChatUserId(added.userId);
-          return added.displayName;
-        }}
-        onGenerateDeviceLinkQR={async () => {
-          if (!peerManagerRef.current) return '';
-          const payload = await peerManagerRef.current.createDeviceLinkQR();
-          return JSON.stringify(payload);
-        }}
-        onUpdateRelayUrl={async (nextUrl) => {
-          const normalized = normalizeRelayUrl(nextUrl);
-          setRelayUrl(normalized);
-          await setSetting('signalingUrl', normalized);
-          peerManagerRef.current?.signaling.setRelayUrl(normalized);
-        }}
-        onToggleStrictPqCalls={async (enabled) => {
-          setStrictPqCalls(enabled);
-          await setSetting('strictPqCalls', enabled);
-        }}
-        onToggleAutoApplyUpdates={async (enabled) => {
-          setAutoApplyUpdates(enabled);
-          await setSetting('autoApplyUpdates', enabled);
-        }}
-        onCheckForUpdate={pwaUpdate.checkForUpdate}
-        onApplyUpdate={pwaUpdate.applyUpdate}
-        onWipeDatabase={async () => {
-          peerManagerRef.current?.destroy();
-          peerManagerRef.current = null;
-          await wipeLocalDatabase();
-          setSettingsOpen(false);
-          setIdentity(null);
-          setLocalDevice(null);
-          setUsers([]);
-          setDevices([]);
-          setMessages([]);
-          setActiveChatUserId(null);
-        }}
-      />
-
-      {/* 1-Tap Invite Link Confirmation Prompt */}
-      {pendingInvite && peerManagerReady && (
-        <div className="fixed bottom-4 left-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 rounded-2xl border border-[#E2A43B]/45 bg-[#11151B]/95 p-4 shadow-2xl backdrop-blur-md">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="min-w-0">
-              <p className="text-sm font-semibold text-[#F2F4F7] truncate">
-                Add {pendingInvite.v === 2 ? pendingInvite.n : pendingInvite.displayName}?
-              </p>
-              <p className="mt-0.5 text-xs text-[#94A0B2]">
-                Tap once to pair privately and start messaging.
-              </p>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={acceptingInvite}
-                onClick={() => {
-                  clearPendingInviteStorage();
-                  setPendingInvite(null);
-                }}
-                className="rounded-lg px-3 py-2 text-xs font-medium text-[#94A0B2] hover:text-[#F2F4F7] min-h-[38px]"
-              >
-                Ignore
-              </button>
-              <button
-                type="button"
-                disabled={acceptingInvite}
-                onClick={() => {
-                  if (!peerManagerRef.current) return;
-                  setAcceptingInvite(true);
-                  void peerManagerRef.current
-                    .addContactFromInvite(pendingInvite)
-                    .then(async (added) => {
-                      if (peerManagerRef.current) {
-                        setRelayUrl(peerManagerRef.current.signaling.getRelayUrl());
-                      }
-                      clearPendingInviteStorage();
-                      setPendingInvite(null);
-                      await refreshLocalStore();
-                      setActiveChatUserId(added.userId);
-                      showToast(`Paired with ${added.displayName}.`);
-                    })
-                    .catch((err) => {
-                      showToast(
-                        err instanceof Error ? err.message : 'Could not add contact from invite link.'
-                      );
-                    })
-                    .finally(() => setAcceptingInvite(false));
-                }}
-                className="rounded-lg bg-[#E2A43B] px-3.5 py-2 text-xs font-semibold text-[#090B0E] hover:bg-[#ECA83E] disabled:opacity-50 transition-colors min-h-[38px] whitespace-nowrap"
-              >
-                {acceptingInvite ? 'Adding...' : 'Add Contact'}
-              </button>
-            </div>
+    <div className="h-[100dvh] w-full bg-[#090B0E] text-[#F3F5F8] flex flex-col lg:flex-row overflow-hidden">
+      {/* Desktop Slim Navigation Rail */}
+      <aside className="hidden lg:flex w-[72px] shrink-0 flex-col items-center justify-between py-5 bg-[#0D1015] border-r border-[#232A35]">
+        <div className="flex flex-col items-center gap-4">
+          <div
+            className="w-10 h-10 rounded-xl bg-[#171C24] border border-[#232A35] flex items-center justify-center"
+            title="MeshVault Federated Post-Quantum Messenger"
+          >
+            <ShieldCheck className="w-5 h-5 text-[#E2A43B]" />
           </div>
+
+          <nav className="flex flex-col items-center gap-2 pt-2">
+            {(
+              [
+                { id: 'chats', icon: MessageSquare, label: 'Chats', badge: totalUnread },
+                { id: 'calls', icon: Phone, label: 'Calls', badge: 0 },
+                { id: 'contacts', icon: Users, label: 'Contacts', badge: 0 },
+                { id: 'settings', icon: Settings, label: 'Settings', badge: 0 },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const active = navTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setNavTab(item.id)}
+                  title={item.label}
+                  className={`relative w-12 h-12 rounded-2xl flex items-center justify-center transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[#E2A43B]/15 text-[#E2A43B]'
+                      : 'text-[#8C96A6] hover:bg-[#171C24] hover:text-[#F3F5F8]'
+                  }`}
+                >
+                  <Icon className="w-5 h-5" />
+                  {item.badge > 0 && (
+                    <span className="absolute top-1.5 right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#E2A43B] text-[#090B0E] text-[10px] font-bold flex items-center justify-center">
+                      {item.badge > 99 ? '99+' : item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setShowAddContact(true)}
+          title="Add Contact"
+          className="w-11 h-11 rounded-2xl bg-[#E2A43B] hover:bg-[#EDA93E] text-[#090B0E] flex items-center justify-center transition-colors cursor-pointer"
+        >
+          <Plus className="w-5 h-5" />
+        </button>
+      </aside>
+
+      {/* Left Column: Chats / Calls / Contacts List (Hidden on mobile when inside active chat or settings) */}
+      {navTab !== 'settings' && (
+        <section
+          className={`${
+            showMobileThread ? 'hidden lg:flex' : 'flex'
+          } flex-col w-full lg:w-[340px] xl:w-[380px] shrink-0 h-full bg-[#11151B] border-r border-[#232A35]`}
+        >
+          {/* Compact Top App Bar (52px) */}
+          <header className="h-[52px] shrink-0 px-4 border-b border-[#232A35] flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-base font-bold tracking-tight">
+                {navTab === 'chats' && 'Messages'}
+                {navTab === 'calls' && 'Calls'}
+                {navTab === 'contacts' && 'Contacts'}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1">
+              {connectionPhase === 'offline' && (
+                <span className="text-[11px] text-[#E2A43B] mr-1">Offline</span>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowAddContact(true)}
+                className="min-h-[44px] min-w-[44px] -mr-1 rounded-xl hover:bg-[#171C24] flex items-center justify-center text-[#E2A43B] cursor-pointer"
+                aria-label="New chat"
+              >
+                <UserPlus className="w-5 h-5" />
+              </button>
+            </div>
+          </header>
+
+          {/* Optional PWA Zero-Data-Loss Update Bar */}
+          {showUpdateBanner && (
+            <div className="px-4 py-2 bg-[#171C24] border-b border-[#E2A43B]/30 flex items-center justify-between gap-2 text-xs">
+              <span className="text-[#F3F5F8]">Update available</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void applyUpdate()}
+                  disabled={updating}
+                  className="px-2.5 py-1 rounded-lg bg-[#E2A43B] text-[#090B0E] font-semibold cursor-pointer"
+                >
+                  {updating ? 'Updating...' : 'Reload'}
+                </button>
+                <button
+                  type="button"
+                  onClick={dismissUpdate}
+                  className="text-[#8C96A6] hover:text-[#F3F5F8] cursor-pointer"
+                >
+                  Later
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Search Input (Chats & Contacts) */}
+          {(navTab === 'chats' || navTab === 'contacts') && (
+            <div className="px-4 py-2.5 border-b border-[#232A35]/70">
+              <div className="relative flex items-center">
+                <Search className="w-4 h-4 text-[#5B6575] absolute left-3" />
+                <input
+                  type="search"
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  placeholder="Search chats..."
+                  className="w-full min-h-[40px] pl-9 pr-3 rounded-xl bg-[#090B0E] border border-[#232A35] focus:border-[#E2A43B] outline-none text-xs text-[#F3F5F8] placeholder:text-[#5B6575]"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* List Body */}
+          <div className="flex-1 overflow-y-auto pb-20 lg:pb-4 divide-y divide-[#232A35]/60">
+            {navTab === 'chats' && (
+              <>
+                {filteredContacts.length === 0 ? (
+                  <div className="p-8 text-center space-y-4">
+                    <div className="w-12 h-12 rounded-2xl bg-[#171C24] border border-[#232A35] flex items-center justify-center mx-auto">
+                      <MessageSquare className="w-5 h-5 text-[#E2A43B]" />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="text-sm font-semibold">No messages yet</div>
+                      <p className="text-xs text-[#8C96A6] leading-relaxed">
+                        Start a private chat by username or QR code.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowAddContact(true)}
+                      className="min-h-[44px] px-4 rounded-xl bg-[#E2A43B] text-[#090B0E] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <UserPlus className="w-4 h-4" />
+                      <span>Start a Chat</span>
+                    </button>
+                  </div>
+                ) : (
+                  filteredContacts.map((contact) => {
+                    const selected = activePeerId === contact.userId;
+                    return (
+                      <button
+                        key={contact.userId}
+                        type="button"
+                        onClick={() => void openChat(contact)}
+                        className={`w-full min-h-[68px] px-4 py-3 flex items-center gap-3 text-left transition-colors cursor-pointer ${
+                          selected ? 'bg-[#171C24]' : 'hover:bg-[#171C24]/50'
+                        }`}
+                      >
+                        <div className="w-11 h-11 rounded-full bg-[#171C24] border border-[#232A35] flex items-center justify-center text-sm font-bold text-[#E2A43B] shrink-0">
+                          {contact.displayName.slice(0, 1).toUpperCase()}
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-sm font-semibold text-[#F3F5F8] truncate flex items-center gap-1.5">
+                              <span className="truncate">{contact.displayName}</span>
+                              {contact.verified && (
+                                <ShieldCheck className="w-3.5 h-3.5 text-[#34C77B] shrink-0" />
+                              )}
+                            </span>
+                            <span className="text-[11px] text-[#8C96A6] tabular-nums shrink-0">
+                              {formatShortTime(contact.lastMessageAt)}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2 mt-0.5">
+                            <span className="text-xs text-[#8C96A6] truncate">
+                              {typingPeers[contact.userId]
+                                ? 'typing...'
+                                : contact.lastMessagePreview || contact.fullHandle}
+                            </span>
+                            {contact.unreadCount > 0 && (
+                              <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#E2A43B] text-[#090B0E] text-[11px] font-bold flex items-center justify-center shrink-0">
+                                {contact.unreadCount}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </>
+            )}
+
+            {navTab === 'contacts' && (
+              <>
+                <div className="p-3.5 bg-[#090B0E]/60 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-[#8C96A6]">Your Federated Handle</div>
+                    <div className="text-xs font-mono text-[#F3F5F8] truncate">
+                      {formatFullHandle(identity.handle, identity.homeRelayUrl)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddContact(true)}
+                    className="min-h-[38px] px-3 rounded-lg bg-[#171C24] border border-[#232A35] text-xs font-medium text-[#E2A43B] shrink-0 cursor-pointer"
+                  >
+                    Share QR
+                  </button>
+                </div>
+
+                {filteredContacts.map((contact) => (
+                  <div
+                    key={contact.userId}
+                    className="min-h-[68px] px-4 py-3 flex items-center justify-between gap-3"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void openChat(contact)}
+                      className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
+                    >
+                      <div className="w-10 h-10 rounded-full bg-[#171C24] border border-[#232A35] flex items-center justify-center text-sm font-bold text-[#E2A43B] shrink-0">
+                        {contact.displayName.slice(0, 1).toUpperCase()}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold truncate flex items-center gap-1.5">
+                          <span className="truncate">{contact.displayName}</span>
+                          {contact.verified && (
+                            <ShieldCheck className="w-3.5 h-3.5 text-[#34C77B] shrink-0" />
+                          )}
+                        </div>
+                        <div className="text-[11px] font-mono text-[#8C96A6] truncate">
+                          {contact.fullHandle}
+                        </div>
+                      </div>
+                    </button>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleStartCall(contact, 'audio')}
+                        className="min-h-[44px] min-w-[44px] rounded-xl hover:bg-[#171C24] flex items-center justify-center text-[#8C96A6] hover:text-[#E2A43B] cursor-pointer"
+                        aria-label={`Voice call ${contact.displayName}`}
+                      >
+                        <Phone className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleStartCall(contact, 'video')}
+                        className="min-h-[44px] min-w-[44px] rounded-xl hover:bg-[#171C24] flex items-center justify-center text-[#8C96A6] hover:text-[#E2A43B] cursor-pointer"
+                        aria-label={`Video call ${contact.displayName}`}
+                      >
+                        <Video className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </>
+            )}
+
+            {navTab === 'calls' && (
+              <>
+                {callLogs.length === 0 ? (
+                  <div className="p-8 text-center space-y-2">
+                    <Phone className="w-6 h-6 text-[#8C96A6] mx-auto" />
+                    <div className="text-sm font-semibold">No recent calls</div>
+                    <p className="text-xs text-[#8C96A6]">
+                      Start a private voice or video call from any chat or contact.
+                    </p>
+                  </div>
+                ) : (
+                  callLogs.map((log) => {
+                    const peer = contacts.find((c) => c.userId === log.peerUserId);
+                    return (
+                      <div
+                        key={log.id}
+                        className="min-h-[64px] px-4 py-3 flex items-center justify-between gap-3"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-9 h-9 rounded-full bg-[#171C24] border border-[#232A35] flex items-center justify-center shrink-0">
+                            {log.outcome === 'missed' ? (
+                              <PhoneMissed className="w-4 h-4 text-[#E85D5D]" />
+                            ) : log.direction === 'incoming' ? (
+                              <PhoneIncoming className="w-4 h-4 text-[#34C77B]" />
+                            ) : (
+                              <PhoneOutgoing className="w-4 h-4 text-[#E2A43B]" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-sm font-semibold truncate">{log.peerName}</div>
+                            <div className="text-[11px] text-[#8C96A6]">
+                              {log.mode === 'video' ? 'Video' : 'Voice'} · {log.outcome}
+                              {log.durationSec > 0 ? ` · ${log.durationSec}s` : ''} ·{' '}
+                              {formatShortTime(log.timestamp)}
+                            </div>
+                          </div>
+                        </div>
+
+                        {peer && (
+                          <button
+                            type="button"
+                            onClick={() => void handleStartCall(peer, log.mode)}
+                            className="min-h-[44px] min-w-[44px] rounded-xl hover:bg-[#171C24] flex items-center justify-center text-[#E2A43B] cursor-pointer"
+                            aria-label={`Call ${log.peerName} back`}
+                          >
+                            {log.mode === 'video' ? (
+                              <Video className="w-4 h-4" />
+                            ) : (
+                              <Phone className="w-4 h-4" />
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Right Main Pane: Active Chat Thread OR Full Settings Console */}
+      <main
+        className={`${
+          !showMobileThread && navTab !== 'settings' ? 'hidden lg:flex' : 'flex'
+        } flex-1 flex-col min-w-0 h-full bg-[#090B0E]`}
+      >
+        {navTab === 'settings' ? (
+          <SettingsView
+            identity={identity}
+            localDevice={localDevice}
+            contacts={contacts}
+            relayCaps={relayCaps}
+            settings={settings}
+            onUpdateSettings={handleUpdateSettings}
+            onRefreshRelay={() => refreshRelayCaps()}
+            onCheckAppUpdate={checkForUpdate}
+            updateCheckStatus={updateCheckStatus}
+            onWipeVault={handleWipeVault}
+          />
+        ) : activeContact ? (
+          <ChatThread
+            contact={activeContact}
+            messages={activeMessages}
+            isTyping={Boolean(typingPeers[activeContact.userId])}
+            onBack={() => setActivePeerId(null)}
+            onSendText={handleSendText}
+            onSendFile={handleSendFile}
+            onStartCall={(mode) => void handleStartCall(activeContact, mode)}
+            onInspectSafety={() => setSafetyContact(activeContact)}
+          />
+        ) : (
+          <div className="h-full flex flex-col items-center justify-center px-6 text-center space-y-4">
+            <div className="w-16 h-16 rounded-3xl bg-[#11151B] border border-[#232A35] flex items-center justify-center">
+              <ShieldCheck className="w-8 h-8 text-[#E2A43B]" />
+            </div>
+            <div className="space-y-1.5 max-w-xs">
+              <h2 className="text-lg font-semibold">MeshVault</h2>
+              <p className="text-xs text-[#8C96A6] leading-relaxed">
+                Select a chat or start a new conversation. Everything is end-to-end encrypted.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowAddContact(true)}
+              className="min-h-[44px] px-5 rounded-xl bg-[#E2A43B] text-[#090B0E] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <UserPlus className="w-4 h-4" />
+              <span>New Chat</span>
+            </button>
+          </div>
+        )}
+      </main>
+
+      {/* Mobile Fixed Bottom Tab Bar (Hidden inside an active chat thread to preserve 85%+ viewport) */}
+      {!showMobileThread && (
+        <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#11151B]/95 backdrop-blur-md border-t border-[#232A35] grid grid-cols-4 h-16 pb-safe">
+          {(
+            [
+              { id: 'chats', icon: MessageSquare, label: 'Chats', badge: totalUnread },
+              { id: 'calls', icon: Phone, label: 'Calls', badge: 0 },
+              { id: 'contacts', icon: Users, label: 'Contacts', badge: 0 },
+              { id: 'settings', icon: Settings, label: 'Settings', badge: 0 },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            const active = navTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setNavTab(item.id)}
+                className={`relative flex flex-col items-center justify-center gap-1 cursor-pointer ${
+                  active ? 'text-[#E2A43B]' : 'text-[#8C96A6]'
+                }`}
+              >
+                <div className="relative">
+                  <Icon className="w-5 h-5" />
+                  {item.badge > 0 && (
+                    <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-[#E2A43B] text-[#090B0E] text-[9px] font-bold flex items-center justify-center">
+                      {item.badge > 99 ? '99+' : item.badge}
+                    </span>
+                  )}
+                </div>
+                <span className="text-[10px] font-medium tracking-tight">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      )}
+
+      {/* Toast Notification for Call / Media Errors */}
+      {toastError && (
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-[#171C24] border border-[#E85D5D]/50 text-xs text-[#F8A5A5] shadow-xl flex items-center gap-3">
+          <span>{toastError}</span>
+          <button
+            type="button"
+            onClick={() => setToastError(null)}
+            className="text-[#F3F5F8] font-semibold cursor-pointer"
+          >
+            OK
+          </button>
         </div>
       )}
 
-      {/* Zero-Data-Loss One-Click Update Banner */}
-      {!pendingInvite && updateBanner}
-
-      {/* Non-intrusive Offline Indicator */}
-      {!isOnline && (
-        <div className="fixed bottom-4 left-4 z-50 rounded-xl border border-amber-500/40 bg-[#18140C] px-3.5 py-2 text-xs font-medium text-amber-200 shadow-lg">
-          Offline — messages will send automatically once back online
-        </div>
+      {/* Modals & Overlays */}
+      {showAddContact && (
+        <AddContactSheet
+          identity={identity}
+          initialInvite={pendingInvite}
+          onAddContact={handleAddContact}
+          onClose={() => {
+            setShowAddContact(false);
+            setPendingInvite(null);
+          }}
+        />
       )}
 
-      {/* Action Toast */}
-      {toastMessage && (
-        <div className="fixed bottom-5 right-5 z-50 max-w-sm rounded-xl border border-[#2A3342] bg-[#161B23] px-4 py-3 text-xs font-medium text-[#F2F4F7] shadow-2xl">
-          {toastMessage}
-        </div>
+      {safetyContact && (
+        <SafetyNumberModal
+          contact={safetyContact}
+          onClose={() => setSafetyContact(null)}
+          onToggleVerified={handleToggleVerified}
+        />
+      )}
+
+      {activeCall && (
+        <CallOverlay
+          call={activeCall}
+          onAccept={() => {
+            void callEngineRef.current?.acceptIncomingCall().catch((err) => {
+              setToastError(err instanceof Error ? err.message : 'Could not accept call.');
+            });
+          }}
+          onDecline={() => void callEngineRef.current?.declineIncomingCall()}
+          onHangup={() => void callEngineRef.current?.hangup('hangup')}
+          onToggleMute={() => callEngineRef.current?.toggleMute()}
+          onToggleCamera={() => callEngineRef.current?.toggleCamera()}
+        />
       )}
     </div>
   );
 }
+
+export default App;

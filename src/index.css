@@ -2,8 +2,8 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
-  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
@@ -11,22 +11,17 @@
   html {
     font-family: var(--font-sans);
     background-color: #090b0e;
-    color: #f2f4f7;
+    color: #f3f5f8;
     color-scheme: dark;
   }
 
-  h1, h2, h3, .font-display {
-    font-family: var(--font-display);
-  }
-
-  /* Optical compensation for light text on deep dark surfaces */
   body {
     letter-spacing: 0.005em;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    overscroll-behavior-y: none;
   }
 
-  /* Subtle dark scrollbars */
   ::-webkit-scrollbar {
     width: 6px;
     height: 6px;
@@ -35,11 +30,11 @@
     background: transparent;
   }
   ::-webkit-scrollbar-thumb {
-    background: rgba(148, 160, 178, 0.22);
+    background: rgba(140, 150, 166, 0.22);
     border-radius: 3px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: rgba(148, 160, 178, 0.38);
+    background: rgba(140, 150, 166, 0.38);
   }
 }
 
@@ -48,5 +43,5 @@
 }
 
 .pt-safe {
-  padding-top: max(0.75rem, env(safe-area-inset-top));
+  padding-top: max(0.5rem, env(safe-area-inset-top));
 }
