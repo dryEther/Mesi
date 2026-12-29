@@ -74,6 +74,7 @@ export default function App() {
 
   const peerManagerRef = useRef<MeshPeerManager | null>(null);
   const activeChatRef = useRef<string | null>(null);
+  const sentReadReceiptsRef = useRef<Set<string>>(new Set());
   activeChatRef.current = activeChatUserId;
 
   const isClientUnlocked = isInstalled || isStandalonePWA() || devUnlocked;
@@ -267,11 +268,13 @@ export default function App() {
         (m) =>
           m.chatUserId === activeChatUserId &&
           m.senderUserId !== identity.userId &&
-          m.status !== 'read'
+          m.status !== 'read' &&
+          !sentReadReceiptsRef.current.has(m.msgId)
       )
       .map((m) => m.msgId);
 
     if (unreadIds.length > 0) {
+      for (const id of unreadIds) sentReadReceiptsRef.current.add(id);
       void peerManagerRef.current.sendReadReceipts(activeChatUserId, unreadIds).then(() => {
         setMessages((prev) =>
           prev.map((m) =>

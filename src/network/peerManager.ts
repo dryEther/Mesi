@@ -175,9 +175,11 @@ export class MeshPeerManager {
   private earlyIceBuffer = new Map<string, RTCIceCandidateInit[]>(); // keyed by fromDeviceId
   private initiatingPeers = new Set<string>(); // prevents duplicate concurrent offers to same device
   private flushingPeers = new Set<string>(); // prevents concurrent outbox flushes per device
+  private lastResetSentAt = new Map<string, number>(); // throttles pq_session_reset per device
   private inboundRelayFiles = new Map<string, InboundRelayFile>();
   private presenceTimer: number | null = null;
   private livenessTimer: number | null = null;
+  private deliveryRetryTimer: number | null = null;
   private pendingLinkToken: { token: string; challenge: string; expiresAt: number } | null = null;
   private handleOnlineEvent: (() => void) | null = null;
   private handleVisibilityEvent: (() => void) | null = null;
@@ -207,7 +209,7 @@ export class MeshPeerManager {
       this.events.onRelayState?.(state);
       // Immediately subscribe & announce presence whenever WebSocket finishes connecting/reconnecting
       if (state === 'connected') {
-        void this.subscribeAllTopics().then(() => this.broadcastPresence());
+        void this.subscribeAllTopics().then(() => this.broadcastPresence(true));
       } else {
         this.events.onRosterUpdated?.();
       }
@@ -227,19 +229,32 @@ export class MeshPeerManager {
   public async start(): Promise<void> {
     await this.subscribeAllTopics();
     this.signaling.connect();
-    await this.broadcastPresence();
+    await this.broadcastPresence(true);
 
+    // Lightweight keepalive: tiny encrypted heartbeats for connected peers, presence_hello only for offline peers
     this.presenceTimer = window.setInterval(() => {
-      void this.broadcastPresence();
-    }, 10_000);
+      void this.runPeriodicKeepalive();
+    }, 15_000);
 
-    // Expire relay-only peer sessions if the remote peer stops heartbeating for > 40s
+    // Fast 3.5s sweep to automatically re-deliver any unacknowledged outgoing messages over PQ relay
+    this.deliveryRetryTimer = window.setInterval(() => {
+      void this.retryUnacknowledgedMessages();
+    }, 3_500);
+
+    // Expire relay-only peer sessions only if no heartbeat/packet arrives for > 90s (tolerates mobile tab throttling)
     this.livenessTimer = window.setInterval(() => {
       const now = Date.now();
       let changed = false;
       for (const entry of this.peers.values()) {
         const hasOpenDc = entry.chatChannel?.readyState === 'open';
-        if (!hasOpenDc && entry.relayConfirmed && now - entry.lastSeenAt > 40_000) {
+        if (this.isEntryReachable(entry) && now - entry.lastSeenAt > 35_000) {
+          void this.sendPacketToPeer(
+            entry,
+            { type: 'pq_heartbeat', roomHash: entry.roomHash, ts: now },
+            { preferRelay: true }
+          );
+        }
+        if (!hasOpenDc && entry.relayConfirmed && now - entry.lastSeenAt > 90_000) {
           entry.relayConfirmed = false;
           entry.connected = false;
           void setDeviceOnlineState(entry.peerDeviceId, false);
@@ -249,11 +264,11 @@ export class MeshPeerManager {
       if (changed) {
         this.events.onRosterUpdated?.();
       }
-    }, 15_000);
+    }, 20_000);
 
     const wakeAndRefresh = () => {
       this.signaling.pingNow();
-      void this.subscribeAllTopics().then(() => this.broadcastPresence());
+      void this.subscribeAllTopics().then(() => this.broadcastPresence(true));
     };
     this.handleOnlineEvent = wakeAndRefresh;
     this.handleWakeEvent = wakeAndRefresh;
@@ -355,8 +370,81 @@ export class MeshPeerManager {
     }
   }
 
-  public async broadcastPresence(): Promise<void> {
-    const secrets = await this.collectAllRendezvousSecrets();
+  private buildActiveRoomHashes(): Record<string, string> {
+    const map: Record<string, string> = {};
+    for (const entry of this.peers.values()) {
+      if (this.isEntryReachable(entry) && entry.roomHash) {
+        map[entry.peerDeviceId] = entry.roomHash;
+      }
+    }
+    return map;
+  }
+
+  /** Collect secrets to actively announce on (never floods unused pendingInviteSecrets!) */
+  private async collectPresenceBroadcastSecrets(includeConnected: boolean): Promise<Set<string>> {
+    const [users, allDevices] = await Promise.all([getAllUsers(), getAllDevices()]);
+    const secrets = new Set<string>();
+
+    // Only announce on own networkSecret if we have other linked devices or on full sync
+    const otherOwnDevices = allDevices.filter(
+      (d) => d.userId === this.identity.userId && d.deviceId !== this.localDevice.deviceId
+    );
+    if (includeConnected || otherOwnDevices.length > 0) {
+      secrets.add(this.identity.networkSecret);
+    }
+
+    for (const u of users) {
+      if (u.isSelf) continue;
+      const connectedEntries = Array.from(this.peers.values()).filter(
+        (e) => e.peerUserId === u.userId && this.isEntryReachable(e)
+      );
+      if (connectedEntries.length > 0) {
+        if (includeConnected) {
+          // Only publish on the single active topic for already-connected contacts
+          secrets.add(connectedEntries[0].secretB64);
+        }
+        continue;
+      }
+
+      // Contact is currently offline: announce on their deterministic pairwise topic + invite secrets
+      if (u.publicKeys?.ed25519PublicKey) {
+        const pairSecret = await derivePairwiseSecret(
+          this.identity.userId,
+          this.identity.ed25519PublicKey,
+          u.userId,
+          u.publicKeys.ed25519PublicKey
+        );
+        secrets.add(pairSecret);
+      }
+      if (u.rendezvousSecret) secrets.add(u.rendezvousSecret);
+      if (Array.isArray(u.extraRendezvousSecrets)) {
+        for (const extra of u.extraRendezvousSecrets) {
+          if (extra) secrets.add(extra);
+        }
+      }
+    }
+    return secrets;
+  }
+
+  private async runPeriodicKeepalive(): Promise<void> {
+    const now = Date.now();
+    // 1. Tiny ~120-byte encrypted heartbeat for connected peers (keeps NAT/relay fresh without 9KB cert floods)
+    for (const entry of this.peers.values()) {
+      if (this.isEntryReachable(entry) && entry.roomHash) {
+        void this.sendPacketToPeer(entry, {
+          type: 'pq_heartbeat',
+          roomHash: entry.roomHash,
+          ts: now,
+        });
+      }
+    }
+    // 2. Announce presence_hello only for offline contacts (or own linked devices)
+    await this.broadcastPresence(false);
+  }
+
+  public async broadcastPresence(includeConnected = true): Promise<void> {
+    const secrets = await this.collectPresenceBroadcastSecrets(includeConnected);
+    if (secrets.size === 0) return;
 
     const hello: SignalingPayload = {
       type: 'presence_hello',
@@ -368,6 +456,7 @@ export class MeshPeerManager {
         ed25519PublicKey: this.identity.ed25519PublicKey,
         mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
       },
+      activeRoomHashes: this.buildActiveRoomHashes(),
       ts: Date.now(),
     };
 
@@ -382,23 +471,22 @@ export class MeshPeerManager {
     return entry.relayConfirmed && this.signaling.getState() === 'connected';
   }
 
-  /** Reset any stalled unconnected peers, ensure relay connection, and immediately ping peers */
+  /** Force a clean handshake reset on all peers, check relay health, and immediately re-pair */
   public async forceReconnect(): Promise<void> {
     for (const [devId, entry] of this.peers.entries()) {
-      if (!this.isEntryReachable(entry)) {
-        try {
-          entry.pc.close();
-        } catch {
-          // ignore
-        }
-        this.peers.delete(devId);
-        this.earlyIceBuffer.delete(devId);
+      try {
+        entry.pc.close();
+      } catch {
+        // ignore
       }
+      this.peers.delete(devId);
+      this.earlyIceBuffer.delete(devId);
     }
     this.initiatingPeers.clear();
-    this.signaling.ensureConnected();
+    this.flushingPeers.clear();
+    this.signaling.pingNow();
     await this.subscribeAllTopics();
-    await this.broadcastPresence();
+    await this.broadcastPresence(true);
     this.events.onRosterUpdated?.();
   }
 
@@ -673,13 +761,25 @@ export class MeshPeerManager {
       }
 
       const alreadyReachable = existing ? this.isEntryReachable(existing) : false;
-      const recentlyCreated = existing ? Date.now() - existing.createdAt < 8_000 : false;
+      const recentlyCreated = existing ? Date.now() - existing.createdAt < 6_000 : false;
+
+      // Detect half-open / asymmetric sessions immediately via activeRoomHashes!
+      const peerReportedRoomHash = payload.activeRoomHashes?.[this.localDevice.deviceId];
+      const sessionMismatch = Boolean(
+        existing &&
+          alreadyReachable &&
+          !recentlyCreated &&
+          payload.activeRoomHashes !== undefined &&
+          peerReportedRoomHash !== existing.roomHash
+      );
+
       const isStaleAttempt =
         existing &&
         !alreadyReachable &&
-        Date.now() - existing.createdAt > 12_000;
+        Date.now() - existing.createdAt > 10_000;
       const needsConnection =
         !existing ||
+        sessionMismatch ||
         (!alreadyReachable &&
           !recentlyCreated &&
           (existing.pc.connectionState === 'failed' ||
@@ -703,20 +803,29 @@ export class MeshPeerManager {
             }
           }
         } else {
-          // Reply with our own presence_hello so the smaller deviceId hears us immediately
-          await this.signaling.publish(secretB64, {
-            type: 'presence_hello',
-            fromUserId: this.identity.userId,
-            fromDeviceId: this.localDevice.deviceId,
-            displayName: this.identity.displayName,
-            deviceCert: this.localDevice.cert,
-            userPublicKeys: {
-              ed25519PublicKey: this.identity.ed25519PublicKey,
-              mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
-            },
-            ts: Date.now(),
-          });
+          if (sessionMismatch && existing) {
+            // We are responder and detected a mismatch; notify initiator to re-handshake right away
+            await this.sendSessionReset(payload.fromDeviceId, existing.roomHash, secretB64);
+          } else {
+            // Reply with our own presence_hello so the smaller deviceId hears us immediately
+            await this.signaling.publish(secretB64, {
+              type: 'presence_hello',
+              fromUserId: this.identity.userId,
+              fromDeviceId: this.localDevice.deviceId,
+              displayName: this.identity.displayName,
+              deviceCert: this.localDevice.cert,
+              userPublicKeys: {
+                ed25519PublicKey: this.identity.ed25519PublicKey,
+                mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
+              },
+              activeRoomHashes: this.buildActiveRoomHashes(),
+              ts: Date.now(),
+            });
+          }
         }
+      } else if (existing && alreadyReachable) {
+        // Both sides match cleanly — flush any queued messages right away
+        void this.flushPendingMessagesToPeer(existing);
       }
       return;
     }
@@ -733,14 +842,27 @@ export class MeshPeerManager {
       return;
     }
 
+    if (payload.type === 'pq_session_reset') {
+      if (payload.toDeviceId !== this.localDevice.deviceId) return;
+      await this.handleSessionReset(payload, secretB64);
+      return;
+    }
+
     if (payload.type === 'pq_relay_packet') {
       if (payload.toDeviceId !== this.localDevice.deviceId) return;
       const entry = this.peers.get(payload.fromDeviceId);
-      if (!entry || !entry.keys) return;
-      if (entry.roomHash && payload.roomHash && entry.roomHash !== payload.roomHash) return;
+      if (
+        !entry ||
+        !entry.keys ||
+        (entry.roomHash && payload.roomHash && entry.roomHash !== payload.roomHash)
+      ) {
+        // Tell sender immediately that we don't have this session key so it re-handshakes in <200ms
+        await this.sendSessionReset(payload.fromDeviceId, payload.roomHash, secretB64);
+        return;
+      }
       entry.lastSeenAt = Date.now();
       entry.secretB64 = secretB64;
-      await this.handleEncryptedChatPacket(entry, payload.frame);
+      await this.handleEncryptedChatPacket(entry, payload.frame, 'relay');
       return;
     }
 
@@ -1006,6 +1128,8 @@ export class MeshPeerManager {
       entry.chatChannel = dc;
       const markOpen = () => {
         entry.connected = true;
+        // Both sides share verified hybrid PQ keys — enable seamless relay failover if UDP pinhole drops later
+        entry.relayConfirmed = true;
         entry.lastSeenAt = Date.now();
         void setDeviceOnlineState(entry.peerDeviceId, true);
         this.events.onRosterUpdated?.();
@@ -1025,7 +1149,7 @@ export class MeshPeerManager {
       dc.onmessage = (event) => {
         if (typeof event.data !== 'string' || !entry.keys) return;
         entry.lastSeenAt = Date.now();
-        void this.handleEncryptedChatPacket(entry, event.data);
+        void this.handleEncryptedChatPacket(entry, event.data, 'dc');
       };
       // Handle responder channels that arrive already in 'open' state
       if (dc.readyState === 'open') {
@@ -1104,6 +1228,12 @@ export class MeshPeerManager {
       isOnline: true,
       publicKeyBundle: offer.deviceCert,
     });
+
+    const existing = this.peers.get(offer.deviceCert.deviceId);
+    // Ignore duplicate retransmissions of an offer we already accepted
+    if (existing && existing.roomHash === offer.roomHash && existing.keys) {
+      return;
+    }
 
     const entry = this.createPeerEntry(offer.fromUserId, offer.deviceCert, secretB64);
     entry.roomHash = offer.roomHash;
@@ -1202,26 +1332,99 @@ export class MeshPeerManager {
     }
   }
 
+  private async sendSessionReset(
+    toDeviceId: string,
+    rejectedRoomHash: string,
+    secretB64: string
+  ): Promise<void> {
+    const now = Date.now();
+    const last = this.lastResetSentAt.get(toDeviceId) ?? 0;
+    if (now - last < 2_500) return;
+    this.lastResetSentAt.set(toDeviceId, now);
+    await this.signaling.publish(secretB64, {
+      type: 'pq_session_reset',
+      fromUserId: this.identity.userId,
+      fromDeviceId: this.localDevice.deviceId,
+      toDeviceId,
+      rejectedRoomHash,
+    });
+  }
+
+  private async handleSessionReset(
+    reset: Extract<SignalingPayload, { type: 'pq_session_reset' }>,
+    secretB64: string
+  ): Promise<void> {
+    const existing = this.peers.get(reset.fromDeviceId);
+    // Ignore reset for an already-replaced older roomHash
+    if (existing && reset.rejectedRoomHash && existing.roomHash !== reset.rejectedRoomHash) {
+      return;
+    }
+
+    if (this.localDevice.deviceId < reset.fromDeviceId) {
+      if (this.initiatingPeers.has(reset.fromDeviceId)) return;
+      const allDevices = await getAllDevices();
+      const peerDev = allDevices.find((d) => d.deviceId === reset.fromDeviceId);
+      if (!peerDev || !peerDev.publicKeyBundle?.ed25519CertSignature) {
+        // Don't have full cert yet — ask peer for presence_hello
+        await this.broadcastPresence(true);
+        return;
+      }
+      this.initiatingPeers.add(reset.fromDeviceId);
+      try {
+        await this.initiatePeerConnection(
+          reset.fromUserId,
+          peerDev.publicKeyBundle,
+          secretB64
+        );
+      } finally {
+        this.initiatingPeers.delete(reset.fromDeviceId);
+      }
+    } else {
+      // Responder: drop stale session and immediately announce presence so initiator offers fresh keys
+      if (existing) {
+        try {
+          existing.pc.close();
+        } catch {
+          // ignore
+        }
+        this.peers.delete(reset.fromDeviceId);
+      }
+      await this.signaling.publish(secretB64, {
+        type: 'presence_hello',
+        fromUserId: this.identity.userId,
+        fromDeviceId: this.localDevice.deviceId,
+        displayName: this.identity.displayName,
+        deviceCert: this.localDevice.cert,
+        userPublicKeys: {
+          ed25519PublicKey: this.identity.ed25519PublicKey,
+          mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
+        },
+        activeRoomHashes: this.buildActiveRoomHashes(),
+        ts: Date.now(),
+      });
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Encrypted Multi-Device Fan-Out Messaging & Synced Read Receipts
   // ---------------------------------------------------------------------------
 
   private async sendPacketToPeer(
     entry: PeerConnectionEntry,
-    packet: DataChannelPacket
+    packet: DataChannelPacket,
+    options?: { preferRelay?: boolean }
   ): Promise<boolean> {
     if (!entry.keys) return false;
     try {
       const frame = await encryptChannelPacket(entry.keys.sessionKey, packet);
+      const canUseRelay =
+        (entry.relayConfirmed || entry.chatChannel?.readyState === 'open') &&
+        Boolean(entry.roomHash) &&
+        this.signaling.getState() === 'connected';
+      const canUseDc = Boolean(entry.chatChannel && entry.chatChannel.readyState === 'open');
 
-      // 1. Primary path: Direct WebRTC P2P DataChannel (LAN / Tailscale / STUN)
-      if (entry.chatChannel && entry.chatChannel.readyState === 'open') {
-        entry.chatChannel.send(frame);
-        return true;
-      }
-
-      // 2. Fallback path: Double-encrypted PQ frame over zero-knowledge blind relay (CGNAT / Cellular NAT)
-      if (entry.relayConfirmed && this.signaling.getState() === 'connected') {
+      const sendViaRelay = async (): Promise<boolean> => {
+        if (!canUseRelay) return false;
         await this.signaling.publish(entry.secretB64, {
           type: 'pq_relay_packet',
           fromUserId: this.identity.userId,
@@ -1231,9 +1434,28 @@ export class MeshPeerManager {
           frame,
         });
         return true;
+      };
+
+      const sendViaDc = (): boolean => {
+        if (!canUseDc || !entry.chatChannel) return false;
+        try {
+          entry.chatChannel.send(frame);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
+      if (options?.preferRelay) {
+        if (await sendViaRelay()) return true;
+        return sendViaDc();
       }
 
-      return false;
+      // 1. Primary path: Direct WebRTC P2P DataChannel (LAN / Tailscale / STUN)
+      if (sendViaDc()) return true;
+
+      // 2. Fallback path: Double-encrypted PQ frame over zero-knowledge blind relay (CGNAT / Cellular NAT)
+      return await sendViaRelay();
     } catch {
       return false;
     }
@@ -1290,6 +1512,49 @@ export class MeshPeerManager {
 
     this.events.onMessage?.(saved);
     return saved;
+  }
+
+  /**
+   * Periodic fast sweep: any outgoing text message still unacknowledged after 2.5s
+   * is automatically re-sent over the PQ Encrypted Relay (bypassing silently dead NAT DataChannels).
+   */
+  private async retryUnacknowledgedMessages(): Promise<void> {
+    const now = Date.now();
+    const seenUsers = new Set<string>();
+    for (const entry of this.peers.values()) {
+      if (!this.isEntryReachable(entry)) continue;
+      if (entry.peerUserId === this.identity.userId) continue;
+      if (seenUsers.has(entry.peerUserId)) continue;
+      seenUsers.add(entry.peerUserId);
+
+      const pending = await getPendingOutgoingMessages(
+        entry.peerUserId,
+        this.identity.userId
+      );
+      const stale = pending.filter(
+        (m) => m.content.kind === 'text' && now - m.timestamp >= 2_500
+      );
+      if (stale.length === 0) continue;
+
+      const userEntries = Array.from(this.peers.values()).filter(
+        (e) => e.peerUserId === entry.peerUserId && this.isEntryReachable(e)
+      );
+      for (const msg of stale) {
+        const packet: DataChannelPacket = {
+          type: 'chat_message',
+          msgId: msg.msgId,
+          chatUserId: msg.chatUserId,
+          senderUserId: msg.senderUserId,
+          senderDeviceId: msg.senderDeviceId,
+          senderDeviceLabel: this.localDevice.label,
+          timestamp: msg.timestamp,
+          content: msg.content,
+        };
+        for (const targetEntry of userEntries) {
+          await this.sendPacketToPeer(targetEntry, packet, { preferRelay: true });
+        }
+      }
+    }
   }
 
   /**
@@ -1637,7 +1902,8 @@ export class MeshPeerManager {
 
   private async handleEncryptedChatPacket(
     entry: PeerConnectionEntry,
-    rawFrame: string
+    rawFrame: string,
+    receivedVia: 'dc' | 'relay'
   ): Promise<void> {
     if (!entry.keys) return;
     let packet: DataChannelPacket;
@@ -1648,6 +1914,16 @@ export class MeshPeerManager {
       );
     } catch {
       return;
+    }
+
+    const replyOptions = receivedVia === 'relay' ? { preferRelay: true } : undefined;
+
+    // Any validly decrypted packet proves both peers hold matching hybrid PQ keys
+    if (!entry.relayConfirmed) {
+      entry.relayConfirmed = true;
+      entry.connected = true;
+      void setDeviceOnlineState(entry.peerDeviceId, true);
+      this.events.onRosterUpdated?.();
     }
 
     switch (packet.type) {
@@ -1670,18 +1946,22 @@ export class MeshPeerManager {
         });
         this.events.onMessage?.(saved);
 
-        // Immediately send delivered receipt back to sender
+        // Immediately send delivered receipt back over the same working path
         if (packet.senderUserId !== this.identity.userId) {
-          await this.sendPacketToPeer(entry, {
-            type: 'receipt',
-            status: 'delivered',
-            msgId: packet.msgId,
-            chatUserId: logicalChatId,
-            byUserId: this.identity.userId,
-            byDevice: this.localDevice.label,
-            byDeviceId: this.localDevice.deviceId,
-            ts: Date.now(),
-          });
+          await this.sendPacketToPeer(
+            entry,
+            {
+              type: 'receipt',
+              status: 'delivered',
+              msgId: packet.msgId,
+              chatUserId: logicalChatId,
+              byUserId: this.identity.userId,
+              byDevice: this.localDevice.label,
+              byDeviceId: this.localDevice.deviceId,
+              ts: Date.now(),
+            },
+            replyOptions
+          );
         }
         break;
       }
@@ -1696,15 +1976,32 @@ export class MeshPeerManager {
       }
 
       case 'pq_session_ack': {
-        if (!entry.relayConfirmed) {
-          entry.relayConfirmed = true;
-          entry.connected = true;
-          entry.lastSeenAt = Date.now();
-          void setDeviceOnlineState(entry.peerDeviceId, true);
-          this.events.onRosterUpdated?.();
-          void this.sendRosterSyncToPeer(entry);
-          void this.flushPendingMessagesToPeer(entry);
-        }
+        entry.relayConfirmed = true;
+        entry.connected = true;
+        entry.lastSeenAt = Date.now();
+        void setDeviceOnlineState(entry.peerDeviceId, true);
+        this.events.onRosterUpdated?.();
+        void this.sendRosterSyncToPeer(entry);
+        void this.flushPendingMessagesToPeer(entry);
+        break;
+      }
+
+      case 'pq_heartbeat': {
+        entry.lastSeenAt = Date.now();
+        await this.sendPacketToPeer(
+          entry,
+          {
+            type: 'pq_heartbeat_ack',
+            roomHash: entry.roomHash,
+            ts: Date.now(),
+          },
+          replyOptions
+        );
+        break;
+      }
+
+      case 'pq_heartbeat_ack': {
+        entry.lastSeenAt = Date.now();
         break;
       }
 
@@ -2374,6 +2671,7 @@ export class MeshPeerManager {
   public destroy(): void {
     if (this.presenceTimer !== null) window.clearInterval(this.presenceTimer);
     if (this.livenessTimer !== null) window.clearInterval(this.livenessTimer);
+    if (this.deliveryRetryTimer !== null) window.clearInterval(this.deliveryRetryTimer);
     if (this.handleOnlineEvent) {
       window.removeEventListener('online', this.handleOnlineEvent);
       this.handleOnlineEvent = null;
@@ -2399,6 +2697,7 @@ export class MeshPeerManager {
     this.earlyIceBuffer.clear();
     this.initiatingPeers.clear();
     this.flushingPeers.clear();
+    this.lastResetSentAt.clear();
     this.inboundRelayFiles.clear();
     this.signaling.destroy();
   }

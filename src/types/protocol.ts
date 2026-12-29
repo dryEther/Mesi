@@ -195,6 +195,8 @@ export type SignalingPayload =
       displayName: string;
       deviceCert: DevicePublicKeyBundle;
       userPublicKeys: UserPublicKeyBundle;
+      /** Map of peerDeviceId -> active roomHash so half-open sessions self-heal immediately */
+      activeRoomHashes?: Record<string, string>;
       ts: number;
     }
   | {
@@ -235,6 +237,13 @@ export type SignalingPayload =
       toDeviceId: string;
       roomHash: string;
       frame: string; // AES-256-GCM EncryptedChannelFrame JSON using hybrid ML-KEM-768 + X25519 sessionKey
+    }
+  | {
+      type: 'pq_session_reset';
+      fromUserId: string;
+      fromDeviceId: string;
+      toDeviceId: string;
+      rejectedRoomHash: string;
     }
   | {
       type: 'device_link_request';
@@ -294,6 +303,16 @@ export type DataChannelPacket =
       type: 'pq_session_ack';
       roomHash: string;
       fromDeviceId: string;
+      ts: number;
+    }
+  | {
+      type: 'pq_heartbeat';
+      roomHash: string;
+      ts: number;
+    }
+  | {
+      type: 'pq_heartbeat_ack';
+      roomHash: string;
       ts: number;
     }
   | {

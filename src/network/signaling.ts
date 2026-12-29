@@ -56,6 +56,7 @@ export class BlindSignalingClient {
   private messageHandlers = new Set<SignalingMessageHandler>();
   private stateHandlers = new Set<(state: RelayConnectionState) => void>();
   private reconnectTimer: number | null = null;
+  private disconnectGraceTimer: number | null = null;
   private rotationTimer: number | null = null;
   private pingTimer: number | null = null;
   private pongTimer: number | null = null;
@@ -133,21 +134,23 @@ export class BlindSignalingClient {
 
       ws.onopen = () => {
         if (this.ws !== ws) return;
+        this.clearDisconnectGrace();
         this.reconnectAttempt = 0;
-        this.setState('connected');
-        // Subscribe to all active blind topics
+        // Subscribe to all active blind topics FIRST before notifying listeners
         for (const topic of this.topicIndex.keys()) {
           this.sendRaw({ op: 'sub', topic });
         }
+        this.setState('connected');
         this.startPingLoop();
       };
 
       ws.onmessage = (event) => {
+        // Any incoming frame from the relay proves the TCP connection is alive
+        this.clearPongTimeout();
         if (typeof event.data !== 'string') return;
         try {
           const parsed = JSON.parse(event.data);
           if (parsed.op === 'pong') {
-            this.clearPongTimeout();
             return;
           }
           if (parsed.topic && parsed.nonce && parsed.ciphertext) {
@@ -168,8 +171,19 @@ export class BlindSignalingClient {
         }
         this.stopPingLoop();
         if (!this.destroyed) {
-          this.setState(this.localBus ? 'local-only' : 'disconnected');
           this.scheduleReconnect();
+          // Brief 3.5s grace period before flipping UI to offline during quick mobile handoffs
+          if (this.state === 'connected') {
+            this.clearDisconnectGrace();
+            this.disconnectGraceTimer = window.setTimeout(() => {
+              this.disconnectGraceTimer = null;
+              if (!this.destroyed && this.ws?.readyState !== WebSocket.OPEN) {
+                this.setState(this.localBus ? 'local-only' : 'disconnected');
+              }
+            }, 3_500);
+          } else {
+            this.setState(this.localBus ? 'local-only' : 'disconnected');
+          }
         }
       };
     } catch {
@@ -205,11 +219,20 @@ export class BlindSignalingClient {
     this.connect();
   }
 
+  private clearDisconnectGrace(): void {
+    if (this.disconnectGraceTimer !== null) {
+      window.clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = null;
+    }
+  }
+
   private scheduleReconnect(): void {
     if (this.destroyed) return;
-    const delay = Math.min(30_000, 1500 * Math.pow(1.6, this.reconnectAttempt));
+    if (this.reconnectTimer !== null) return;
+    const delay = Math.min(15_000, Math.round(500 * Math.pow(1.6, this.reconnectAttempt)));
     this.reconnectAttempt += 1;
     this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
       this.connect();
     }, delay);
   }
@@ -221,7 +244,7 @@ export class BlindSignalingClient {
     }
   }
 
-  /** Actively verify the WebSocket is alive; force-reconnect within 8s if it's a zombie mobile socket */
+  /** Actively verify the WebSocket is alive; force-reconnect within 15s if it's a zombie mobile socket */
   public pingNow(): void {
     if (this.destroyed) return;
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
@@ -244,14 +267,14 @@ export class BlindSignalingClient {
       }
       this.reconnectAttempt = 0;
       this.connect();
-    }, 8_000);
+    }, 15_000);
   }
 
   private startPingLoop(): void {
     this.stopPingLoop();
     this.pingTimer = window.setInterval(() => {
       this.pingNow();
-    }, 20_000);
+    }, 25_000);
   }
 
   private stopPingLoop(): void {
@@ -408,6 +431,7 @@ export class BlindSignalingClient {
   public destroy(): void {
     this.destroyed = true;
     this.stopPingLoop();
+    this.clearDisconnectGrace();
     if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
     if (this.rotationTimer !== null) window.clearInterval(this.rotationTimer);
     if (this.ws) {
