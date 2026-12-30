@@ -4,6 +4,7 @@ import type {
   ContactRecord,
   EncryptedBlobPayload,
   LocalDeviceSecrets,
+  MediaTransferState,
   MessageRecord,
   MessageStatus,
   OneTimePrekeySecrets,
@@ -14,7 +15,9 @@ import type {
   VaultBackupSnapshot,
 } from '../types/protocol';
 import {
+  aesGcmDecryptBytes,
   aesGcmDecryptJson,
+  aesGcmEncryptBytes,
   aesGcmEncryptJson,
   fromBase64,
   generateNonExportableMasterKey,
@@ -39,6 +42,15 @@ interface EncryptedMessageRow {
   payload: EncryptedBlobPayload;
 }
 
+interface EncryptedMediaRow {
+  fileId: string;
+  fileName: string;
+  mimeType: string;
+  size: number;
+  payload: EncryptedBlobPayload;
+  updatedAt: number;
+}
+
 class MeshVaultV2DB extends Dexie {
   keyStore!: Table<KeyStoreRow, string>;
   kv!: Table<EncryptedKvRow, string>;
@@ -49,6 +61,7 @@ class MeshVaultV2DB extends Dexie {
   messages!: Table<EncryptedMessageRow, string>;
   outbox!: Table<EncryptedKvRow, string>;
   callLogs!: Table<EncryptedKvRow, string>;
+  localMedia!: Table<EncryptedMediaRow, string>;
 
   constructor() {
     super('MeshVaultV2DB');
@@ -62,6 +75,9 @@ class MeshVaultV2DB extends Dexie {
       messages: 'id, peerUserId, [peerUserId+timestamp], timestamp',
       outbox: 'id, updatedAt',
       callLogs: 'id, updatedAt',
+    });
+    this.version(2).stores({
+      localMedia: 'fileId, updatedAt',
     });
   }
 }
@@ -82,14 +98,11 @@ async function getMasterKey(): Promise<CryptoKey> {
   return key;
 }
 
-/* -------------------------------------------------------------------------- */
-/*  Identity, Device & App Settings                                           */
-/* -------------------------------------------------------------------------- */
-
 export interface LocalAppSettings {
   pushEnabled: boolean;
   strictPqCalls: boolean;
   readReceipts: boolean;
+  allowUsernameSearch: boolean;
   lastBackupAt?: number;
   customRelays: string[];
 }
@@ -98,6 +111,7 @@ export const DEFAULT_APP_SETTINGS: LocalAppSettings = {
   pushEnabled: false,
   strictPqCalls: true,
   readReceipts: true,
+  allowUsernameSearch: false,
   customRelays: [],
 };
 
@@ -141,10 +155,6 @@ export async function loadAppSettings(): Promise<LocalAppSettings> {
   return { ...DEFAULT_APP_SETTINGS, ...saved };
 }
 
-/* -------------------------------------------------------------------------- */
-/*  Prekeys & Ratchet Sessions                                                */
-/* -------------------------------------------------------------------------- */
-
 export async function saveSignedPrekey(spk: SignedPrekeySecrets): Promise<void> {
   const key = await getMasterKey();
   const payload = await aesGcmEncryptJson(key, spk);
@@ -156,13 +166,6 @@ export async function getSignedPrekey(keyId: string): Promise<SignedPrekeySecret
   if (!row) return undefined;
   const key = await getMasterKey();
   return aesGcmDecryptJson<SignedPrekeySecrets>(key, row.payload);
-}
-
-export async function getLatestSignedPrekey(): Promise<SignedPrekeySecrets | undefined> {
-  const rows = await db.signedPrekeys.orderBy('updatedAt').reverse().limit(1).toArray();
-  if (!rows[0]) return undefined;
-  const key = await getMasterKey();
-  return aesGcmDecryptJson<SignedPrekeySecrets>(key, rows[0].payload);
 }
 
 export async function saveOneTimePrekeys(list: OneTimePrekeySecrets[]): Promise<void> {
@@ -190,10 +193,6 @@ export async function deleteOneTimePrekey(keyId: string): Promise<void> {
   await db.oneTimePrekeys.delete(keyId);
 }
 
-export async function countOneTimePrekeys(): Promise<number> {
-  return db.oneTimePrekeys.count();
-}
-
 export async function saveRatchetSession(session: RatchetSessionState): Promise<void> {
   const key = await getMasterKey();
   const payload = await aesGcmEncryptJson(key, session);
@@ -214,10 +213,6 @@ export async function listRatchetSessions(): Promise<RatchetSessionState[]> {
   const key = await getMasterKey();
   return Promise.all(rows.map((r) => aesGcmDecryptJson<RatchetSessionState>(key, r.payload)));
 }
-
-/* -------------------------------------------------------------------------- */
-/*  Contacts, Messages, Outbox & Call Logs                                    */
-/* -------------------------------------------------------------------------- */
 
 export async function saveContact(contact: ContactRecord): Promise<void> {
   const key = await getMasterKey();
@@ -241,11 +236,6 @@ export async function listContacts(): Promise<ContactRecord[]> {
   return list.sort((a, b) => (b.lastMessageAt ?? b.createdAt) - (a.lastMessageAt ?? a.createdAt));
 }
 
-export async function deleteContact(userId: string): Promise<void> {
-  await db.contacts.delete(userId);
-  await db.messages.where('peerUserId').equals(userId).delete();
-}
-
 export async function saveMessage(msg: MessageRecord): Promise<void> {
   const key = await getMasterKey();
   const payload = await aesGcmEncryptJson(key, msg);
@@ -257,15 +247,19 @@ export async function saveMessage(msg: MessageRecord): Promise<void> {
   });
 }
 
+export async function getMessageById(messageId: string): Promise<MessageRecord | null> {
+  const row = await db.messages.get(messageId);
+  if (!row) return null;
+  const key = await getMasterKey();
+  return aesGcmDecryptJson<MessageRecord>(key, row.payload);
+}
+
 export async function updateMessageStatus(
   messageId: string,
   status: MessageStatus
 ): Promise<MessageRecord | null> {
-  const row = await db.messages.get(messageId);
-  if (!row) return null;
-  const key = await getMasterKey();
-  const msg = await aesGcmDecryptJson<MessageRecord>(key, row.payload);
-  // Prevent status downgrade (e.g. read -> delivered)
+  const msg = await getMessageById(messageId);
+  if (!msg) return null;
   const rank: Record<MessageStatus, number> = {
     failed: 0,
     queued: 1,
@@ -281,6 +275,23 @@ export async function updateMessageStatus(
   return updated;
 }
 
+export async function updateMessageMediaState(
+  messageId: string,
+  transferState: MediaTransferState
+): Promise<MessageRecord | null> {
+  const msg = await getMessageById(messageId);
+  if (!msg || !msg.media) return null;
+  const updated: MessageRecord = {
+    ...msg,
+    media: {
+      ...msg.media,
+      transferState,
+    },
+  };
+  await saveMessage(updated);
+  return updated;
+}
+
 export async function listMessages(peerUserId: string): Promise<MessageRecord[]> {
   const rows = await db.messages
     .where('[peerUserId+timestamp]')
@@ -288,6 +299,51 @@ export async function listMessages(peerUserId: string): Promise<MessageRecord[]>
     .toArray();
   const key = await getMasterKey();
   return Promise.all(rows.map((r) => aesGcmDecryptJson<MessageRecord>(key, r.payload)));
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Local Sender/Receiver Encrypted Media Storage (0 Bytes on Worker!)        */
+/* -------------------------------------------------------------------------- */
+
+export async function saveLocalMediaBlob(params: {
+  fileId: string;
+  fileName: string;
+  mimeType: string;
+  bytes: Uint8Array;
+}): Promise<void> {
+  const key = await getMasterKey();
+  const payload = await aesGcmEncryptBytes(key, params.bytes);
+  await db.localMedia.put({
+    fileId: params.fileId,
+    fileName: params.fileName,
+    mimeType: params.mimeType,
+    size: params.bytes.byteLength,
+    payload,
+    updatedAt: Date.now(),
+  });
+}
+
+export async function loadLocalMediaBlob(fileId: string): Promise<{
+  fileName: string;
+  mimeType: string;
+  size: number;
+  bytes: Uint8Array<ArrayBuffer>;
+} | null> {
+  const row = await db.localMedia.get(fileId);
+  if (!row) return null;
+  const key = await getMasterKey();
+  const bytes = await aesGcmDecryptBytes(key, row.payload);
+  return {
+    fileName: row.fileName,
+    mimeType: row.mimeType,
+    size: row.size,
+    bytes,
+  };
+}
+
+export async function hasLocalMediaBlob(fileId: string): Promise<boolean> {
+  const count = await db.localMedia.where('fileId').equals(fileId).count();
+  return count > 0;
 }
 
 export async function saveOutboxItem(item: OutboxRecord): Promise<void> {
@@ -318,10 +374,6 @@ export async function listCallLogs(): Promise<CallLogRecord[]> {
   return Promise.all(rows.map((r) => aesGcmDecryptJson<CallLogRecord>(key, r.payload)));
 }
 
-/* -------------------------------------------------------------------------- */
-/*  Seed-Phrase Encrypted Cloud Vault Backup Snapshot                         */
-/* -------------------------------------------------------------------------- */
-
 export async function encryptVaultBackupSnapshot(
   identity: UserIdentitySecrets,
   contacts: ContactRecord[]
@@ -337,6 +389,7 @@ export async function encryptVaultBackupSnapshot(
       homeRelayUrl: c.homeRelayUrl,
       displayName: c.displayName,
       userPublicKeys: c.userPublicKeys,
+      deliveryToken: c.deliveryToken,
       verified: c.verified,
     })),
     updatedAt: Date.now(),

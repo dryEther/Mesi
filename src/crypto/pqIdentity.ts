@@ -157,10 +157,12 @@ export async function deriveUserIdentityFromPhrase(params: {
     ? normalizeRecoveryPhrase(params.seedPhrase)
     : createRecoveryPhrase(params.wordCount ?? 12);
 
-  const { ed25519Seed, mlDsa65Seed, vaultBackupKey } = await deriveRootMaterialFromPhrase(phrase);
+  const { ed25519Seed, mlDsa65Seed, vaultBackupKey, accessKeyBytes } =
+    await deriveRootMaterialFromPhrase(phrase);
   const edKeys = ed25519.keygen(ed25519Seed);
   const dsaKeys = ml_dsa65.keygen(mlDsa65Seed);
   const userId = await deriveUserId(edKeys.publicKey, dsaKeys.publicKey);
+  const accessKey = toHex(accessKeyBytes.slice(0, 16));
 
   return {
     userId,
@@ -173,6 +175,7 @@ export async function deriveUserIdentityFromPhrase(params: {
     mlDsa65PublicKey: toBase64(dsaKeys.publicKey),
     mlDsa65SecretKey: toBase64(dsaKeys.secretKey),
     vaultBackupKeyB64: toBase64(vaultBackupKey),
+    accessKey,
     createdAt: Date.now(),
   };
 }

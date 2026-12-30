@@ -13,8 +13,8 @@ import type {
 import {
   computeSafetyNumber,
   generateOneTimePrekeyBatch,
-  toHex,
   randomBytes,
+  toHex,
 } from '../crypto/pqIdentity';
 import {
   computeSenderMailboxTag,
@@ -42,13 +42,13 @@ import {
 import {
   ackEnvelopesHttp,
   buildAuthenticatedWsUrl,
-  deliverBlindEnvelope,
-  fetchUserBundle,
+  fetchUserBundleViaHomeRelay,
+  forwardEnvelopeViaHomeRelay,
   pollMailbox,
-  uploadEncryptedMedia,
   uploadPrekeys,
   type IncomingRawEnvelope,
 } from './relayClient';
+import type { MediaSignal } from './mediaTransferEngine';
 import { formatFullHandle } from '../utils/inviteLink';
 
 export type ConnectionPhase = 'connecting' | 'connected' | 'reconnecting' | 'offline';
@@ -66,6 +66,7 @@ export interface SyncEngineCallbacks {
       { kind: 'call_offer' | 'call_answer' | 'call_ice' | 'call_end' }
     >
   ) => void;
+  onMediaSignal: (senderContact: ContactRecord, signal: MediaSignal) => void;
 }
 
 export class FederatedSyncEngine {
@@ -194,10 +195,6 @@ export class FederatedSyncEngine {
     }
   }
 
-  /* ------------------------------------------------------------------------ */
-  /*  Single Persistent Hibernating WebSocket to Home Relay                   */
-  /* ------------------------------------------------------------------------ */
-
   private connectWebSocket(): void {
     if (this.stopped) return;
     if (!navigator.onLine) {
@@ -257,21 +254,15 @@ export class FederatedSyncEngine {
       }
     };
 
-    socket.onerror = () => {
-      // onclose will handle reconnect
-    };
+    socket.onerror = () => {};
 
     socket.onclose = () => {
-      if (this.ws === socket) {
-        this.ws = null;
-      }
+      if (this.ws === socket) this.ws = null;
       if (this.pingTimer !== null) {
         window.clearInterval(this.pingTimer);
         this.pingTimer = null;
       }
-      if (!this.stopped) {
-        this.scheduleReconnect();
-      }
+      if (!this.stopped) this.scheduleReconnect();
     };
   }
 
@@ -302,7 +293,7 @@ export class FederatedSyncEngine {
         void this.replenishOneTimePrekeys();
       }
     } catch {
-      // Transient offline / wake error; WS or next poll will retry
+      // Transient offline / wake error
     }
   }
 
@@ -324,10 +315,6 @@ export class FederatedSyncEngine {
     }
   }
 
-  /* ------------------------------------------------------------------------ */
-  /*  Inbound Blind Envelope Unsealing & ACK Pipeline                         */
-  /* ------------------------------------------------------------------------ */
-
   private enqueueInbound(raw: IncomingRawEnvelope): void {
     if (this.processedEnvelopeIds.has(raw.id)) return;
     this.processedEnvelopeIds.add(raw.id);
@@ -338,9 +325,7 @@ export class FederatedSyncEngine {
 
     this.inboundQueue = this.inboundQueue
       .then(() => this.processSingleInbound(raw))
-      .catch(() => {
-        // Keep queue moving even if one corrupt envelope fails
-      });
+      .catch(() => {});
   }
 
   private async ackEnvelope(id: string): Promise<void> {
@@ -386,14 +371,11 @@ export class FederatedSyncEngine {
       });
 
       await saveRatchetSession(session);
-      if (consumedOtpkId) {
-        await deleteOneTimePrekey(consumedOtpkId);
-      }
-      // ACK immediately after durable local session + decryption commit so relay deletes ciphertext
+      if (consumedOtpkId) await deleteOneTimePrekey(consumedOtpkId);
       await this.ackEnvelope(raw.id);
 
-      // Ensure contact exists (or update devices / detect identity key change)
       let contact = await getContact(inner.senderUserId);
+      const isExistingContact = Boolean(contact);
       const myPubKeys = {
         ed25519PublicKey: this.identity.ed25519PublicKey,
         mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
@@ -410,6 +392,7 @@ export class FederatedSyncEngine {
           userPublicKeys: inner.senderUserPublicKeys,
           safetyNumber,
           verified: false,
+          deliveryToken: inner.senderDeliveryToken,
           devices: [
             {
               mailboxId: inner.senderMailboxId,
@@ -445,32 +428,41 @@ export class FederatedSyncEngine {
           safetyNumber,
           verified: keyChanged ? false : contact.verified,
           keyChangedWarning: keyChanged ? true : contact.keyChangedWarning,
+          deliveryToken: inner.senderDeliveryToken || contact.deliveryToken,
           devices: nextDevices.slice(0, 8),
         };
       }
 
       const content = inner.content;
 
-      if (content.kind === 'chat' || content.kind === 'media') {
+      if (content.kind === 'chat' || content.kind === 'media_offer') {
         const isActive = this.activePeerUserId === contact.userId;
+        const mediaMeta: MediaAttachmentMeta | undefined =
+          content.kind === 'media_offer'
+            ? {
+                ...content.media,
+                transferState: 'available',
+              }
+            : undefined;
+
         const msg: MessageRecord = {
           id: content.messageId,
           peerUserId: contact.userId,
           senderUserId: contact.userId,
           direction: 'incoming',
-          kind: content.kind === 'media' ? 'media' : 'text',
+          kind: content.kind === 'media_offer' ? 'media' : 'text',
           text:
-            content.kind === 'media'
+            content.kind === 'media_offer'
               ? content.caption || content.media.fileName
               : content.text,
-          media: content.kind === 'media' ? content.media : undefined,
+          media: mediaMeta,
           status: isActive ? 'read' : 'delivered',
           timestamp: content.timestamp || Date.now(),
         };
         await saveMessage(msg);
 
         contact.lastMessagePreview =
-          content.kind === 'media' ? `Attachment: ${content.media.fileName}` : content.text;
+          content.kind === 'media_offer' ? `File: ${content.media.fileName}` : content.text;
         contact.lastMessageAt = msg.timestamp;
         contact.unreadCount = isActive ? 0 : (contact.unreadCount || 0) + 1;
         await saveContact(contact);
@@ -478,7 +470,6 @@ export class FederatedSyncEngine {
         this.callbacks.onMessageReceived(msg, contact);
         this.callbacks.onContactsChanged();
 
-        // Send encrypted delivery (or immediate read) receipt back asynchronously
         void this.queueEnvelope(
           contact,
           {
@@ -504,22 +495,29 @@ export class FederatedSyncEngine {
         content.kind === 'call_ice' ||
         content.kind === 'call_end'
       ) {
+        // Strict contacts-only gate: never ring for unknown senders
+        if (!isExistingContact && content.kind === 'call_offer') {
+          return;
+        }
         await saveContact(contact);
-        // Drop stale call offers older than 45 seconds
         if (content.kind === 'call_offer' && Date.now() - content.timestamp > 45_000) {
           return;
         }
         this.callbacks.onCallSignal(contact, content);
+      } else if (
+        content.kind === 'media_request' ||
+        content.kind === 'media_webrtc_offer' ||
+        content.kind === 'media_webrtc_answer' ||
+        content.kind === 'media_webrtc_ice' ||
+        content.kind === 'media_ack'
+      ) {
+        await saveContact(contact);
+        this.callbacks.onMediaSignal(contact, content);
       }
     } catch {
-      // Undecryptable / corrupted / expired envelope — ACK so mailbox isn't stuck in a loop
       await this.ackEnvelope(raw.id);
     }
   }
-
-  /* ------------------------------------------------------------------------ */
-  /*  Outbound Asynchronous PQXDH + Federated Inbox Delivery + Offline Queue  */
-  /* ------------------------------------------------------------------------ */
 
   public async sendTextMessage(contact: ContactRecord, text: string): Promise<MessageRecord> {
     const trimmed = text.trim();
@@ -547,10 +545,57 @@ export class FederatedSyncEngine {
 
     await this.queueEnvelope(
       updatedContact,
+      { kind: 'chat', messageId, text: trimmed, timestamp: now },
+      'normal',
+      messageId
+    );
+    return msg;
+  }
+
+  /**
+   * Sender-Hosted Media Offer:
+   * Full encrypted bytes stay on sender's own device (0 bytes on Worker!).
+   * Only tiny metadata + optional image thumbnail (< 8 KB) goes through the blind dropbox.
+   */
+  public async sendMediaOfferMessage(
+    contact: ContactRecord,
+    prepared: Omit<MediaAttachmentMeta, 'transferState'>,
+    caption?: string
+  ): Promise<MessageRecord> {
+    const messageId = `med_${Date.now()}_${toHex(randomBytes(6))}`;
+    const now = Date.now();
+
+    const msg: MessageRecord = {
+      id: messageId,
+      peerUserId: contact.userId,
+      senderUserId: this.identity.userId,
+      direction: 'outgoing',
+      kind: 'media',
+      text: caption?.trim() || prepared.fileName,
+      media: {
+        ...prepared,
+        transferState: 'hosted_on_sender',
+      },
+      status: 'queued',
+      timestamp: now,
+    };
+
+    await saveMessage(msg);
+    const updatedContact: ContactRecord = {
+      ...contact,
+      lastMessagePreview: `File: ${prepared.fileName}`,
+      lastMessageAt: now,
+    };
+    await saveContact(updatedContact);
+    this.callbacks.onContactsChanged();
+
+    await this.queueEnvelope(
+      updatedContact,
       {
-        kind: 'chat',
+        kind: 'media_offer',
         messageId,
-        text: trimmed,
+        caption: caption?.trim() || undefined,
+        media: prepared,
         timestamp: now,
       },
       'normal',
@@ -559,88 +604,13 @@ export class FederatedSyncEngine {
     return msg;
   }
 
-  public async sendEncryptedMediaMessage(
-    contact: ContactRecord,
-    file: File,
-    caption?: string
-  ): Promise<MessageRecord> {
-    const messageId = `med_${Date.now()}_${toHex(randomBytes(6))}`;
-    const now = Date.now();
-
-    // Ensure we know at least one active recipient mailbox on their Home Relay
-    let targetMailboxId = contact.devices[0]?.mailboxId;
-    if (!targetMailboxId) {
-      const bundle = await fetchUserBundle(contact.homeRelayUrl, contact.handle);
-      targetMailboxId = bundle.devices[0]?.mailboxId;
-      if (!targetMailboxId) {
-        throw new Error('Recipient has no registered device mailbox on their relay.');
-      }
+  public async sendMediaSignal(contact: ContactRecord, signal: MediaSignal): Promise<void> {
+    if (signal.kind === 'media_request' || signal.kind === 'media_ack') {
+      // Queue durable requests/acks so if sender is offline, they fulfill as soon as they wake!
+      await this.queueEnvelope(contact, signal, 'normal');
+    } else {
+      await this.deliverContentToContact(contact, signal, 'normal');
     }
-
-    const uploaded = await uploadEncryptedMedia({
-      targetRelayUrl: contact.homeRelayUrl,
-      targetMailboxId,
-      file,
-    });
-
-    const localDataUrl = file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined;
-    const mediaMeta: MediaAttachmentMeta = {
-      blobId: uploaded.blobId,
-      relayUrl: contact.homeRelayUrl,
-      mailboxId: targetMailboxId,
-      fileName: file.name,
-      mimeType: file.type || 'application/octet-stream',
-      size: file.size,
-      keyB64: uploaded.keyB64,
-      nonceB64: uploaded.nonceB64,
-      localDataUrl,
-    };
-
-    const msg: MessageRecord = {
-      id: messageId,
-      peerUserId: contact.userId,
-      senderUserId: this.identity.userId,
-      direction: 'outgoing',
-      kind: 'media',
-      text: caption?.trim() || file.name,
-      media: mediaMeta,
-      status: 'queued',
-      timestamp: now,
-    };
-
-    await saveMessage(msg);
-    const updatedContact: ContactRecord = {
-      ...contact,
-      lastMessagePreview: `Attachment: ${file.name}`,
-      lastMessageAt: now,
-    };
-    await saveContact(updatedContact);
-    this.callbacks.onContactsChanged();
-
-    const wireMedia: Omit<MediaAttachmentMeta, 'localDataUrl'> = {
-      blobId: mediaMeta.blobId,
-      relayUrl: mediaMeta.relayUrl,
-      mailboxId: mediaMeta.mailboxId,
-      fileName: mediaMeta.fileName,
-      mimeType: mediaMeta.mimeType,
-      size: mediaMeta.size,
-      keyB64: mediaMeta.keyB64,
-      nonceB64: mediaMeta.nonceB64,
-    };
-
-    await this.queueEnvelope(
-      updatedContact,
-      {
-        kind: 'media',
-        messageId,
-        caption: caption?.trim() || undefined,
-        media: wireMedia,
-        timestamp: now,
-      },
-      'normal',
-      messageId
-    );
-    return msg;
   }
 
   public async sendReadReceipt(contact: ContactRecord, messageIds: string[]): Promise<void> {
@@ -744,9 +714,13 @@ export class FederatedSyncEngine {
     let targetContact = contact;
     let bundleCache: RemoteUserBundle | null = null;
 
-    // Fetch bundle if we don't know recipient devices yet
     if (!targetContact.devices || targetContact.devices.length === 0) {
-      bundleCache = await fetchUserBundle(targetContact.homeRelayUrl, targetContact.handle);
+      bundleCache = await fetchUserBundleViaHomeRelay({
+        homeRelayUrl: this.identity.homeRelayUrl,
+        targetRelayUrl: targetContact.homeRelayUrl,
+        handleOrUserId: targetContact.handle,
+        accessKey: targetContact.deliveryToken,
+      });
       targetContact = await this.updateContactFromBundle(targetContact, bundleCache);
     }
 
@@ -755,13 +729,23 @@ export class FederatedSyncEngine {
 
     for (const devRef of devicesToTry) {
       try {
-        await this.encryptAndDeliverToDevice(targetContact, devRef.mailboxId, content, priority, bundleCache);
+        await this.encryptAndForwardToDevice(
+          targetContact,
+          devRef.mailboxId,
+          content,
+          priority,
+          bundleCache
+        );
         deliveredAtLeastOne = true;
       } catch (err) {
         const msg = err instanceof Error ? err.message : '';
-        // If mailbox disappeared (e.g. user reinstalled app), refresh bundle once and retry
         if (msg.includes('mailbox_not_found') || msg.includes('404')) {
-          bundleCache = await fetchUserBundle(targetContact.homeRelayUrl, targetContact.handle);
+          bundleCache = await fetchUserBundleViaHomeRelay({
+            homeRelayUrl: this.identity.homeRelayUrl,
+            targetRelayUrl: targetContact.homeRelayUrl,
+            handleOrUserId: targetContact.handle,
+            accessKey: targetContact.deliveryToken,
+          });
           targetContact = await this.updateContactFromBundle(targetContact, bundleCache);
           for (const freshDev of bundleCache.devices) {
             const { envelope, session } = await sealPqxdhInitEnvelope({
@@ -771,9 +755,12 @@ export class FederatedSyncEngine {
               recipientBundle: freshDev,
               content,
             });
-            await deliverBlindEnvelope({
+            await forwardEnvelopeViaHomeRelay({
+              homeRelayUrl: this.identity.homeRelayUrl,
+              localDevice: this.localDevice,
               targetRelayUrl: targetContact.homeRelayUrl,
               targetMailboxId: freshDev.mailboxId,
+              deliveryToken: targetContact.deliveryToken,
               envelope,
               priority,
               envelopeId: `env_${Date.now()}_${toHex(randomBytes(6))}`,
@@ -787,11 +774,11 @@ export class FederatedSyncEngine {
     }
 
     if (!deliveredAtLeastOne) {
-      throw new Error('Could not deliver encrypted envelope to any recipient device.');
+      throw new Error('Could not forward encrypted envelope to recipient device.');
     }
   }
 
-  private async encryptAndDeliverToDevice(
+  private async encryptAndForwardToDevice(
     contact: ContactRecord,
     targetMailboxId: string,
     content: DecryptedEnvelopeContent,
@@ -808,9 +795,12 @@ export class FederatedSyncEngine {
         session: existingSession,
         content,
       });
-      await deliverBlindEnvelope({
+      await forwardEnvelopeViaHomeRelay({
+        homeRelayUrl: this.identity.homeRelayUrl,
+        localDevice: this.localDevice,
         targetRelayUrl: contact.homeRelayUrl,
         targetMailboxId,
+        deliveryToken: contact.deliveryToken,
         envelope,
         priority,
         envelopeId,
@@ -819,13 +809,18 @@ export class FederatedSyncEngine {
       return;
     }
 
-    // No session yet — perform asynchronous PQXDH initiation using recipient's signed prekey bundle
     const bundle =
-      prefetchedBundle ?? (await fetchUserBundle(contact.homeRelayUrl, contact.handle));
+      prefetchedBundle ??
+      (await fetchUserBundleViaHomeRelay({
+        homeRelayUrl: this.identity.homeRelayUrl,
+        targetRelayUrl: contact.homeRelayUrl,
+        handleOrUserId: contact.handle,
+        accessKey: contact.deliveryToken,
+      }));
     const devBundle =
       bundle.devices.find((d) => d.mailboxId === targetMailboxId) ?? bundle.devices[0];
     if (!devBundle) {
-      throw new Error('Recipient has no published post-quantum prekey bundle.');
+      throw new Error('Recipient has no registered device bundle.');
     }
 
     const { envelope, session } = await sealPqxdhInitEnvelope({
@@ -836,9 +831,12 @@ export class FederatedSyncEngine {
       content,
     });
 
-    await deliverBlindEnvelope({
+    await forwardEnvelopeViaHomeRelay({
+      homeRelayUrl: this.identity.homeRelayUrl,
+      localDevice: this.localDevice,
       targetRelayUrl: contact.homeRelayUrl,
       targetMailboxId: devBundle.mailboxId,
+      deliveryToken: contact.deliveryToken,
       envelope,
       priority,
       envelopeId,

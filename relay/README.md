@@ -1,47 +1,22 @@
-# MeshVault v2 — Federated Blind Relay (Cloudflare Workers)
+# MeshVault v2.1 — Zero-Setup Federated Blind Relay
 
-Run your own sovereign **Public Hub**, **Family Relay**, **College / Student Group Node**, or **Enterprise Relay** in under 2 minutes on Cloudflare Workers (free tier supports SQLite Durable Objects & Hibernating WebSockets).
-
-## 1. Deploy the Relay
+Deploy your own **Public**, **Family**, **College**, or **Organization** relay in **one command** on Cloudflare Workers (Free tier supported):
 
 ```bash
 cd relay
 npx wrangler deploy
 ```
 
-## 2. Enable Locked-Phone Web Push Notifications (Recommended)
+That's it! On first boot, the Worker automatically generates its own private VAPID push keys inside isolated SQLite Durable Object storage—no manual secrets or scripts needed. Large media files stay on the sender's device and stream directly on demand, so the 5 GB free tier handles millions of encrypted messages.
 
-Generate a VAPID P-256 keypair once and upload it as Worker secrets:
+## Optional Add-Ons
 
-```bash
-node relay/generate-vapid.mjs
-cd relay
-npx wrangler secret put VAPID_PUBLIC_KEY
-npx wrangler secret put VAPID_PRIVATE_KEY
-npx wrangler secret put VAPID_SUBJECT
-```
-
-## 3. Enable CGNAT-Proof Calls Everywhere (TURN-over-TLS)
-
-### Option A — Cloudflare Realtime TURN (Recommended)
-1. In Cloudflare Dashboard → **Calls → TURN Keys**, create a TURN key.
-2. Add the two secrets to your Worker:
-
-```bash
-npx wrangler secret put CF_TURN_TOKEN_ID
-npx wrangler secret put CF_TURN_API_TOKEN
-```
-
-### Option B — Self-Hosted `coturn`
-```bash
-npx wrangler secret put COTURN_URLS     # e.g. turns:turn.yourdomain.com:443?transport=tcp
-npx wrangler secret put COTURN_SECRET   # shared HMAC-SHA1 static-auth-secret
-```
-
-## 4. Private Family / College / Enterprise Mode (Optional)
-
-Lock account registration on your relay behind an invite code so only your group can register handles on your domain (members can still communicate with friends on other federated relays):
-
-```bash
-npx wrangler secret put RELAY_INVITE_CODE
-```
+- **Private Invite-Only Mode** (for families, schools, or teams):
+  ```bash
+  npx wrangler secret put RELAY_INVITE_CODE
+  ```
+- **CGNAT-Proof Calls Everywhere** (Cloudflare Realtime TURN):
+  ```bash
+  npx wrangler secret put CF_TURN_TOKEN_ID
+  npx wrangler secret put CF_TURN_API_TOKEN
+  ```

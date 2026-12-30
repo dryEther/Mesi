@@ -8,14 +8,7 @@ import type {
   SignedPrekeyPublic,
   UserIdentitySecrets,
 } from '../types/protocol';
-import {
-  decryptRawAesGcm,
-  encryptRawAesGcm,
-  fromBase64,
-  randomBytes,
-  signEd25519Message,
-  toBase64,
-} from '../crypto/pqIdentity';
+import { sha256Hex, signEd25519Message } from '../crypto/pqIdentity';
 import { normalizeRelayUrl } from '../utils/inviteLink';
 
 async function fetchWithTimeout(
@@ -44,39 +37,39 @@ export async function fetchRelayCapabilities(relayUrl: string): Promise<RelayCap
   try {
     const resp = await fetchWithTimeout(`${origin}/v1/info`, { method: 'GET' }, 8000);
     const latencyMs = Math.round(performance.now() - start);
-    if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status}`);
-    }
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
-    // Handle v1 legacy relay gracefully if user hasn't deployed v2 worker yet
+
     if (data.service === 'meshvault-blind-relay') {
       return {
         url: origin,
         service: data.service,
         version: '1.0.0-legacy',
-        name: 'Legacy v1 Relay (Upgrade Required)',
+        name: 'Legacy v1 Relay',
         mode: 'open',
         pushEnabled: false,
         vapidPublicKey: null,
         turnEnabled: false,
+        federatedForwarding: false,
         maxEnvelopeBytes: 262_144,
-        maxMediaBytes: 4 * 1024 * 1024,
         shards: 1,
         reachable: true,
         latencyMs,
       };
     }
+
     return {
       url: origin,
       service: data.service || 'meshvault-federated-relay',
-      version: data.version || '2.0.0',
+      version: data.version || '2.1.0',
       name: data.name || 'MeshVault Federated Relay',
       mode: data.mode === 'invite-only' ? 'invite-only' : 'open',
       pushEnabled: Boolean(data.pushEnabled),
       vapidPublicKey: data.vapidPublicKey || null,
       turnEnabled: Boolean(data.turnEnabled),
+      federatedForwarding: Boolean(data.federatedForwarding),
+      privateByDefault: Boolean(data.privateByDefault),
       maxEnvelopeBytes: Number(data.maxEnvelopeBytes || 262_144),
-      maxMediaBytes: Number(data.maxMediaBytes || 4 * 1024 * 1024),
       shards: Number(data.shards || 64),
       reachable: true,
       latencyMs,
@@ -91,8 +84,8 @@ export async function fetchRelayCapabilities(relayUrl: string): Promise<RelayCap
       pushEnabled: false,
       vapidPublicKey: null,
       turnEnabled: false,
+      federatedForwarding: false,
       maxEnvelopeBytes: 262_144,
-      maxMediaBytes: 4 * 1024 * 1024,
       shards: 0,
       reachable: false,
     };
@@ -108,10 +101,7 @@ export async function checkHandleAvailable(
     `${origin}/v1/handle/check?handle=${encodeURIComponent(handle.trim().toLowerCase())}`
   );
   const data = await resp.json().catch(() => ({}));
-  return {
-    available: Boolean(data.available),
-    reason: data.reason,
-  };
+  return { available: Boolean(data.available), reason: data.reason };
 }
 
 export async function registerAccountAndDevice(params: {
@@ -120,12 +110,14 @@ export async function registerAccountAndDevice(params: {
   signedPrekey: SignedPrekeyPublic;
   oneTimePrekeys: OneTimePrekeyPublic[];
   inviteCode?: string;
+  discoverable?: boolean;
 }): Promise<void> {
-  const { identity, device, signedPrekey, oneTimePrekeys, inviteCode } = params;
+  const { identity, device, signedPrekey, oneTimePrekeys, inviteCode, discoverable = false } = params;
   const origin = safeOrigin(identity.homeRelayUrl);
   const ts = Date.now();
   const rootPayload = `meshvault-register-v2:${identity.handle}:${identity.userId}:${device.mailboxId}:${ts}`;
   const rootSignature = signEd25519Message(rootPayload, identity.ed25519SecretKey);
+  const accessKeyHash = identity.accessKey ? await sha256Hex(identity.accessKey) : '';
 
   const resp = await fetchWithTimeout(`${origin}/v1/register`, {
     method: 'POST',
@@ -135,6 +127,8 @@ export async function registerAccountAndDevice(params: {
       userId: identity.userId,
       displayName: identity.displayName,
       mailboxId: device.mailboxId,
+      discoverable,
+      accessKeyHash,
       ts,
       rootSignature,
       inviteCode: inviteCode?.trim() || undefined,
@@ -161,13 +155,49 @@ export async function registerAccountAndDevice(params: {
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({ error: `http_${resp.status}` }));
     if (err.error === 'handle_taken') {
-      throw new Error(`Handle @${identity.handle} is already claimed on this relay.`);
+      throw new Error(`Username @${identity.handle} is already taken.`);
     }
     if (err.error === 'invite_code_required') {
-      throw new Error('This private relay requires a valid invite code to register.');
+      throw new Error('This private server requires an invite code.');
     }
-    throw new Error(`Relay registration failed (${err.error || resp.status}).`);
+    if (err.error === 'rate_limited') {
+      throw new Error('Too many attempts. Please wait a minute and try again.');
+    }
+    throw new Error(`Account setup failed (${err.error || resp.status}).`);
   }
+}
+
+export async function updateRelayPrivacySettings(params: {
+  identity: UserIdentitySecrets;
+  discoverable: boolean;
+}): Promise<boolean> {
+  const { identity, discoverable } = params;
+  const origin = safeOrigin(identity.homeRelayUrl);
+  const ts = Date.now();
+  const flag = discoverable ? 1 : 0;
+  const sig = signEd25519Message(
+    `meshvault-privacy-v2:${identity.userId}:${flag}:${ts}`,
+    identity.ed25519SecretKey
+  );
+  const accessKeyHash = identity.accessKey ? await sha256Hex(identity.accessKey) : '';
+
+  const resp = await fetchWithTimeout(`${origin}/v1/privacy`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      userId: identity.userId,
+      discoverable,
+      accessKeyHash,
+      ts,
+      sig,
+    }),
+  });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({}));
+    throw new Error(err.error || `Could not update privacy setting (${resp.status})`);
+  }
+  const data = await resp.json();
+  return Boolean(data.discoverable);
 }
 
 export async function uploadPrekeys(params: {
@@ -198,52 +228,97 @@ export async function uploadPrekeys(params: {
   return Number(data.remainingOneTimePrekeys ?? 0);
 }
 
-export async function fetchUserBundle(
-  relayUrl: string,
-  handleOrUserId: string
-): Promise<RemoteUserBundle> {
-  const origin = safeOrigin(relayUrl);
-  const resp = await fetchWithTimeout(
-    `${origin}/v1/bundle/${encodeURIComponent(handleOrUserId.trim().toLowerCase().replace(/^@/, ''))}`
-  );
+/**
+ * Single-Worker Client Model:
+ * Fetches a contact's signed public key bundle strictly through the user's OWN Home Worker.
+ * If the contact lives on another federated Worker, our Home Worker fetches it server-to-server
+ * (hiding our IP address while our device still verifies all Ed25519 + ML-DSA-65 signatures locally!).
+ */
+export async function fetchUserBundleViaHomeRelay(params: {
+  homeRelayUrl: string;
+  targetRelayUrl: string;
+  handleOrUserId: string;
+  accessKey?: string;
+}): Promise<RemoteUserBundle> {
+  const homeOrigin = safeOrigin(params.homeRelayUrl);
+  const targetOrigin = safeOrigin(params.targetRelayUrl);
+  const q = params.handleOrUserId.trim().toLowerCase().replace(/^@/, '');
+
+  const url =
+    homeOrigin === targetOrigin
+      ? `${homeOrigin}/v1/bundle/${encodeURIComponent(q)}`
+      : `${homeOrigin}/v1/federation/bundle?relay=${encodeURIComponent(targetOrigin)}&q=${encodeURIComponent(q)}`;
+
+  const headers: Record<string, string> = {};
+  if (params.accessKey) headers['x-mv-access-key'] = params.accessKey;
+
+  const resp = await fetchWithTimeout(url, { method: 'GET', headers });
   if (resp.status === 404) {
-    throw new Error(`User "${handleOrUserId}" was not found on ${new URL(origin).host}.`);
+    throw new Error(
+      `Could not find @${q}. Username search is private by default — ask them for their QR code or invite link.`
+    );
+  }
+  if (resp.status === 429) {
+    throw new Error('Too many lookups. Please wait a moment and try again.');
   }
   if (!resp.ok) {
-    throw new Error(`Could not fetch key bundle (${resp.status}).`);
+    throw new Error(`Lookup failed (${resp.status}).`);
   }
   const data = await resp.json();
   return {
     handle: data.handle,
     userId: data.userId,
     displayName: data.displayName || data.handle,
-    homeRelayUrl: origin,
+    homeRelayUrl: targetOrigin,
     userPublicKeys: data.userPublicKeys,
     devices: Array.isArray(data.devices) ? data.devices : [],
   };
 }
 
-export async function deliverBlindEnvelope(params: {
+/**
+ * Worker-to-Worker Federated Outbox Forwarding:
+ * Hands the opaque Sealed Sender envelope strictly to the user's OWN Home Worker.
+ * Our Home Worker delivers locally (same Worker) or forwards server-to-server to the
+ * recipient's Worker B (with durable SQLite retry queue if Worker B is momentarily offline!).
+ */
+export async function forwardEnvelopeViaHomeRelay(params: {
+  homeRelayUrl: string;
+  localDevice: LocalDeviceSecrets;
   targetRelayUrl: string;
   targetMailboxId: string;
+  deliveryToken?: string;
   envelope: SealedSenderEnvelope;
   priority: 'normal' | 'call';
   envelopeId: string;
-}): Promise<{ id: string; deliveredLive: boolean; pushed: boolean }> {
-  const origin = safeOrigin(params.targetRelayUrl);
+}): Promise<{ id: string; deliveredLive?: boolean; pushed?: boolean; queuedForFederation?: boolean }> {
+  const homeOrigin = safeOrigin(params.homeRelayUrl);
+  const targetOrigin = safeOrigin(params.targetRelayUrl);
+  const ts = Date.now();
+  const sig = signEd25519Message(
+    `meshvault-fwd-v2:${params.localDevice.mailboxId}:${params.targetMailboxId}:${params.envelopeId}:${ts}`,
+    params.localDevice.ed25519SecretKey
+  );
+
   const resp = await fetchWithTimeout(
-    `${origin}/v1/inbox/${encodeURIComponent(params.targetMailboxId)}/deliver`,
+    `${homeOrigin}/v1/outbox/forward`,
     {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
+        senderMailboxId: params.localDevice.mailboxId,
+        targetRelayUrl: targetOrigin,
+        targetMailboxId: params.targetMailboxId,
+        deliveryToken: params.deliveryToken || '',
         envelopeId: params.envelopeId,
         priority: params.priority,
         payload: JSON.stringify(params.envelope),
+        ts,
+        sig,
       }),
     },
-    10_000
+    12_000
   );
+
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({}));
     throw new Error(err.error || `Delivery failed (${resp.status})`);
@@ -270,10 +345,7 @@ export async function pollMailbox(
   );
   const resp = await fetchWithTimeout(`${origin}/v1/inbox/${device.mailboxId}/poll`, {
     method: 'GET',
-    headers: {
-      'x-mv-ts': String(ts),
-      'x-mv-sig': sig,
-    },
+    headers: { 'x-mv-ts': String(ts), 'x-mv-sig': sig },
   });
   if (!resp.ok) throw new Error(`Mailbox poll failed (${resp.status})`);
   return resp.json();
@@ -339,71 +411,8 @@ export async function unregisterPushSubscriptionOnRelay(
   await fetchWithTimeout(`${origin}/v1/push/unsubscribe`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      mailboxId: device.mailboxId,
-      ts,
-      sig,
-    }),
+    body: JSON.stringify({ mailboxId: device.mailboxId, ts, sig }),
   });
-}
-
-/**
- * Encrypts a file locally with a fresh 256-bit AES-GCM key and uploads opaque ciphertext
- * to the recipient's blind media dropbox.
- */
-export async function uploadEncryptedMedia(params: {
-  targetRelayUrl: string;
-  targetMailboxId: string;
-  file: File;
-}): Promise<{ blobId: string; keyB64: string; nonceB64: string }> {
-  const origin = safeOrigin(params.targetRelayUrl);
-  const rawBytes = new Uint8Array(await params.file.arrayBuffer());
-  const fileKey = randomBytes(32);
-  const encrypted = await encryptRawAesGcm(fileKey, rawBytes);
-  const cipherBytes = fromBase64(encrypted.ciphertext);
-
-  const resp = await fetchWithTimeout(
-    `${origin}/v1/media/${encodeURIComponent(params.targetMailboxId)}/upload`,
-    {
-      method: 'POST',
-      headers: { 'content-type': 'application/octet-stream' },
-      body: cipherBytes,
-    },
-    30_000
-  );
-  if (!resp.ok) {
-    throw new Error(`Encrypted media upload failed (${resp.status})`);
-  }
-  const data = await resp.json();
-  return {
-    blobId: data.blobId,
-    keyB64: toBase64(fileKey),
-    nonceB64: encrypted.nonce,
-  };
-}
-
-export async function downloadAndDecryptMedia(params: {
-  relayUrl: string;
-  mailboxId: string;
-  blobId: string;
-  keyB64: string;
-  nonceB64: string;
-  mimeType: string;
-}): Promise<string> {
-  const origin = safeOrigin(params.relayUrl);
-  const resp = await fetchWithTimeout(
-    `${origin}/v1/media/${encodeURIComponent(params.mailboxId)}/${encodeURIComponent(params.blobId)}`,
-    { method: 'GET' },
-    30_000
-  );
-  if (!resp.ok) throw new Error(`Media download failed (${resp.status})`);
-  const cipherBytes = new Uint8Array(await resp.arrayBuffer());
-  const plainBytes = await decryptRawAesGcm(fromBase64(params.keyB64), {
-    nonce: params.nonceB64,
-    ciphertext: toBase64(cipherBytes),
-  });
-  const blob = new Blob([plainBytes], { type: params.mimeType || 'application/octet-stream' });
-  return URL.createObjectURL(blob);
 }
 
 export async function uploadEncryptedVaultBackup(
@@ -445,10 +454,7 @@ export async function downloadEncryptedVaultBackup(
     `${origin}/v1/vault/backup/${encodeURIComponent(identity.userId)}`,
     {
       method: 'GET',
-      headers: {
-        'x-mv-ts': String(ts),
-        'x-mv-sig': sig,
-      },
+      headers: { 'x-mv-ts': String(ts), 'x-mv-sig': sig },
     }
   );
   if (resp.status === 404) return null;
@@ -477,15 +483,9 @@ export async function fetchTurnCredentials(
     const resp = await fetchWithTimeout(`${origin}/v1/turn-credentials`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        mailboxId: device.mailboxId,
-        ts,
-        sig,
-      }),
+      body: JSON.stringify({ mailboxId: device.mailboxId, ts, sig }),
     });
-    if (resp.ok) {
-      return await resp.json();
-    }
+    if (resp.ok) return await resp.json();
   } catch {
     // Graceful STUN fallback
   }

@@ -127,6 +127,7 @@ export function decodeInviteLink(raw: string): InvitePayloadV2 | null {
         userId: parsed.userId,
         displayName: parsed.displayName || parsed.handle,
         pkHash: parsed.pkHash,
+        ak: typeof parsed.ak === 'string' && parsed.ak.length >= 16 ? parsed.ak.slice(0, 64) : undefined,
       };
     }
     return null;

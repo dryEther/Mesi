@@ -6,7 +6,7 @@ export interface UserPublicKeyBundle {
 export interface UserIdentitySecrets {
   userId: string; // 32-char hex SHA-256 prefix of (Ed25519 || ML-DSA-65)
   handle: string; // normalized local handle (e.g. "alice")
-  homeRelayUrl: string; // normalized https:// origin (e.g. "https://mesi-relay.example.workers.dev")
+  homeRelayUrl: string; // normalized https:// origin
   displayName: string;
   seedPhrase: string; // 12 or 24-word BIP-39 mnemonic
   ed25519PublicKey: string;
@@ -14,12 +14,13 @@ export interface UserIdentitySecrets {
   mlDsa65PublicKey: string;
   mlDsa65SecretKey: string;
   vaultBackupKeyB64: string; // 32-byte AES-256-GCM key derived from seedPhrase
+  accessKey: string; // 32-char hex per-user cryptographic delivery & discovery key (derived from seedPhrase)
   createdAt: number;
 }
 
 export interface DevicePublicKeyBundle {
   deviceId: string;
-  mailboxId: string; // 32-char hex blind dropbox identifier
+  mailboxId: string;
   userId: string;
   label: string;
   os: string;
@@ -51,7 +52,7 @@ export interface SignedPrekeyPublic {
   x25519PublicKey: string;
   mlKem768PublicKey: string;
   createdAt: number;
-  ed25519Signature: string; // signed by device Ed25519 key
+  ed25519Signature: string;
 }
 
 export interface SignedPrekeySecrets extends SignedPrekeyPublic {
@@ -88,8 +89,8 @@ export interface RemoteUserBundle {
 }
 
 export interface EncryptedBlobPayload {
-  nonce: string; // Base64 12 bytes
-  ciphertext: string; // Base64
+  nonce: string;
+  ciphertext: string;
 }
 
 export interface RatchetSessionState {
@@ -105,20 +106,30 @@ export interface RatchetSessionState {
   remoteDhPublicKey: string;
   remoteKemPublicKey: string;
   pqStepsSinceRekey: number;
-  skippedKeys: Record<string, string>; // "dhPub:msgNum" -> base64 messageKey
+  skippedKeys: Record<string, string>;
   updatedAt: number;
 }
 
+export type MediaTransferState =
+  | 'hosted_on_sender'
+  | 'available'
+  | 'requested'
+  | 'transferring'
+  | 'downloaded'
+  | 'failed';
+
+/**
+ * Sender-Hosted On-Demand Media Metadata (0 bytes stored on Cloudflare Workers!).
+ * Full encrypted bytes live on the sender's device and stream P2P/TURN when requested.
+ */
 export interface MediaAttachmentMeta {
-  blobId: string;
-  relayUrl: string;
-  mailboxId: string;
+  fileId: string;
   fileName: string;
   mimeType: string;
   size: number;
-  keyB64: string;
-  nonceB64: string;
-  localDataUrl?: string;
+  sha256: string;
+  thumbDataUrl?: string; // Tiny preview thumbnail for images (< 8 KB)
+  transferState: MediaTransferState;
 }
 
 export type DecryptedEnvelopeContent =
@@ -129,10 +140,44 @@ export type DecryptedEnvelopeContent =
       timestamp: number;
     }
   | {
-      kind: 'media';
+      kind: 'media_offer';
       messageId: string;
       caption?: string;
-      media: Omit<MediaAttachmentMeta, 'localDataUrl'>;
+      media: Omit<MediaAttachmentMeta, 'transferState'>;
+      timestamp: number;
+    }
+  | {
+      kind: 'media_request';
+      transferId: string;
+      fileId: string;
+      messageId: string;
+      timestamp: number;
+    }
+  | {
+      kind: 'media_webrtc_offer';
+      transferId: string;
+      fileId: string;
+      messageId: string;
+      sdp: string;
+      transferKeyB64: string; // Ephemeral 256-bit AES-GCM chunk key
+      timestamp: number;
+    }
+  | {
+      kind: 'media_webrtc_answer';
+      transferId: string;
+      sdp: string;
+      timestamp: number;
+    }
+  | {
+      kind: 'media_webrtc_ice';
+      transferId: string;
+      candidate: RTCIceCandidateInit;
+      timestamp: number;
+    }
+  | {
+      kind: 'media_ack';
+      fileId: string;
+      messageId: string;
       timestamp: number;
     }
   | {
@@ -151,7 +196,7 @@ export type DecryptedEnvelopeContent =
       callId: string;
       mode: 'audio' | 'video';
       sdp: string;
-      mediaKeyB64: string; // 256-bit PQ-derived frame encryption key
+      mediaKeyB64: string;
       timestamp: number;
     }
   | {
@@ -173,27 +218,20 @@ export type DecryptedEnvelopeContent =
       timestamp: number;
     };
 
-/**
- * Sealed Sender Envelope transported through any Federated Blind Relay.
- * The relay only sees `recipientMailboxId` in the URL and opaque ciphertext here.
- */
 export interface SealedSenderEnvelope {
   v: 2;
   mode: 'pqxdh_init' | 'ratchet';
-  // Present in pqxdh_init:
   ephX25519Pub?: string;
   spkId?: string;
-  spkKemCt?: string; // ML-KEM-768 ciphertext against recipient signed prekey
+  spkKemCt?: string;
   otpkId?: string;
-  otpkKemCt?: string; // Optional ML-KEM-768 ciphertext against popped one-time prekey
-  // Present in ratchet:
-  senderMailboxTag?: string; // 16-byte blind lookup hint (SHA-256(peerMailboxId || rootKey) or senderMailboxId encrypted inside sealed header)
+  otpkKemCt?: string;
+  senderMailboxTag?: string;
   dhPub?: string;
   msgNum?: number;
-  pqRekeyCt?: string; // Periodic ML-KEM-768 post-compromise ratchet ciphertext
-  // Always present:
+  pqRekeyCt?: string;
   nonce: string;
-  ciphertext: string; // Encrypts SealedInnerPayload (includes sender identity + cert + DecryptedEnvelopeContent)
+  ciphertext: string;
 }
 
 export interface SealedInnerPayload {
@@ -204,7 +242,8 @@ export interface SealedInnerPayload {
   senderUserPublicKeys: UserPublicKeyBundle;
   senderDeviceCert: DevicePublicKeyBundle;
   senderMailboxId: string;
-  signature: string; // Ed25519 device signature over canonical content JSON
+  senderDeliveryToken?: string; // Exchanged inside PQ-encrypted envelope so replies bypass public lookup
+  signature: string;
   content: DecryptedEnvelopeContent;
 }
 
@@ -218,12 +257,13 @@ export interface ContactRecord {
   userId: string;
   handle: string;
   homeRelayUrl: string;
-  fullHandle: string; // @handle@host
+  fullHandle: string;
   displayName: string;
   userPublicKeys: UserPublicKeyBundle;
   safetyNumber: string;
   verified: boolean;
   keyChangedWarning?: boolean;
+  deliveryToken?: string; // Recipient's cryptographic access key (from QR/invite or verified reply)
   devices: ContactDeviceRef[];
   unreadCount: number;
   lastMessagePreview?: string;
@@ -285,8 +325,9 @@ export interface RelayCapabilities {
   pushEnabled: boolean;
   vapidPublicKey: string | null;
   turnEnabled: boolean;
+  federatedForwarding: boolean;
+  privateByDefault?: boolean;
   maxEnvelopeBytes: number;
-  maxMediaBytes: number;
   shards: number;
   reachable: boolean;
   latencyMs?: number;
@@ -303,6 +344,7 @@ export interface VaultBackupSnapshot {
     homeRelayUrl: string;
     displayName: string;
     userPublicKeys: UserPublicKeyBundle;
+    deliveryToken?: string;
     verified: boolean;
   }>;
   updatedAt: number;
@@ -314,5 +356,6 @@ export interface InvitePayloadV2 {
   relayUrl: string;
   userId: string;
   displayName: string;
-  pkHash: string; // 256-bit SHA-256 commitment over Ed25519 || ML-DSA-65 for out-of-band verification
+  pkHash: string;
+  ak?: string; // Cryptographic access key so private-by-default users can be added via QR/link
 }

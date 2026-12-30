@@ -230,6 +230,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
                 userPublicKeys: c.userPublicKeys,
                 safetyNumber,
                 verified: c.verified,
+                deliveryToken: c.deliveryToken,
                 devices: [],
                 unreadCount: 0,
                 createdAt: Date.now(),

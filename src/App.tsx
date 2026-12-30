@@ -33,12 +33,16 @@ import {
   saveAppSettings,
   saveCallLog,
   saveContact,
+  saveIdentity,
   wipeEntireVault,
   type LocalAppSettings,
 } from './storage/db';
-import { fetchRelayCapabilities } from './network/relayClient';
+import { deriveRootMaterialFromPhrase } from './crypto/seedPhrase';
+import { toHex } from './crypto/pqIdentity';
+import { fetchRelayCapabilities, updateRelayPrivacySettings } from './network/relayClient';
 import { FederatedSyncEngine, type ConnectionPhase } from './network/syncEngine';
 import { FederatedCallEngine, type ActiveCallState } from './network/callEngine';
+import { SenderHostedMediaEngine } from './network/mediaTransferEngine';
 import { hasDevBypass, usePWAInstall } from './hooks/usePWAInstall';
 import { usePWAUpdate } from './hooks/usePWAUpdate';
 import {
@@ -99,10 +103,12 @@ export function App() {
   );
   const [safetyContact, setSafetyContact] = useState<ContactRecord | null>(null);
   const [activeCall, setActiveCall] = useState<ActiveCallState | null>(null);
+  const [mediaProgress, setMediaProgress] = useState<Record<string, number>>({});
   const [toastError, setToastError] = useState<string | null>(null);
 
   const syncEngineRef = useRef<FederatedSyncEngine | null>(null);
   const callEngineRef = useRef<FederatedCallEngine | null>(null);
+  const mediaEngineRef = useRef<SenderHostedMediaEngine | null>(null);
   const activePeerRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -123,9 +129,29 @@ export function App() {
           listCallLogs(),
         ]);
         if (!active) return;
-        setIdentity(savedId);
+        let resolvedId = savedId;
+        if (resolvedId && !resolvedId.accessKey && resolvedId.seedPhrase) {
+          try {
+            const mat = await deriveRootMaterialFromPhrase(resolvedId.seedPhrase);
+            resolvedId = {
+              ...resolvedId,
+              accessKey: toHex(mat.accessKeyBytes.slice(0, 16)),
+            };
+            await saveIdentity(resolvedId);
+            void updateRelayPrivacySettings({
+              identity: resolvedId,
+              discoverable: Boolean(savedSettings.allowUsernameSearch),
+            }).catch(() => {});
+          } catch {
+            // Keep existing identity if seed derivation unavailable
+          }
+        }
+        setIdentity(resolvedId);
         setLocalDevice(savedDev);
-        setSettings(savedSettings);
+        setSettings({
+          ...DEFAULT_APP_SETTINGS,
+          ...savedSettings,
+        });
         setContacts(savedContacts);
         setCallLogs(savedCalls);
       } finally {
@@ -185,6 +211,9 @@ export function App() {
       onCallSignal: (sender, signal) => {
         void callEngineRef.current?.handleIncomingSignal(sender, signal);
       },
+      onMediaSignal: (sender, signal) => {
+        void mediaEngineRef.current?.handleSignal(sender, signal);
+      },
     });
 
     const callEngine = new FederatedCallEngine({
@@ -210,17 +239,34 @@ export function App() {
       },
     });
 
+    const mediaEngine = new SenderHostedMediaEngine({
+      homeRelayUrl: identity.homeRelayUrl,
+      localDevice,
+      syncEngine,
+      onProgress: (messageId, pct) => {
+        setMediaProgress((prev) => ({ ...prev, [messageId]: pct }));
+      },
+      onMediaUpdated: (peerUserId) => {
+        if (activePeerRef.current === peerUserId) {
+          void reloadActiveMessages(peerUserId);
+        }
+      },
+    });
+
     syncEngine.setReadReceiptsEnabled(settings.readReceipts);
     syncEngine.setActivePeer(activePeerRef.current);
 
     syncEngineRef.current = syncEngine;
     callEngineRef.current = callEngine;
+    mediaEngineRef.current = mediaEngine;
     syncEngine.start();
 
     return () => {
+      mediaEngine.stopAll();
       syncEngine.stop();
       syncEngineRef.current = null;
       callEngineRef.current = null;
+      mediaEngineRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [identity?.userId, localDevice?.mailboxId]);
@@ -276,9 +322,20 @@ export function App() {
   };
 
   const handleSendFile = async (file: File) => {
-    if (!activeContact || !syncEngineRef.current) return;
-    await syncEngineRef.current.sendEncryptedMediaMessage(activeContact, file);
+    if (!activeContact || !syncEngineRef.current || !mediaEngineRef.current) return;
+    const prepared = await mediaEngineRef.current.prepareOutgoingFile(file);
+    await syncEngineRef.current.sendMediaOfferMessage(activeContact, prepared);
     await reloadActiveMessages(activeContact.userId);
+  };
+
+  const handleRequestMedia = async (msg: MessageRecord) => {
+    if (!activeContact || !mediaEngineRef.current || !msg.media) return;
+    try {
+      setToastError(null);
+      await mediaEngineRef.current.requestMediaFromSender(activeContact, msg.id, msg.media.fileId);
+    } catch (err) {
+      setToastError(err instanceof Error ? err.message : 'Unable to request file.');
+    }
   };
 
   const handleStartCall = async (contact: ContactRecord, mode: 'audio' | 'video') => {
@@ -308,6 +365,7 @@ export function App() {
   };
 
   const handleWipeVault = async () => {
+    mediaEngineRef.current?.stopAll();
     syncEngineRef.current?.stop();
     await wipeEntireVault();
     setIdentity(null);
@@ -724,9 +782,11 @@ export function App() {
             contact={activeContact}
             messages={activeMessages}
             isTyping={Boolean(typingPeers[activeContact.userId])}
+            mediaProgress={mediaProgress}
             onBack={() => setActivePeerId(null)}
             onSendText={handleSendText}
             onSendFile={handleSendFile}
+            onRequestMedia={handleRequestMedia}
             onStartCall={(mode) => void handleStartCall(activeContact, mode)}
             onInspectSafety={() => setSafetyContact(activeContact)}
           />

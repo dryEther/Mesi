@@ -52,6 +52,7 @@ export interface DerivedRootMaterial {
   ed25519Seed: Uint8Array<ArrayBuffer>;
   mlDsa65Seed: Uint8Array<ArrayBuffer>;
   vaultBackupKey: Uint8Array<ArrayBuffer>;
+  accessKeyBytes: Uint8Array<ArrayBuffer>;
 }
 
 /**
@@ -59,6 +60,7 @@ export interface DerivedRootMaterial {
  *  - Classical Ed25519 root identity
  *  - Post-Quantum FIPS 204 ML-DSA-65 root identity
  *  - AES-256-GCM encrypted cloud vault backup key
+ *  - Zero-knowledge per-user delivery/discovery access key
  */
 export async function deriveRootMaterialFromPhrase(
   phrase: string
@@ -68,10 +70,11 @@ export async function deriveRootMaterialFromPhrase(
     throw new Error('Invalid 12 or 24-word recovery phrase.');
   }
   const masterSeed = await mnemonicToSeed(normalized, 'meshvault-v2');
-  const [ed25519Seed, mlDsa65Seed, vaultBackupKey] = await Promise.all([
+  const [ed25519Seed, mlDsa65Seed, vaultBackupKey, accessKeyBytes] = await Promise.all([
     hkdfDerive32(masterSeed, 'meshvault-v2/root/ed25519'),
     hkdfDerive32(masterSeed, 'meshvault-v2/root/mldsa65'),
     hkdfDerive32(masterSeed, 'meshvault-v2/vault-backup/aes256gcm'),
+    hkdfDerive32(masterSeed, 'meshvault-v2/mailbox-access-key'),
   ]);
-  return { ed25519Seed, mlDsa65Seed, vaultBackupKey };
+  return { ed25519Seed, mlDsa65Seed, vaultBackupKey, accessKeyBytes };
 }

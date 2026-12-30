@@ -93,6 +93,7 @@ function buildInnerPayload(
     },
     senderDeviceCert: localDevice.cert,
     senderMailboxId: localDevice.mailboxId,
+    senderDeliveryToken: identity.accessKey,
     signature,
     content,
   };

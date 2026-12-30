@@ -24,7 +24,7 @@ import {
   computeUserPublicKeyHash,
   verifyDeviceCertificate,
 } from '../crypto/pqIdentity';
-import { fetchUserBundle } from '../network/relayClient';
+import { fetchUserBundleViaHomeRelay } from '../network/relayClient';
 import {
   decodeInviteLink,
   encodeInviteLink,
@@ -45,7 +45,7 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
   onAddContact,
   onClose,
 }) => {
-  const [tab, setTab] = useState<'find' | 'qr'>('find');
+  const [tab, setTab] = useState<'qr' | 'find'>(initialInvite ? 'find' : 'qr');
   const [query, setQuery] = useState('');
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -53,6 +53,7 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
     bundle: RemoteUserBundle;
     safetyNumber: string;
     verifiedOutOfBand: boolean;
+    deliveryToken?: string;
   } | null>(null);
 
   const [myQrDataUrl, setMyQrDataUrl] = useState<string>('');
@@ -80,6 +81,7 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
         userId: identity.userId,
         displayName: identity.displayName,
         pkHash,
+        ak: identity.accessKey,
       });
       const dataUrl = await QRCode.toDataURL(link, {
         width: 220,
@@ -123,7 +125,12 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
       if (invite.userId === identity.userId) {
         throw new Error('That is your own invite link.');
       }
-      const bundle = await fetchUserBundle(invite.relayUrl, invite.handle);
+      const bundle = await fetchUserBundleViaHomeRelay({
+        homeRelayUrl: identity.homeRelayUrl,
+        targetRelayUrl: invite.relayUrl,
+        handleOrUserId: invite.handle,
+        accessKey: invite.ak,
+      });
       const fetchedHash = await computeUserPublicKeyHash(bundle.userPublicKeys);
       if (fetchedHash !== invite.pkHash) {
         throw new Error('This invite link could not be verified. Ask your friend for a fresh link.');
@@ -144,7 +151,12 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
         },
         bundle.userPublicKeys
       );
-      setFoundBundle({ bundle, safetyNumber, verifiedOutOfBand: true });
+      setFoundBundle({
+        bundle,
+        safetyNumber,
+        verifiedOutOfBand: true,
+        deliveryToken: invite.ak,
+      });
       setTab('find');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not find this person.');
@@ -184,7 +196,11 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
 
     setSearching(true);
     try {
-      const bundle = await fetchUserBundle(parsed.relayUrl, parsed.handle);
+      const bundle = await fetchUserBundleViaHomeRelay({
+        homeRelayUrl: identity.homeRelayUrl,
+        targetRelayUrl: parsed.relayUrl,
+        handleOrUserId: parsed.handle,
+      });
       if (bundle.userId === identity.userId) {
         throw new Error('That is your own username.');
       }
@@ -240,7 +256,7 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
     if (!foundBundle) return;
     setAdding(true);
     try {
-      const { bundle, safetyNumber, verifiedOutOfBand } = foundBundle;
+      const { bundle, safetyNumber, verifiedOutOfBand, deliveryToken } = foundBundle;
       const contact: ContactRecord = {
         userId: bundle.userId,
         handle: bundle.handle,
@@ -250,6 +266,7 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
         userPublicKeys: bundle.userPublicKeys,
         safetyNumber,
         verified: verifiedOutOfBand,
+        deliveryToken,
         devices: bundle.devices.map((d) => ({
           mailboxId: d.mailboxId,
           deviceId: d.device.deviceId,
@@ -288,6 +305,18 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
         <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#090B0E] border border-[#232A35]">
           <button
             type="button"
+            onClick={() => setTab('qr')}
+            className={`min-h-[44px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+              tab === 'qr'
+                ? 'bg-[#171C24] text-[#F3F5F8]'
+                : 'text-[#8C96A6] hover:text-[#F3F5F8]'
+            }`}
+          >
+            <QrCode className="w-4 h-4" />
+            <span>QR & Invite Link</span>
+          </button>
+          <button
+            type="button"
             onClick={() => {
               void stopScanner();
               setTab('find');
@@ -299,19 +328,7 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
             }`}
           >
             <Search className="w-4 h-4" />
-            <span>Find Person</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('qr')}
-            className={`min-h-[44px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-              tab === 'qr'
-                ? 'bg-[#171C24] text-[#F3F5F8]'
-                : 'text-[#8C96A6] hover:text-[#F3F5F8]'
-            }`}
-          >
-            <QrCode className="w-4 h-4" />
-            <span>My QR & Scan</span>
+            <span>Paste Link / Search</span>
           </button>
         </div>
 
@@ -327,7 +344,7 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
                   spellCheck={false}
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="@username or paste invite link"
+                  placeholder="Paste invite link or @username"
                   className="flex-1 min-h-[48px] px-3.5 rounded-xl bg-[#090B0E] border border-[#232A35] focus:border-[#E2A43B] outline-none text-sm"
                 />
                 <button
@@ -339,7 +356,7 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
                 </button>
               </div>
               <p className="text-xs text-[#8C96A6]">
-                To reach someone on a private server, include their server (e.g. <span className="font-mono">@alex@college-relay.workers.dev</span>).
+                Accounts are private by default to block spam. Paste a friend&apos;s invite link, or search by <span className="font-mono">@username</span> if they enabled Username Search.
               </p>
             </form>
 

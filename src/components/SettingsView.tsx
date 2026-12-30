@@ -21,7 +21,10 @@ import type {
 } from '../types/protocol';
 import type { LocalAppSettings } from '../storage/db';
 import { encryptVaultBackupSnapshot } from '../storage/db';
-import { uploadEncryptedVaultBackup } from '../network/relayClient';
+import {
+  updateRelayPrivacySettings,
+  uploadEncryptedVaultBackup,
+} from '../network/relayClient';
 import { disableWebPushForDevice, enableWebPushForDevice } from '../network/pushManager';
 import { splitRecoveryWords } from '../crypto/seedPhrase';
 import { formatFullHandle, getRelayHost } from '../utils/inviteLink';
@@ -39,20 +42,15 @@ interface SettingsViewProps {
   onWipeVault: () => Promise<void>;
 }
 
-const SELF_HOST_SNIPPET = `# Deploy your own Family / College / Enterprise Relay
+const SELF_HOST_SNIPPET = `# Deploy your own Family / College / Team Relay (push keys auto-generate!)
 cd relay && npx wrangler deploy
 
-# Enable locked-phone push notifications
-node generate-vapid.mjs
-npx wrangler secret put VAPID_PUBLIC_KEY
-npx wrangler secret put VAPID_PRIVATE_KEY
-
-# Optional: Cloudflare Realtime TURN for calls behind CGNAT
-npx wrangler secret put CF_TURN_TOKEN_ID
-npx wrangler secret put CF_TURN_API_TOKEN
-
 # Optional: Private invite-only group mode
-npx wrangler secret put RELAY_INVITE_CODE`;
+npx wrangler secret put RELAY_INVITE_CODE
+
+# Optional: Cloudflare Realtime TURN for calls behind strict CGNAT
+npx wrangler secret put CF_TURN_TOKEN_ID
+npx wrangler secret put CF_TURN_API_TOKEN`;
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   identity,
@@ -71,6 +69,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [pushBusy, setPushBusy] = useState(false);
   const [pushNote, setPushNote] = useState<string | null>(null);
+  const [privacyBusy, setPrivacyBusy] = useState(false);
+  const [privacyNote, setPrivacyNote] = useState<string | null>(null);
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupNote, setBackupNote] = useState<string | null>(null);
   const [confirmWipe, setConfirmWipe] = useState(false);
@@ -107,6 +107,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
     } finally {
       setPushBusy(false);
+    }
+  };
+
+  const toggleUsernameSearch = async () => {
+    setPrivacyBusy(true);
+    setPrivacyNote(null);
+    const nextValue = !settings.allowUsernameSearch;
+    try {
+      await updateRelayPrivacySettings({ identity, discoverable: nextValue });
+      await onUpdateSettings({ ...settings, allowUsernameSearch: nextValue });
+      setPrivacyNote(
+        nextValue
+          ? 'People can now find you by username. Calls still require contact approval.'
+          : 'Private mode active — only people with your QR code or invite link can add you.'
+      );
+    } catch (err) {
+      setPrivacyNote(
+        err instanceof Error ? err.message : 'Could not update setting. Redeploy relay to v2.2.'
+      );
+    } finally {
+      setPrivacyBusy(false);
     }
   };
 
@@ -180,6 +201,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               }`}
             >
               {pushBusy ? '...' : settings.pushEnabled ? 'On' : 'Turn On'}
+            </button>
+          </div>
+
+          <div className="p-5 flex items-center justify-between gap-4">
+            <div className="space-y-0.5">
+              <div className="text-sm font-semibold">Allow Username Search</div>
+              <p className="text-xs text-[#8C96A6]">
+                Off by default so strangers can&apos;t look up or spam you. Share your QR code or invite link instead.
+              </p>
+              {privacyNote && <p className="text-xs text-[#E2A43B] pt-1">{privacyNote}</p>}
+            </div>
+            <button
+              type="button"
+              onClick={() => void toggleUsernameSearch()}
+              disabled={privacyBusy}
+              className={`min-h-[44px] px-4 rounded-xl text-xs font-semibold shrink-0 border transition-colors cursor-pointer ${
+                settings.allowUsernameSearch
+                  ? 'bg-[#171C24] border-[#E2A43B]/50 text-[#E2A43B]'
+                  : 'bg-[#090B0E] border-[#232A35] text-[#8C96A6]'
+              }`}
+            >
+              {privacyBusy ? '...' : settings.allowUsernameSearch ? 'On' : 'Off'}
             </button>
           </div>
 
@@ -316,7 +359,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="p-3 rounded-xl bg-[#090B0E] border border-[#232A35]">
                   <div className="text-[#8C96A6]">Push Service</div>
                   <div className="font-medium text-[#F3F5F8] mt-0.5">
-                    {relayCaps?.pushEnabled ? 'Active' : 'Needs VAPID secret'}
+                    {relayCaps?.pushEnabled ? 'Auto-active' : 'Offline'}
                   </div>
                 </div>
                 <div className="p-3 rounded-xl bg-[#090B0E] border border-[#232A35]">

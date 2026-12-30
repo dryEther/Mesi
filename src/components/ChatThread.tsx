@@ -15,15 +15,17 @@ import {
   Video,
 } from 'lucide-react';
 import type { ContactRecord, MessageRecord } from '../types/protocol';
-import { downloadAndDecryptMedia } from '../network/relayClient';
+import { loadLocalMediaBlob } from '../storage/db';
 
 interface ChatThreadProps {
   contact: ContactRecord;
   messages: MessageRecord[];
   isTyping: boolean;
+  mediaProgress: Record<string, number>;
   onBack: () => void;
   onSendText: (text: string) => Promise<void>;
   onSendFile: (file: File) => Promise<void>;
+  onRequestMedia: (msg: MessageRecord) => Promise<void>;
   onStartCall: (mode: 'audio' | 'video') => void;
   onInspectSafety: () => void;
 }
@@ -42,18 +44,19 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   contact,
   messages,
   isTyping,
+  mediaProgress,
   onBack,
   onSendText,
   onSendFile,
+  onRequestMedia,
   onStartCall,
   onInspectSafety,
 }) => {
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
-  const [uploading, setUploading] = useState(false);
+  const [preparingFile, setPreparingFile] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
-  const [decryptedUrls, setDecryptedUrls] = useState<Record<string, string>>({});
-  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [localMediaUrls, setLocalMediaUrls] = useState<Record<string, string>>({});
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -61,6 +64,39 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, contact.userId]);
+
+  // Load any locally-stored encrypted image previews (sender's own sent images or already-downloaded received images)
+  useEffect(() => {
+    let active = true;
+    const needed = messages.filter(
+      (m) =>
+        m.kind === 'media' &&
+        m.media &&
+        (m.direction === 'outgoing' || m.media.transferState === 'downloaded') &&
+        !localMediaUrls[m.media.fileId]
+    );
+    if (needed.length === 0) return;
+
+    void (async () => {
+      const additions: Record<string, string> = {};
+      for (const m of needed) {
+        if (!m.media) continue;
+        const blob = await loadLocalMediaBlob(m.media.fileId);
+        if (blob) {
+          additions[m.media.fileId] = URL.createObjectURL(
+            new Blob([blob.bytes], { type: blob.mimeType })
+          );
+        }
+      }
+      if (active && Object.keys(additions).length > 0) {
+        setLocalMediaUrls((prev) => ({ ...prev, ...additions }));
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [messages, localMediaUrls]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -79,44 +115,33 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if (file.size > 4 * 1024 * 1024) {
-      setUploadError('Files up to 4 MB are supported.');
+    if (file.size > 50 * 1024 * 1024) {
+      setUploadError('Files up to 50 MB are supported.');
       return;
     }
     setUploadError(null);
-    setUploading(true);
+    setPreparingFile(true);
     try {
       await onSendFile(file);
     } catch (err) {
-      setUploadError(err instanceof Error ? err.message : 'Could not send file.');
+      setUploadError(err instanceof Error ? err.message : 'Could not prepare file.');
     } finally {
-      setUploading(false);
+      setPreparingFile(false);
     }
   };
 
-  const handleDecryptAttachment = async (msg: MessageRecord) => {
+  const handleMediaAction = async (msg: MessageRecord) => {
     if (!msg.media) return;
-    setDownloadingId(msg.id);
-    try {
-      const url = await downloadAndDecryptMedia({
-        relayUrl: msg.media.relayUrl,
-        mailboxId: msg.media.mailboxId,
-        blobId: msg.media.blobId,
-        keyB64: msg.media.keyB64,
-        nonceB64: msg.media.nonceB64,
-        mimeType: msg.media.mimeType,
-      });
-      setDecryptedUrls((prev) => ({ ...prev, [msg.id]: url }));
-      if (!msg.media.mimeType.startsWith('image/')) {
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = msg.media.fileName;
-        a.click();
-      }
-    } catch {
-      setUploadError('This file is no longer available.');
-    } finally {
-      setDownloadingId(null);
+    const localUrl = localMediaUrls[msg.media.fileId];
+    if (localUrl) {
+      const a = document.createElement('a');
+      a.href = localUrl;
+      a.download = msg.media.fileName;
+      a.click();
+      return;
+    }
+    if (msg.direction === 'incoming') {
+      await onRequestMedia(msg);
     }
   };
 
@@ -198,7 +223,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
         {messages.map((msg) => {
           const isMe = msg.direction === 'outgoing';
-          const mediaUrl = msg.media?.localDataUrl || decryptedUrls[msg.id];
+          const media = msg.media;
+          const localUrl = media ? localMediaUrls[media.fileId] : undefined;
+          const pct = mediaProgress[msg.id];
+          const isImage = Boolean(media?.mimeType.startsWith('image/'));
 
           return (
             <div key={msg.id} className={`flex ${isMe ? 'justify-end' : 'justify-start'}`}>
@@ -209,38 +237,76 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     : 'bg-[#171C24] border border-[#232A35] text-[#F3F5F8] rounded-bl-md'
                 }`}
               >
-                {msg.kind === 'media' && msg.media && (
+                {msg.kind === 'media' && media && (
                   <div className="space-y-2">
-                    {mediaUrl && msg.media.mimeType.startsWith('image/') ? (
+                    {isImage && localUrl ? (
                       <img
-                        src={mediaUrl}
-                        alt={msg.media.fileName}
+                        src={localUrl}
+                        alt={media.fileName}
                         className="max-h-64 rounded-xl object-cover border border-[#232A35]"
                       />
+                    ) : isImage && media.thumbDataUrl ? (
+                      <div className="relative rounded-xl overflow-hidden border border-[#232A35]">
+                        <img
+                          src={media.thumbDataUrl}
+                          alt={media.fileName}
+                          className="w-56 h-40 object-cover blur-[2px] opacity-80"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleMediaAction(msg)}
+                          className="absolute inset-0 bg-black/45 flex flex-col items-center justify-center gap-1.5 text-xs font-semibold text-[#F3F5F8] cursor-pointer"
+                        >
+                          <Download className="w-5 h-5 text-[#E2A43B]" />
+                          <span>
+                            {media.transferState === 'transferring'
+                              ? `Downloading ${pct ?? 0}%`
+                              : media.transferState === 'requested'
+                                ? 'Waiting for sender...'
+                                : `Download (${formatBytes(media.size)})`}
+                          </span>
+                        </button>
+                      </div>
                     ) : (
                       <button
                         type="button"
-                        onClick={() => void handleDecryptAttachment(msg)}
-                        disabled={downloadingId === msg.id}
-                        className="w-full min-h-[48px] px-3 py-2 rounded-xl bg-[#090B0E]/70 border border-[#232A35] hover:border-[#E2A43B]/50 flex items-center gap-3 text-left transition-colors cursor-pointer"
+                        onClick={() => void handleMediaAction(msg)}
+                        className="w-full min-h-[52px] px-3 py-2 rounded-xl bg-[#090B0E]/70 border border-[#232A35] hover:border-[#E2A43B]/50 flex items-center gap-3 text-left transition-colors cursor-pointer"
                       >
                         <FileText className="w-5 h-5 text-[#E2A43B] shrink-0" />
                         <div className="min-w-0 flex-1">
-                          <div className="text-xs font-medium truncate">{msg.media.fileName}</div>
+                          <div className="text-xs font-medium truncate">{media.fileName}</div>
                           <div className="text-[11px] text-[#8C96A6]">
-                            {downloadingId === msg.id
-                              ? 'Opening...'
-                              : `${formatBytes(msg.media.size)} · Tap to download`}
+                            {isMe
+                              ? media.transferState === 'downloaded'
+                                ? `${formatBytes(media.size)} · Received`
+                                : `${formatBytes(media.size)} · Ready on your device`
+                              : media.transferState === 'downloaded'
+                                ? `${formatBytes(media.size)} · Tap to save`
+                                : media.transferState === 'transferring'
+                                  ? `Receiving directly (${pct ?? 0}%)...`
+                                  : media.transferState === 'requested'
+                                    ? 'Waiting for sender to come online...'
+                                    : `${formatBytes(media.size)} · Tap to download`}
                           </div>
                         </div>
                         <Download className="w-4 h-4 text-[#8C96A6] shrink-0" />
                       </button>
                     )}
+
+                    {media.transferState === 'transferring' && typeof pct === 'number' && (
+                      <div className="w-full h-1.5 rounded-full bg-[#090B0E] overflow-hidden">
+                        <div
+                          className="h-full bg-[#E2A43B] transition-all duration-150"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    )}
                   </div>
                 )}
 
                 {(msg.kind === 'text' ||
-                  (msg.kind === 'media' && msg.text !== msg.media?.fileName)) && (
+                  (msg.kind === 'media' && msg.text !== media?.fileName)) && (
                   <div className="text-[15px] leading-relaxed whitespace-pre-wrap break-words">
                     {msg.text}
                   </div>
@@ -293,7 +359,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         <button
           type="button"
           onClick={() => fileInputRef.current?.click()}
-          disabled={uploading}
+          disabled={preparingFile}
           className="min-h-[48px] min-w-[44px] rounded-xl hover:bg-[#171C24] flex items-center justify-center text-[#8C96A6] hover:text-[#F3F5F8] transition-colors cursor-pointer disabled:opacity-50"
           aria-label="Send file"
         >
@@ -304,7 +370,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           type="text"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
-          placeholder={uploading ? 'Sending file...' : 'Message'}
+          placeholder={preparingFile ? 'Encrypting file...' : 'Message'}
           className="flex-1 min-h-[48px] px-4 rounded-2xl bg-[#090B0E] border border-[#232A35] focus:border-[#E2A43B] outline-none text-[15px] text-[#F3F5F8] placeholder:text-[#5B6575]"
         />
 
