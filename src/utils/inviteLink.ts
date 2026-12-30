@@ -1,6 +1,6 @@
 import type { InvitePayloadV2 } from '../types/protocol';
 
-export const DEFAULT_PUBLIC_RELAY_URL = 'https://mesi-relay.ritabanguha.workers.dev';
+export const DEFAULT_PUBLIC_RELAY_URL = 'https://mesi-relay.meghdude-host.workers.dev';
 
 export const HANDLE_REGEX = /^[a-z0-9][a-z0-9._-]{1,28}[a-z0-9]$/;
 

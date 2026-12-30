@@ -24,6 +24,8 @@ import type { FederatedSyncEngine } from './syncEngine';
 
 const CHUNK_SIZE = 48 * 1024; // 48 KB encrypted chunks over WebRTC DataChannel
 const MAX_MEDIA_FILE_BYTES = 50 * 1024 * 1024; // 50 MB sender-hosted limit (0 bytes on Worker!)
+const MAX_RELAY_STREAM_BYTES = 10 * 1024 * 1024; // 10 MB automatic encrypted relay-stream fallback when UDP is blocked
+const P2P_FALLBACK_TIMEOUT_MS = 3_000;
 
 export type MediaSignal = Extract<
   DecryptedEnvelopeContent,
@@ -33,6 +35,7 @@ export type MediaSignal = Extract<
       | 'media_webrtc_offer'
       | 'media_webrtc_answer'
       | 'media_webrtc_ice'
+      | 'media_chunk'
       | 'media_ack';
   }
 >;
@@ -44,6 +47,19 @@ interface ActiveTransfer {
   peer: ContactRecord;
   pc: RTCPeerConnection;
   queuedIce: RTCIceCandidateInit[];
+  transferKey?: Uint8Array<ArrayBuffer>;
+  fallbackTimer?: number;
+  streamingStarted?: boolean;
+}
+
+interface RelayReceiveBuffer {
+  fileId: string;
+  messageId: string;
+  fileName: string;
+  mimeType: string;
+  totalChunks: number;
+  transferKey: Uint8Array<ArrayBuffer>;
+  chunks: Map<number, Uint8Array>;
 }
 
 /**
@@ -80,6 +96,8 @@ export class SenderHostedMediaEngine {
   private onMediaUpdated: (peerUserId: string, messageId: string) => void;
 
   private transfers = new Map<string, ActiveTransfer>();
+  private earlyIce = new Map<string, RTCIceCandidateInit[]>();
+  private relayBuffers = new Map<string, RelayReceiveBuffer>();
 
   constructor(params: {
     homeRelayUrl: string;
@@ -97,6 +115,7 @@ export class SenderHostedMediaEngine {
 
   public stopAll(): void {
     for (const t of this.transfers.values()) {
+      if (t.fallbackTimer) window.clearTimeout(t.fallbackTimer);
       try {
         t.pc.close();
       } catch {
@@ -104,6 +123,8 @@ export class SenderHostedMediaEngine {
       }
     }
     this.transfers.clear();
+    this.earlyIce.clear();
+    this.relayBuffers.clear();
   }
 
   /**
@@ -186,12 +207,21 @@ export class SenderHostedMediaEngine {
     }
     if (signal.kind === 'media_webrtc_ice') {
       const tx = this.transfers.get(signal.transferId);
-      if (!tx) return;
+      if (!tx) {
+        const list = this.earlyIce.get(signal.transferId) ?? [];
+        list.push(signal.candidate);
+        this.earlyIce.set(signal.transferId, list);
+        return;
+      }
       if (tx.pc.remoteDescription) {
         await tx.pc.addIceCandidate(signal.candidate).catch(() => {});
       } else {
         tx.queuedIce.push(signal.candidate);
       }
+      return;
+    }
+    if (signal.kind === 'media_chunk') {
+      await this.handleIncomingRelayChunk(sender, signal);
       return;
     }
     if (signal.kind === 'media_ack') {
@@ -219,6 +249,8 @@ export class SenderHostedMediaEngine {
       peer: receiver,
       pc,
       queuedIce: [],
+      transferKey,
+      streamingStarted: false,
     };
     this.transfers.set(req.transferId, tx);
 
@@ -240,6 +272,12 @@ export class SenderHostedMediaEngine {
     channel.bufferedAmountLowThreshold = 256 * 1024;
 
     channel.onopen = async () => {
+      if (tx.streamingStarted) return;
+      tx.streamingStarted = true;
+      if (tx.fallbackTimer) {
+        window.clearTimeout(tx.fallbackTimer);
+        tx.fallbackTimer = undefined;
+      }
       try {
         const total = blob.bytes.byteLength;
         const totalChunks = Math.max(1, Math.ceil(total / CHUNK_SIZE));
@@ -279,9 +317,46 @@ export class SenderHostedMediaEngine {
       }
     };
 
+    // Automatic fallback: if P2P DataChannel doesn't open within 3s (strict firewall / no TURN),
+    // stream AES-256-GCM encrypted chunks ephemerally through the PQ ratchet WebSocket (0 long-term storage!)
+    tx.fallbackTimer = window.setTimeout(() => {
+      if (tx.streamingStarted || channel.readyState === 'open') return;
+      if (blob.bytes.byteLength > MAX_RELAY_STREAM_BYTES) return;
+      tx.streamingStarted = true;
+      void (async () => {
+        try {
+          const total = blob.bytes.byteLength;
+          const totalChunks = Math.max(1, Math.ceil(total / CHUNK_SIZE));
+          for (let i = 0; i < totalChunks; i++) {
+            const slice = blob.bytes.subarray(i * CHUNK_SIZE, Math.min(total, (i + 1) * CHUNK_SIZE));
+            const enc = await encryptRawAesGcm(transferKey, slice);
+            await this.syncEngine.sendMediaSignal(receiver, {
+              kind: 'media_chunk',
+              transferId: req.transferId,
+              fileId: req.fileId,
+              messageId: req.messageId,
+              index: i,
+              totalChunks,
+              fileName: blob.fileName,
+              mimeType: blob.mimeType,
+              nonce: enc.nonce,
+              ciphertext: enc.ciphertext,
+              transferKeyB64: i === 0 ? transferKeyB64 : undefined,
+              timestamp: Date.now(),
+            });
+            this.onProgress(req.messageId, Math.round(((i + 1) / totalChunks) * 100));
+          }
+        } catch {
+          // Cleanly abort fallback stream on transient network drop; receiver can re-tap to retry
+        } finally {
+          this.cleanupTransfer(req.transferId);
+        }
+      })();
+    }, P2P_FALLBACK_TIMEOUT_MS);
+
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        this.cleanupTransfer(req.transferId);
+        if (tx.streamingStarted) this.cleanupTransfer(req.transferId);
       }
     };
 
@@ -307,13 +382,17 @@ export class SenderHostedMediaEngine {
     const pc = new RTCPeerConnection({ iceServers: turn.iceServers });
     const transferKey = fromBase64(offer.transferKeyB64);
 
+    const preQueuedIce = this.earlyIce.get(offer.transferId) ?? [];
+    this.earlyIce.delete(offer.transferId);
+
     const tx: ActiveTransfer = {
       transferId: offer.transferId,
       fileId: offer.fileId,
       messageId: offer.messageId,
       peer: sender,
       pc,
-      queuedIce: [],
+      queuedIce: preQueuedIce,
+      transferKey,
     };
     this.transfers.set(offer.transferId, tx);
 
@@ -428,14 +507,100 @@ export class SenderHostedMediaEngine {
     });
   }
 
+  private async handleIncomingRelayChunk(
+    sender: ContactRecord,
+    chunk: Extract<MediaSignal, { kind: 'media_chunk' }>
+  ): Promise<void> {
+    let buf = this.relayBuffers.get(chunk.transferId);
+    if (!buf) {
+      const tx = this.transfers.get(chunk.transferId);
+      const key =
+        tx?.transferKey ?? (chunk.transferKeyB64 ? fromBase64(chunk.transferKeyB64) : undefined);
+      if (!key) return;
+      buf = {
+        fileId: chunk.fileId,
+        messageId: chunk.messageId,
+        fileName: chunk.fileName,
+        mimeType: chunk.mimeType,
+        totalChunks: Math.max(1, chunk.totalChunks),
+        transferKey: key,
+        chunks: new Map<number, Uint8Array>(),
+      };
+      this.relayBuffers.set(chunk.transferId, buf);
+      await updateMessageMediaState(chunk.messageId, 'transferring');
+      this.onMediaUpdated(sender.userId, chunk.messageId);
+    }
+
+    try {
+      const plain = await decryptRawAesGcm(buf.transferKey, {
+        nonce: chunk.nonce,
+        ciphertext: chunk.ciphertext,
+      });
+      buf.chunks.set(chunk.index, plain);
+      this.onProgress(
+        chunk.messageId,
+        Math.min(99, Math.round((buf.chunks.size / buf.totalChunks) * 100))
+      );
+
+      if (buf.chunks.size >= buf.totalChunks) {
+        const ordered: Uint8Array[] = [];
+        for (let i = 0; i < buf.totalChunks; i++) {
+          const part = buf.chunks.get(i);
+          if (!part) return;
+          ordered.push(part);
+        }
+        const fullBytes = concatBytes(...ordered);
+        const msg = await getMessageById(chunk.messageId);
+        if (msg?.media?.sha256) {
+          const actualHash = await sha256Hex(fullBytes);
+          if (actualHash !== msg.media.sha256) {
+            await updateMessageMediaState(chunk.messageId, 'failed');
+            this.onMediaUpdated(sender.userId, chunk.messageId);
+            this.relayBuffers.delete(chunk.transferId);
+            this.cleanupTransfer(chunk.transferId);
+            return;
+          }
+        }
+        await saveLocalMediaBlob({
+          fileId: chunk.fileId,
+          fileName: buf.fileName,
+          mimeType: buf.mimeType,
+          bytes: fullBytes,
+        });
+        await updateMessageMediaState(chunk.messageId, 'downloaded');
+        this.onProgress(chunk.messageId, 100);
+        this.onMediaUpdated(sender.userId, chunk.messageId);
+
+        await this.syncEngine
+          .sendMediaSignal(sender, {
+            kind: 'media_ack',
+            fileId: chunk.fileId,
+            messageId: chunk.messageId,
+            timestamp: Date.now(),
+          })
+          .catch(() => {});
+
+        this.relayBuffers.delete(chunk.transferId);
+        this.cleanupTransfer(chunk.transferId);
+      }
+    } catch {
+      await updateMessageMediaState(chunk.messageId, 'failed');
+      this.onMediaUpdated(sender.userId, chunk.messageId);
+      this.relayBuffers.delete(chunk.transferId);
+      this.cleanupTransfer(chunk.transferId);
+    }
+  }
+
   private cleanupTransfer(transferId: string): void {
     const tx = this.transfers.get(transferId);
     if (!tx) return;
+    if (tx.fallbackTimer) window.clearTimeout(tx.fallbackTimer);
     try {
       tx.pc.close();
     } catch {
       // Ignore
     }
     this.transfers.delete(transferId);
+    this.earlyIce.delete(transferId);
   }
 }

@@ -175,6 +175,20 @@ export type DecryptedEnvelopeContent =
       timestamp: number;
     }
   | {
+      kind: 'media_chunk';
+      transferId: string;
+      fileId: string;
+      messageId: string;
+      index: number;
+      totalChunks: number;
+      fileName: string;
+      mimeType: string;
+      nonce: string;
+      ciphertext: string;
+      transferKeyB64?: string;
+      timestamp: number;
+    }
+  | {
       kind: 'media_ack';
       fileId: string;
       messageId: string;

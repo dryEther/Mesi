@@ -440,7 +440,7 @@ export default {
     const selfOrigin = url.origin;
 
     // 1. Relay capability discovery (auto-bootstraps VAPID on first request!)
-    if (request.method === 'GET' && (path === '/' || path === '/v1/info')) {
+    if (request.method === 'GET' && (path === '/' || path === '/v1/info' || path === '/info')) {
       let vapidPublicKey = env.VAPID_PUBLIC_KEY || null;
       if (!vapidPublicKey) {
         const vResp = await getDirectoryStub(env).fetch(

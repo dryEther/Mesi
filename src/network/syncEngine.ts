@@ -85,8 +85,38 @@ export class FederatedSyncEngine {
 
   private processedEnvelopeIds = new Set<string>();
   private inboundQueue: Promise<void> = Promise.resolve();
+  private ratchetLocks = new Map<string, Promise<void>>();
+  private sendQueues = new Map<string, Promise<void>>();
   private activePeerUserId: string | null = null;
   private readReceiptsEnabled = true;
+
+  private withMapLock<T>(
+    map: Map<string, Promise<void>>,
+    key: string,
+    task: () => Promise<T>
+  ): Promise<T> {
+    const prev = map.get(key) ?? Promise.resolve();
+    const run = prev.catch(() => {}).then(task);
+    const tail = run.then(
+      () => {},
+      () => {}
+    );
+    map.set(key, tail);
+    void tail.finally(() => {
+      if (map.get(key) === tail) {
+        map.delete(key);
+      }
+    });
+    return run;
+  }
+
+  private withRatchetLock<T>(mailboxId: string, task: () => Promise<T>): Promise<T> {
+    return this.withMapLock(this.ratchetLocks, mailboxId, task);
+  }
+
+  private withSendQueue<T>(mailboxId: string, task: () => Promise<T>): Promise<T> {
+    return this.withMapLock(this.sendQueues, mailboxId, task);
+  }
 
   constructor(
     identity: UserIdentitySecrets,
@@ -362,15 +392,39 @@ export class FederatedSyncEngine {
     }
 
     try {
-      const { inner, session, consumedOtpkId } = await unsealEnvelope({
-        localDevice: this.localDevice,
-        envelope,
-        findSignedPrekey: getSignedPrekey,
-        findOneTimePrekey: getOneTimePrekey,
-        findSessionByTag: (tag) => this.findSessionBySenderTag(tag),
-      });
+      let peerLockId: string | null = null;
+      if (envelope.mode === 'ratchet' && envelope.senderMailboxTag) {
+        const matched = await this.findSessionBySenderTag(envelope.senderMailboxTag);
+        if (matched) peerLockId = matched.peerMailboxId;
+      }
 
-      await saveRatchetSession(session);
+      const unsealTask = async () => {
+        const res = await unsealEnvelope({
+          localDevice: this.localDevice,
+          envelope,
+          findSignedPrekey: getSignedPrekey,
+          findOneTimePrekey: getOneTimePrekey,
+          findSessionByTag: (tag) => this.findSessionBySenderTag(tag),
+        });
+        await saveRatchetSession(res.session);
+        return res;
+      };
+
+      const { inner, consumedOtpkId } = peerLockId
+        ? await this.withRatchetLock(peerLockId, unsealTask)
+        : await unsealEnvelope({
+            localDevice: this.localDevice,
+            envelope,
+            findSignedPrekey: getSignedPrekey,
+            findOneTimePrekey: getOneTimePrekey,
+            findSessionByTag: (tag) => this.findSessionBySenderTag(tag),
+          }).then(async (res) => {
+            await this.withRatchetLock(res.session.peerMailboxId, async () => {
+              await saveRatchetSession(res.session);
+            });
+            return res;
+          });
+
       if (consumedOtpkId) await deleteOneTimePrekey(consumedOtpkId);
       await this.ackEnvelope(raw.id);
 
@@ -509,6 +563,7 @@ export class FederatedSyncEngine {
         content.kind === 'media_webrtc_offer' ||
         content.kind === 'media_webrtc_answer' ||
         content.kind === 'media_webrtc_ice' ||
+        content.kind === 'media_chunk' ||
         content.kind === 'media_ack'
       ) {
         await saveContact(contact);
@@ -785,63 +840,74 @@ export class FederatedSyncEngine {
     priority: 'normal' | 'call',
     prefetchedBundle: RemoteUserBundle | null
   ): Promise<void> {
-    const existingSession = await getRatchetSession(targetMailboxId);
-    const envelopeId = `env_${Date.now()}_${toHex(randomBytes(6))}`;
+    return this.withSendQueue(targetMailboxId, async () => {
+      const envelopeId = `env_${Date.now()}_${toHex(randomBytes(6))}`;
 
-    if (existingSession) {
-      const { envelope, session } = await sealRatchetEnvelope({
+      // Fast local check: seal & commit ratchet state inside withRatchetLock (no network I/O inside lock!)
+      const sealedExisting = await this.withRatchetLock(targetMailboxId, async () => {
+        const existingSession = await getRatchetSession(targetMailboxId);
+        if (!existingSession) return null;
+        const { envelope, session } = await sealRatchetEnvelope({
+          identity: this.identity,
+          localDevice: this.localDevice,
+          session: existingSession,
+          content,
+        });
+        await saveRatchetSession(session);
+        return envelope;
+      });
+
+      if (sealedExisting) {
+        await forwardEnvelopeViaHomeRelay({
+          homeRelayUrl: this.identity.homeRelayUrl,
+          localDevice: this.localDevice,
+          targetRelayUrl: contact.homeRelayUrl,
+          targetMailboxId,
+          deliveryToken: contact.deliveryToken,
+          envelope: sealedExisting,
+          priority,
+          envelopeId,
+        });
+        return;
+      }
+
+      const bundle =
+        prefetchedBundle ??
+        (await fetchUserBundleViaHomeRelay({
+          homeRelayUrl: this.identity.homeRelayUrl,
+          targetRelayUrl: contact.homeRelayUrl,
+          handleOrUserId: contact.handle,
+          accessKey: contact.deliveryToken,
+        }));
+      const devBundle =
+        bundle.devices.find((d) => d.mailboxId === targetMailboxId) ?? bundle.devices[0];
+      if (!devBundle) {
+        throw new Error('Recipient has no registered device bundle.');
+      }
+
+      const { envelope, session } = await sealPqxdhInitEnvelope({
         identity: this.identity,
         localDevice: this.localDevice,
-        session: existingSession,
+        recipientUserKeys: bundle.userPublicKeys,
+        recipientBundle: devBundle,
         content,
       });
+
+      await this.withRatchetLock(devBundle.mailboxId, async () => {
+        await saveRatchetSession(session);
+      });
+
       await forwardEnvelopeViaHomeRelay({
         homeRelayUrl: this.identity.homeRelayUrl,
         localDevice: this.localDevice,
         targetRelayUrl: contact.homeRelayUrl,
-        targetMailboxId,
+        targetMailboxId: devBundle.mailboxId,
         deliveryToken: contact.deliveryToken,
         envelope,
         priority,
         envelopeId,
       });
-      await saveRatchetSession(session);
-      return;
-    }
-
-    const bundle =
-      prefetchedBundle ??
-      (await fetchUserBundleViaHomeRelay({
-        homeRelayUrl: this.identity.homeRelayUrl,
-        targetRelayUrl: contact.homeRelayUrl,
-        handleOrUserId: contact.handle,
-        accessKey: contact.deliveryToken,
-      }));
-    const devBundle =
-      bundle.devices.find((d) => d.mailboxId === targetMailboxId) ?? bundle.devices[0];
-    if (!devBundle) {
-      throw new Error('Recipient has no registered device bundle.');
-    }
-
-    const { envelope, session } = await sealPqxdhInitEnvelope({
-      identity: this.identity,
-      localDevice: this.localDevice,
-      recipientUserKeys: bundle.userPublicKeys,
-      recipientBundle: devBundle,
-      content,
     });
-
-    await forwardEnvelopeViaHomeRelay({
-      homeRelayUrl: this.identity.homeRelayUrl,
-      localDevice: this.localDevice,
-      targetRelayUrl: contact.homeRelayUrl,
-      targetMailboxId: devBundle.mailboxId,
-      deliveryToken: contact.deliveryToken,
-      envelope,
-      priority,
-      envelopeId,
-    });
-    await saveRatchetSession(session);
   }
 
   private async updateContactFromBundle(

@@ -50,19 +50,6 @@ async function kdfChainStep(
   return { nextChainKey, messageKey };
 }
 
-async function kdfRootRatchet(
-  rootKey: Uint8Array,
-  dhSecret: Uint8Array,
-  pqSecret?: Uint8Array
-): Promise<{ newRootKey: Uint8Array<ArrayBuffer>; newChainKey: Uint8Array<ArrayBuffer> }> {
-  const ikm = pqSecret ? concatBytes(dhSecret, pqSecret) : dhSecret;
-  const derived = await hkdfSha256(ikm, rootKey, 'meshvault-v2/root-ratchet', 64);
-  return {
-    newRootKey: derived.slice(0, 32) as Uint8Array<ArrayBuffer>,
-    newChainKey: derived.slice(32, 64) as Uint8Array<ArrayBuffer>,
-  };
-}
-
 export async function computeSenderMailboxTag(
   senderMailboxId: string,
   recipientMailboxId: string
@@ -232,31 +219,23 @@ export async function sealRatchetEnvelope(params: {
   };
 
   let pqRekeyCt: string | undefined;
+  let activeSendChain = fromBase64(nextSession.sendChainKeyB64);
 
-  // Periodic Post-Quantum Post-Compromise Security ratchet step
+  // Periodic Post-Quantum Post-Compromise Security step (directional per chain — immune to full-duplex rekey races)
   if (nextSession.pqStepsSinceRekey >= PQ_REKEY_INTERVAL && nextSession.remoteKemPublicKey) {
-    const freshDh = x25519.keygen();
-    const dhSecret = x25519.getSharedSecret(
-      freshDh.secretKey,
-      fromBase64(nextSession.remoteDhPublicKey)
-    );
     const pqEnc = ml_kem768.encapsulate(fromBase64(nextSession.remoteKemPublicKey));
-    const { newRootKey, newChainKey } = await kdfRootRatchet(
-      fromBase64(nextSession.rootKeyB64),
-      dhSecret,
-      pqEnc.sharedSecret
+    activeSendChain = await hkdfSha256(
+      pqEnc.sharedSecret,
+      activeSendChain,
+      'meshvault-v2/pq-chain-rekey',
+      32
     );
-    nextSession.rootKeyB64 = toBase64(newRootKey);
-    nextSession.sendChainKeyB64 = toBase64(newChainKey);
-    nextSession.localDhPublicKey = toBase64(freshDh.publicKey);
-    nextSession.localDhSecretKey = toBase64(freshDh.secretKey);
-    nextSession.sendCount = 0;
     nextSession.pqStepsSinceRekey = 0;
     pqRekeyCt = toBase64(pqEnc.cipherText);
   }
 
   const msgNum = nextSession.sendCount;
-  const { nextChainKey, messageKey } = await kdfChainStep(fromBase64(nextSession.sendChainKeyB64));
+  const { nextChainKey, messageKey } = await kdfChainStep(activeSendChain);
   nextSession.sendChainKeyB64 = toBase64(nextChainKey);
   nextSession.sendCount = msgNum + 1;
   nextSession.pqStepsSinceRekey += 1;
@@ -400,29 +379,6 @@ export async function unsealEnvelope(params: {
     messageKey = fromBase64(nextSession.skippedKeys[skipKeyId]);
     delete nextSession.skippedKeys[skipKeyId];
   } else {
-    // Check if peer performed a DH / PQ ratchet rekey step
-    if (envelope.pqRekeyCt || (envelope.dhPub && envelope.dhPub !== nextSession.remoteDhPublicKey)) {
-      const dhSecret = x25519.getSharedSecret(
-        fromBase64(nextSession.localDhSecretKey),
-        fromBase64(remoteDh)
-      );
-      const pqSecret = envelope.pqRekeyCt
-        ? ml_kem768.decapsulate(
-            fromBase64(envelope.pqRekeyCt),
-            fromBase64(localDevice.mlKem768SecretKey)
-          )
-        : undefined;
-      const { newRootKey, newChainKey } = await kdfRootRatchet(
-        fromBase64(nextSession.rootKeyB64),
-        dhSecret,
-        pqSecret
-      );
-      nextSession.rootKeyB64 = toBase64(newRootKey);
-      nextSession.recvChainKeyB64 = toBase64(newChainKey);
-      nextSession.remoteDhPublicKey = remoteDh;
-      nextSession.recvCount = 0;
-    }
-
     if (envelope.msgNum < nextSession.recvCount) {
       throw new Error('Replay or expired ratchet message number.');
     }
@@ -437,6 +393,20 @@ export async function unsealEnvelope(params: {
       const step = await kdfChainStep(chainKey);
       chainKey = step.nextChainKey;
       nextSession.skippedKeys[`${remoteDh}:${n}`] = toBase64(step.messageKey);
+    }
+
+    // Apply directional ML-KEM-768 post-quantum rekey if attached to this message
+    if (envelope.pqRekeyCt) {
+      const pqSecret = ml_kem768.decapsulate(
+        fromBase64(envelope.pqRekeyCt),
+        fromBase64(localDevice.mlKem768SecretKey)
+      );
+      chainKey = await hkdfSha256(
+        pqSecret,
+        chainKey,
+        'meshvault-v2/pq-chain-rekey',
+        32
+      );
     }
 
     const currentStep = await kdfChainStep(chainKey);
