@@ -109,7 +109,7 @@ export interface LocalAppSettings {
 
 export const DEFAULT_APP_SETTINGS: LocalAppSettings = {
   pushEnabled: false,
-  strictPqCalls: true,
+  strictPqCalls: false,
   readReceipts: true,
   allowUsernameSearch: false,
   customRelays: [],

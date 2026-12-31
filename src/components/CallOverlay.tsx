@@ -43,17 +43,20 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   useEffect(() => {
     if (localVideoRef.current && call.localStream) {
       localVideoRef.current.srcObject = call.localStream;
+      void localVideoRef.current.play().catch(() => {});
     }
-  }, [call.localStream]);
+  }, [call.localStream, call.cameraOff]);
 
   useEffect(() => {
     if (remoteVideoRef.current && call.remoteStream) {
       remoteVideoRef.current.srcObject = call.remoteStream;
+      void remoteVideoRef.current.play().catch(() => {});
     }
     if (remoteAudioRef.current && call.remoteStream) {
       remoteAudioRef.current.srcObject = call.remoteStream;
+      void remoteAudioRef.current.play().catch(() => {});
     }
-  }, [call.remoteStream]);
+  }, [call.remoteStream, call.mode]);
 
   useEffect(() => {
     if (call.phase !== 'active' || !call.startedAt) {
@@ -74,6 +77,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         <video
           ref={remoteVideoRef}
           autoPlay
+          muted
           playsInline
           className="absolute inset-0 w-full h-full object-cover"
         />
@@ -93,6 +97,11 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           {call.phase === 'connecting' && 'Connecting...'}
           {call.phase === 'active' && formatDuration(elapsed)}
         </div>
+        {call.error && (
+          <div className="max-w-sm mt-2 px-3.5 py-2 rounded-xl bg-[#E85D5D]/15 border border-[#E85D5D]/40 text-xs text-[#F8A5A5]">
+            {call.error}
+          </div>
+        )}
       </div>
 
       {(!call.remoteStream || call.mode === 'audio') && (
