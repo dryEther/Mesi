@@ -361,6 +361,8 @@ async function sendWebPushWakeup(sub, priority, vapid) {
 const DEFAULT_STUN_SERVERS = [
   { urls: 'stun:stun.cloudflare.com:3478' },
   { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun.stunprotocol.org:3478' },
 ];
 const TURN_CREDENTIAL_TTL_SEC = 900; // 15-minute short-lived call credentials
 const TURN_FLOOR_BYTES_PER_MINT = 15 * 1024 * 1024; // 15 MB conservative floor per call mint

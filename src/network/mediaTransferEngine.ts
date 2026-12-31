@@ -25,8 +25,9 @@ import { resolveMediaMimeType } from '../utils/mediaHelpers';
 
 const CHUNK_SIZE = 48 * 1024; // 48 KB encrypted chunks over WebRTC DataChannel
 const MAX_MEDIA_FILE_BYTES = 50 * 1024 * 1024; // 50 MB sender-hosted limit (0 bytes on Worker!)
-const MAX_RELAY_STREAM_BYTES = 10 * 1024 * 1024; // 10 MB automatic encrypted relay-stream fallback when UDP is blocked
-const P2P_FALLBACK_TIMEOUT_MS = 3_000;
+const MAX_RELAY_STREAM_BYTES = 25 * 1024 * 1024; // 25 MB automatic encrypted relay-stream fallback when UDP/P2P is blocked
+const P2P_FALLBACK_TIMEOUT_MS = 1_800;
+const SENDER_RESPONSE_TIMEOUT_MS = 10_000;
 
 export type MediaSignal = Extract<
   DecryptedEnvelopeContent,
@@ -37,7 +38,8 @@ export type MediaSignal = Extract<
       | 'media_webrtc_answer'
       | 'media_webrtc_ice'
       | 'media_chunk'
-      | 'media_ack';
+      | 'media_ack'
+      | 'media_unavailable';
   }
 >;
 
@@ -95,11 +97,13 @@ export class SenderHostedMediaEngine {
   private syncEngine: FederatedSyncEngine;
   private onProgress: (messageId: string, pct: number) => void;
   private onMediaUpdated: (peerUserId: string, messageId: string) => void;
+  private onMediaError?: (peerUserId: string, messageId: string, error: string | null) => void;
 
   private transfers = new Map<string, ActiveTransfer>();
   private earlyIce = new Map<string, RTCIceCandidateInit[]>();
   private relayBuffers = new Map<string, RelayReceiveBuffer>();
   private inFlightMessageIds = new Set<string>();
+  private requestTimers = new Map<string, number>();
 
   constructor(params: {
     homeRelayUrl: string;
@@ -107,12 +111,22 @@ export class SenderHostedMediaEngine {
     syncEngine: FederatedSyncEngine;
     onProgress: (messageId: string, pct: number) => void;
     onMediaUpdated: (peerUserId: string, messageId: string) => void;
+    onMediaError?: (peerUserId: string, messageId: string, error: string | null) => void;
   }) {
     this.homeRelayUrl = params.homeRelayUrl;
     this.localDevice = params.localDevice;
     this.syncEngine = params.syncEngine;
     this.onProgress = params.onProgress;
     this.onMediaUpdated = params.onMediaUpdated;
+    this.onMediaError = params.onMediaError;
+  }
+
+  private clearRequestTimer(messageId: string): void {
+    const timer = this.requestTimers.get(messageId);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      this.requestTimers.delete(messageId);
+    }
   }
 
   public stopAll(): void {
@@ -124,10 +138,14 @@ export class SenderHostedMediaEngine {
         // Ignore
       }
     }
+    for (const timer of this.requestTimers.values()) {
+      window.clearTimeout(timer);
+    }
     this.transfers.clear();
     this.earlyIce.clear();
     this.relayBuffers.clear();
     this.inFlightMessageIds.clear();
+    this.requestTimers.clear();
   }
 
   /**
@@ -169,38 +187,73 @@ export class SenderHostedMediaEngine {
   }
 
   /**
-   * Receiver side: sends an encrypted on-demand request to the sender's device.
-   * Deduplicated per messageId so automatic downloads never double-request;
-   * pass { force: true } for manual user retries.
+   * Receiver side: sends an encrypted direct pull request to the sender's device.
+   * - If sender is online, streaming starts immediately over WebRTC P2P or encrypted stream fallback.
+   * - If sender does not respond within 10 seconds (offline or app closed/locked), surfaces a clear
+   *   info/error message so the user knows why and can retry later.
    */
   public async requestMediaFromSender(
     contact: ContactRecord,
     messageId: string,
     fileId: string,
-    opts?: { force?: boolean }
+    opts?: { force?: boolean; isAutoLive?: boolean }
   ): Promise<void> {
     if (!opts?.force && this.inFlightMessageIds.has(messageId)) {
       return;
     }
     this.inFlightMessageIds.add(messageId);
-    window.setTimeout(() => {
-      this.inFlightMessageIds.delete(messageId);
-    }, 30_000);
+    this.clearRequestTimer(messageId);
+    this.onMediaError?.(contact.userId, messageId, null);
 
     const transferId = `tx_${Date.now()}_${toHex(randomBytes(5))}`;
     await updateMessageMediaState(messageId, 'requested');
     this.onMediaUpdated(contact.userId, messageId);
 
-    try {
-      await this.syncEngine.sendMediaSignal(contact, {
-        kind: 'media_request',
-        transferId,
-        fileId,
-        messageId,
-        timestamp: Date.now(),
-      });
-    } catch (err) {
+    const timer = window.setTimeout(() => {
+      this.requestTimers.delete(messageId);
+      if (!this.inFlightMessageIds.has(messageId)) return;
       this.inFlightMessageIds.delete(messageId);
+      void (async () => {
+        const latest = await getMessageById(messageId);
+        if (!latest?.media || latest.media.transferState === 'downloaded' || latest.media.transferState === 'transferring') {
+          return;
+        }
+        const nextState = opts?.isAutoLive ? 'available' : 'failed';
+        await updateMessageMediaState(messageId, nextState);
+        this.onMediaError?.(
+          contact.userId,
+          messageId,
+          opts?.isAutoLive
+            ? 'Sender went offline before the file could stream. Tap Download once they are back online.'
+            : 'Sender is currently offline or their app is closed. Ask them to open MeshVault, then tap Retry.'
+        );
+        this.onMediaUpdated(contact.userId, messageId);
+      })();
+    }, SENDER_RESPONSE_TIMEOUT_MS);
+    this.requestTimers.set(messageId, timer);
+
+    try {
+      await this.syncEngine.sendMediaSignal(
+        contact,
+        {
+          kind: 'media_request',
+          transferId,
+          fileId,
+          messageId,
+          timestamp: Date.now(),
+        },
+        { direct: true }
+      );
+    } catch (err) {
+      this.clearRequestTimer(messageId);
+      this.inFlightMessageIds.delete(messageId);
+      await updateMessageMediaState(messageId, opts?.isAutoLive ? 'available' : 'failed');
+      this.onMediaError?.(
+        contact.userId,
+        messageId,
+        'Could not reach relay right now. Check your connection and tap Retry.'
+      );
+      this.onMediaUpdated(contact.userId, messageId);
       throw err;
     }
   }
@@ -243,6 +296,18 @@ export class SenderHostedMediaEngine {
       await this.handleIncomingRelayChunk(sender, signal);
       return;
     }
+    if (signal.kind === 'media_unavailable') {
+      this.clearRequestTimer(signal.messageId);
+      this.inFlightMessageIds.delete(signal.messageId);
+      await updateMessageMediaState(signal.messageId, 'failed');
+      const reasonText =
+        signal.reason === 'too_large_for_relay'
+          ? 'File is too large for relay fallback (>25 MB) and a direct connection could not be opened.'
+          : "This file is no longer available on the sender's device.";
+      this.onMediaError?.(sender.userId, signal.messageId, reasonText);
+      this.onMediaUpdated(sender.userId, signal.messageId);
+      return;
+    }
     if (signal.kind === 'media_ack') {
       await updateMessageMediaState(signal.messageId, 'downloaded');
       this.onMediaUpdated(sender.userId, signal.messageId);
@@ -254,7 +319,23 @@ export class SenderHostedMediaEngine {
     req: Extract<MediaSignal, { kind: 'media_request' }>
   ): Promise<void> {
     const blob = await loadLocalMediaBlob(req.fileId);
-    if (!blob) return;
+    if (!blob) {
+      await this.syncEngine
+        .sendMediaSignal(
+          receiver,
+          {
+            kind: 'media_unavailable',
+            transferId: req.transferId,
+            fileId: req.fileId,
+            messageId: req.messageId,
+            reason: 'file_deleted',
+            timestamp: Date.now(),
+          },
+          { direct: true }
+        )
+        .catch(() => {});
+      return;
+    }
 
     // Calls-only TURN policy: file transfers use free STUN / direct mesh P2P + 3s encrypted chunk fallback (0 TURN bytes!)
     const pc = new RTCPeerConnection({ iceServers: FREE_STUN_ICE_SERVERS });
@@ -336,12 +417,35 @@ export class SenderHostedMediaEngine {
       }
     };
 
-    // Automatic fallback: if P2P DataChannel doesn't open within 3s (strict firewall / no TURN),
+    // Automatic fallback: if P2P DataChannel doesn't open within 1.8s (or ICE fails),
     // stream AES-256-GCM encrypted chunks ephemerally through the PQ ratchet WebSocket (0 long-term storage!)
-    tx.fallbackTimer = window.setTimeout(() => {
+    const startRelayFallback = () => {
       if (tx.streamingStarted || channel.readyState === 'open') return;
-      if (blob.bytes.byteLength > MAX_RELAY_STREAM_BYTES) return;
+      if (tx.fallbackTimer) {
+        window.clearTimeout(tx.fallbackTimer);
+        tx.fallbackTimer = undefined;
+      }
       tx.streamingStarted = true;
+
+      if (blob.bytes.byteLength > MAX_RELAY_STREAM_BYTES) {
+        void this.syncEngine
+          .sendMediaSignal(
+            receiver,
+            {
+              kind: 'media_unavailable',
+              transferId: req.transferId,
+              fileId: req.fileId,
+              messageId: req.messageId,
+              reason: 'too_large_for_relay',
+              timestamp: Date.now(),
+            },
+            { direct: true }
+          )
+          .catch(() => {})
+          .finally(() => this.cleanupTransfer(req.transferId));
+        return;
+      }
+
       void (async () => {
         try {
           const total = blob.bytes.byteLength;
@@ -349,20 +453,24 @@ export class SenderHostedMediaEngine {
           for (let i = 0; i < totalChunks; i++) {
             const slice = blob.bytes.subarray(i * CHUNK_SIZE, Math.min(total, (i + 1) * CHUNK_SIZE));
             const enc = await encryptRawAesGcm(transferKey, slice);
-            await this.syncEngine.sendMediaSignal(receiver, {
-              kind: 'media_chunk',
-              transferId: req.transferId,
-              fileId: req.fileId,
-              messageId: req.messageId,
-              index: i,
-              totalChunks,
-              fileName: blob.fileName,
-              mimeType: blob.mimeType,
-              nonce: enc.nonce,
-              ciphertext: enc.ciphertext,
-              transferKeyB64: i === 0 ? transferKeyB64 : undefined,
-              timestamp: Date.now(),
-            });
+            await this.syncEngine.sendMediaSignal(
+              receiver,
+              {
+                kind: 'media_chunk',
+                transferId: req.transferId,
+                fileId: req.fileId,
+                messageId: req.messageId,
+                index: i,
+                totalChunks,
+                fileName: blob.fileName,
+                mimeType: blob.mimeType,
+                nonce: enc.nonce,
+                ciphertext: enc.ciphertext,
+                transferKeyB64: i === 0 ? transferKeyB64 : undefined,
+                timestamp: Date.now(),
+              },
+              { direct: true }
+            );
             this.onProgress(req.messageId, Math.round(((i + 1) / totalChunks) * 100));
           }
         } catch {
@@ -371,10 +479,20 @@ export class SenderHostedMediaEngine {
           this.cleanupTransfer(req.transferId);
         }
       })();
-    }, P2P_FALLBACK_TIMEOUT_MS);
+    };
+
+    tx.fallbackTimer = window.setTimeout(startRelayFallback, P2P_FALLBACK_TIMEOUT_MS);
+
+    pc.oniceconnectionstatechange = () => {
+      if (pc.iceConnectionState === 'failed') {
+        startRelayFallback();
+      }
+    };
 
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+      if (pc.connectionState === 'failed') {
+        startRelayFallback();
+      } else if (pc.connectionState === 'closed') {
         if (tx.streamingStarted) this.cleanupTransfer(req.transferId);
       }
     };
@@ -414,6 +532,8 @@ export class SenderHostedMediaEngine {
       transferKey,
     };
     this.transfers.set(offer.transferId, tx);
+    this.clearRequestTimer(offer.messageId);
+    this.onMediaError?.(sender.userId, offer.messageId, null);
 
     await updateMessageMediaState(offer.messageId, 'transferring');
     this.onMediaUpdated(sender.userId, offer.messageId);
@@ -547,6 +667,8 @@ export class SenderHostedMediaEngine {
         chunks: new Map<number, Uint8Array>(),
       };
       this.relayBuffers.set(chunk.transferId, buf);
+      this.clearRequestTimer(chunk.messageId);
+      this.onMediaError?.(sender.userId, chunk.messageId, null);
       await updateMessageMediaState(chunk.messageId, 'transferring');
       this.onMediaUpdated(sender.userId, chunk.messageId);
     }

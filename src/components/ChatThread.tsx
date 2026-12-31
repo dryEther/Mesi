@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   ArrowLeft,
   Check,
@@ -9,6 +10,7 @@ import {
   ExternalLink,
   FileText,
   Film,
+  Loader2,
   Lock,
   Maximize2,
   Music,
@@ -39,6 +41,7 @@ interface ChatThreadProps {
   messages: MessageRecord[];
   isTyping: boolean;
   mediaProgress: Record<string, number>;
+  mediaErrors: Record<string, string>;
   onBack: () => void;
   onSendText: (text: string) => Promise<void>;
   onSendFile: (file: File) => Promise<void>;
@@ -56,6 +59,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   messages,
   isTyping,
   mediaProgress,
+  mediaErrors,
   onBack,
   onSendText,
   onSendFile,
@@ -265,6 +269,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           const media = msg.media;
           const localUrl = media ? localMediaUrls[media.fileId] : undefined;
           const pct = mediaProgress[msg.id];
+          const mediaError = mediaErrors[msg.id];
           const isImage = Boolean(media && isImageMedia(media.mimeType, media.fileName));
           const isAudio = Boolean(media && isAudioMedia(media.mimeType, media.fileName));
           const isVideo = Boolean(media && isVideoMedia(media.mimeType, media.fileName));
@@ -280,11 +285,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               : media.transferState === 'downloaded'
                 ? `${formatMediaBytes(media.size)} · Downloaded`
                 : media.transferState === 'transferring'
-                  ? `Downloading ${pct ?? 0}%...`
+                  ? `Receiving ${pct ?? 0}%...`
                   : media.transferState === 'requested'
-                    ? 'Auto-downloading · Waiting for sender...'
+                    ? 'Connecting to sender...'
                     : media.transferState === 'failed'
-                      ? 'Download interrupted · Tap to retry'
+                      ? `${formatMediaBytes(media.size)} · Tap to retry`
                       : `${formatMediaBytes(media.size)} · Tap to download`
             : '';
 
@@ -346,16 +351,18 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                           onClick={() => void onRequestMedia(msg, true)}
                           className="absolute inset-0 bg-black/50 flex flex-col items-center justify-center gap-1.5 px-3 text-center text-xs font-semibold text-[#F3F5F8] cursor-pointer"
                         >
-                          {media.transferState === 'failed' ? (
+                          {media.transferState === 'requested' ? (
+                            <Loader2 className="w-5 h-5 text-[#E2A43B] animate-spin" />
+                          ) : media.transferState === 'failed' ? (
                             <RefreshCw className="w-5 h-5 text-[#E2A43B]" />
                           ) : (
                             <Download className="w-5 h-5 text-[#E2A43B]" />
                           )}
                           <span>
                             {media.transferState === 'transferring'
-                              ? `Downloading ${pct ?? 0}%`
+                              ? `Receiving ${pct ?? 0}%`
                               : media.transferState === 'requested'
-                                ? 'Downloading from sender...'
+                                ? 'Connecting to sender...'
                                 : media.transferState === 'failed'
                                   ? 'Retry Download'
                                   : `Download (${formatMediaBytes(media.size)})`}
@@ -486,7 +493,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                             {statusLabel}
                           </div>
                         </div>
-                        {media.transferState === 'failed' ? (
+                        {media.transferState === 'requested' ? (
+                          <Loader2 className="w-4 h-4 text-[#E2A43B] animate-spin shrink-0" />
+                        ) : media.transferState === 'failed' ? (
                           <RefreshCw className="w-4 h-4 text-[#E2A43B] shrink-0" />
                         ) : (
                           <Download className="w-4 h-4 text-[#8C96A6] shrink-0" />
@@ -500,6 +509,13 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                           className="h-full bg-[#E2A43B] transition-all duration-150"
                           style={{ width: `${pct}%` }}
                         />
+                      </div>
+                    )}
+
+                    {!isReadyLocally && mediaError && (
+                      <div className="px-2.5 py-2 rounded-lg bg-[#E2A43B]/10 border border-[#E2A43B]/30 text-[11px] text-[#F3D08B] flex items-start gap-1.5 leading-snug">
+                        <AlertCircle className="w-3.5 h-3.5 text-[#E2A43B] shrink-0 mt-0.5" />
+                        <span>{mediaError}</span>
                       </div>
                     )}
                   </div>

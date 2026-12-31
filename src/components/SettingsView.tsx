@@ -320,9 +320,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           <div className="p-5 flex items-center justify-between gap-4">
             <div className="space-y-0.5">
-              <div className="text-sm font-semibold">Auto-Download Media</div>
+              <div className="text-sm font-semibold">Auto-Download Live Media</div>
               <p className="text-xs text-[#8C96A6]">
-                Automatically download incoming photos, audio, and files as soon as they arrive.
+                Stream incoming photos, audio, and files automatically when you&apos;re online. Files sent while you were offline stay as placeholders until you tap Download.
               </p>
             </div>
             <button

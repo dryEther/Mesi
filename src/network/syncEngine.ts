@@ -57,7 +57,11 @@ export type ConnectionPhase = 'connecting' | 'connected' | 'reconnecting' | 'off
 export interface SyncEngineCallbacks {
   onConnectionChange: (phase: ConnectionPhase) => void;
   onContactsChanged: () => void;
-  onMessageReceived: (msg: MessageRecord, contact: ContactRecord) => void;
+  onMessageReceived: (
+    msg: MessageRecord,
+    contact: ContactRecord,
+    meta: { isLiveDelivery: boolean }
+  ) => void;
   onMessageStatusChanged: (peerUserId: string, messageId: string) => void;
   onTypingChanged: (peerUserId: string, isTyping: boolean) => void;
   onCallSignal: (
@@ -83,6 +87,8 @@ export class FederatedSyncEngine {
   private pingTimer: number | null = null;
   private outboxTimer: number | null = null;
   private flushingOutbox = false;
+  private needsReflush = false;
+  private wsOpenedAt = 0;
 
   private processedEnvelopeIds = new Set<string>();
   private inboundQueue: Promise<void> = Promise.resolve();
@@ -273,6 +279,7 @@ export class FederatedSyncEngine {
     socket.onopen = () => {
       if (this.ws !== socket || this.stopped) return;
       this.reconnectAttempt = 0;
+      this.wsOpenedAt = Date.now();
       this.setPhase('connected');
       if (this.pingTimer !== null) window.clearInterval(this.pingTimer);
       this.pingTimer = window.setInterval(() => {
@@ -291,12 +298,15 @@ export class FederatedSyncEngine {
       try {
         const frame = JSON.parse(typeof event.data === 'string' ? event.data : '');
         if (frame.op === 'envelope' && frame.id && frame.payload) {
-          this.enqueueInbound({
-            id: String(frame.id),
-            priority: frame.priority === 'call' ? 'call' : 'normal',
-            createdAt: Number(frame.createdAt || Date.now()),
-            payload: String(frame.payload),
-          });
+          this.enqueueInbound(
+            {
+              id: String(frame.id),
+              priority: frame.priority === 'call' ? 'call' : 'normal',
+              createdAt: Number(frame.createdAt || Date.now()),
+              payload: String(frame.payload),
+            },
+            'ws'
+          );
         }
       } catch {
         // Ignore malformed frame
@@ -336,7 +346,7 @@ export class FederatedSyncEngine {
     try {
       const res = await pollMailbox(this.identity.homeRelayUrl, this.localDevice);
       for (const env of res.envelopes) {
-        this.enqueueInbound(env);
+        this.enqueueInbound(env, 'poll');
       }
       if (res.remainingOneTimePrekeys < 10) {
         void this.replenishOneTimePrekeys();
@@ -364,7 +374,7 @@ export class FederatedSyncEngine {
     }
   }
 
-  private enqueueInbound(raw: IncomingRawEnvelope): void {
+  private enqueueInbound(raw: IncomingRawEnvelope, source: 'ws' | 'poll'): void {
     if (this.processedEnvelopeIds.has(raw.id)) return;
     this.processedEnvelopeIds.add(raw.id);
     if (this.processedEnvelopeIds.size > 1000) {
@@ -372,8 +382,16 @@ export class FederatedSyncEngine {
       for (const id of oldest) this.processedEnvelopeIds.delete(id);
     }
 
+    const receivedAt = Date.now();
+    // Envelopes pushed over an already-connected WebSocket are live deliveries (both users online now).
+    // Envelopes fetched via HTTP poll or the immediate cold-connect backlog burst were sent while offline.
+    const isLiveDelivery =
+      source === 'ws' &&
+      this.wsOpenedAt > 0 &&
+      (receivedAt - this.wsOpenedAt > 1500 || raw.createdAt >= this.wsOpenedAt);
+
     this.inboundQueue = this.inboundQueue
-      .then(() => this.processSingleInbound(raw))
+      .then(() => this.processSingleInbound(raw, isLiveDelivery))
       .catch(() => {});
   }
 
@@ -401,7 +419,10 @@ export class FederatedSyncEngine {
     return undefined;
   }
 
-  private async processSingleInbound(raw: IncomingRawEnvelope): Promise<void> {
+  private async processSingleInbound(
+    raw: IncomingRawEnvelope,
+    isLiveDelivery: boolean
+  ): Promise<void> {
     let envelope: SealedSenderEnvelope;
     try {
       envelope = JSON.parse(raw.payload) as SealedSenderEnvelope;
@@ -544,7 +565,7 @@ export class FederatedSyncEngine {
         contact.unreadCount = isActive ? 0 : (contact.unreadCount || 0) + 1;
         await saveContact(contact);
 
-        this.callbacks.onMessageReceived(msg, contact);
+        this.callbacks.onMessageReceived(msg, contact, { isLiveDelivery });
         this.callbacks.onContactsChanged();
 
         void this.queueEnvelope(
@@ -577,7 +598,8 @@ export class FederatedSyncEngine {
           return;
         }
         await saveContact(contact);
-        if (content.kind === 'call_offer' && Date.now() - content.timestamp > 45_000) {
+        // Relay already enforces 45s TTL on call rings; use a generous ±2m guard to tolerate device clock skew.
+        if (content.kind === 'call_offer' && Math.abs(Date.now() - content.timestamp) > 120_000) {
           return;
         }
         this.callbacks.onCallSignal(contact, content);
@@ -587,7 +609,8 @@ export class FederatedSyncEngine {
         content.kind === 'media_webrtc_answer' ||
         content.kind === 'media_webrtc_ice' ||
         content.kind === 'media_chunk' ||
-        content.kind === 'media_ack'
+        content.kind === 'media_ack' ||
+        content.kind === 'media_unavailable'
       ) {
         await saveContact(contact);
         this.callbacks.onMediaSignal(contact, content);
@@ -690,9 +713,17 @@ export class FederatedSyncEngine {
     return msg;
   }
 
-  public async sendMediaSignal(contact: ContactRecord, signal: MediaSignal): Promise<void> {
-    if (signal.kind === 'media_request' || signal.kind === 'media_ack') {
-      // Queue durable requests/acks so if sender is offline, they fulfill as soon as they wake!
+  public async sendMediaSignal(
+    contact: ContactRecord,
+    signal: MediaSignal,
+    opts?: { direct?: boolean }
+  ): Promise<void> {
+    if (opts?.direct) {
+      await this.deliverContentToContact(contact, signal, 'normal');
+      return;
+    }
+    if (signal.kind === 'media_ack') {
+      // Queue durable acks so sender learns delivery even across brief drops
       await this.queueEnvelope(contact, signal, 'normal');
     } else {
       await this.deliverContentToContact(contact, signal, 'normal');
@@ -747,7 +778,11 @@ export class FederatedSyncEngine {
   }
 
   public async flushOutbox(): Promise<void> {
-    if (this.flushingOutbox || this.stopped || !navigator.onLine) return;
+    if (this.stopped || !navigator.onLine) return;
+    if (this.flushingOutbox) {
+      this.needsReflush = true;
+      return;
+    }
     this.flushingOutbox = true;
     try {
       const items = await listOutboxItems();
@@ -789,6 +824,10 @@ export class FederatedSyncEngine {
       }
     } finally {
       this.flushingOutbox = false;
+      if (this.needsReflush && !this.stopped && navigator.onLine) {
+        this.needsReflush = false;
+        void this.flushOutbox();
+      }
     }
   }
 
@@ -825,7 +864,7 @@ export class FederatedSyncEngine {
         deliveredAtLeastOne = true;
       } catch (err) {
         const msg = err instanceof Error ? err.message : '';
-        if (msg.includes('mailbox_not_found') || msg.includes('404')) {
+        if (!deliveredAtLeastOne && (msg.includes('mailbox_not_found') || msg.includes('404'))) {
           bundleCache = await fetchUserBundleViaHomeRelay({
             homeRelayUrl: this.identity.homeRelayUrl,
             targetRelayUrl: targetContact.homeRelayUrl,
@@ -851,7 +890,9 @@ export class FederatedSyncEngine {
               priority,
               envelopeId: `env_${Date.now()}_${toHex(randomBytes(6))}`,
             });
-            await saveRatchetSession(session);
+            await this.withRatchetLock(freshDev.mailboxId, async () => {
+              await saveRatchetSession(session);
+            });
             deliveredAtLeastOne = true;
           }
           break;
@@ -874,18 +915,18 @@ export class FederatedSyncEngine {
     return this.withSendQueue(targetMailboxId, async () => {
       const envelopeId = `env_${Date.now()}_${toHex(randomBytes(6))}`;
 
-      // Fast local check: seal & commit ratchet state inside withRatchetLock (no network I/O inside lock!)
+      // Seal against current ratchet state without committing until relay accepts the envelope.
+      // Because withSendQueue serializes outbound sends per mailbox, send-chain state stays strictly atomic
+      // even if a transient HTTP error or rate limit rejects a call_ice/pqRekey envelope.
       const sealedExisting = await this.withRatchetLock(targetMailboxId, async () => {
         const existingSession = await getRatchetSession(targetMailboxId);
         if (!existingSession) return null;
-        const { envelope, session } = await sealRatchetEnvelope({
+        return sealRatchetEnvelope({
           identity: this.identity,
           localDevice: this.localDevice,
           session: existingSession,
           content,
         });
-        await saveRatchetSession(session);
-        return envelope;
       });
 
       if (sealedExisting) {
@@ -895,9 +936,22 @@ export class FederatedSyncEngine {
           targetRelayUrl: contact.homeRelayUrl,
           targetMailboxId,
           deliveryToken: contact.deliveryToken,
-          envelope: sealedExisting,
+          envelope: sealedExisting.envelope,
           priority,
           envelopeId,
+        });
+        await this.withRatchetLock(targetMailboxId, async () => {
+          const latest = await getRatchetSession(targetMailboxId);
+          const merged: RatchetSessionState = latest
+            ? {
+                ...latest,
+                sendChainKeyB64: sealedExisting.session.sendChainKeyB64,
+                sendCount: sealedExisting.session.sendCount,
+                pqStepsSinceRekey: sealedExisting.session.pqStepsSinceRekey,
+                updatedAt: sealedExisting.session.updatedAt,
+              }
+            : sealedExisting.session;
+          await saveRatchetSession(merged);
         });
         return;
       }
@@ -924,10 +978,6 @@ export class FederatedSyncEngine {
         content,
       });
 
-      await this.withRatchetLock(devBundle.mailboxId, async () => {
-        await saveRatchetSession(session);
-      });
-
       await forwardEnvelopeViaHomeRelay({
         homeRelayUrl: this.identity.homeRelayUrl,
         localDevice: this.localDevice,
@@ -937,6 +987,10 @@ export class FederatedSyncEngine {
         envelope,
         priority,
         envelopeId,
+      });
+
+      await this.withRatchetLock(devBundle.mailboxId, async () => {
+        await saveRatchetSession(session);
       });
     });
   }

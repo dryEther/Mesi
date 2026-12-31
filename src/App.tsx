@@ -105,12 +105,14 @@ export function App() {
   const [safetyContact, setSafetyContact] = useState<ContactRecord | null>(null);
   const [activeCall, setActiveCall] = useState<ActiveCallState | null>(null);
   const [mediaProgress, setMediaProgress] = useState<Record<string, number>>({});
+  const [mediaErrors, setMediaErrors] = useState<Record<string, string>>({});
   const [toastError, setToastError] = useState<string | null>(null);
 
   const syncEngineRef = useRef<FederatedSyncEngine | null>(null);
   const callEngineRef = useRef<FederatedCallEngine | null>(null);
   const mediaEngineRef = useRef<SenderHostedMediaEngine | null>(null);
   const activePeerRef = useRef<string | null>(null);
+  const messagesLoadSeqRef = useRef(0);
   const autoDownloadRef = useRef<boolean>(DEFAULT_APP_SETTINGS.autoDownloadMedia);
 
   useEffect(() => {
@@ -175,12 +177,15 @@ export function App() {
   }, []);
 
   const reloadActiveMessages = useCallback(async (peerUserId: string | null) => {
+    const seq = ++messagesLoadSeqRef.current;
     if (!peerUserId) {
       setActiveMessages([]);
       return;
     }
     const msgs = await listMessages(peerUserId);
-    setActiveMessages(msgs);
+    if (seq === messagesLoadSeqRef.current && activePeerRef.current === peerUserId) {
+      setActiveMessages(msgs);
+    }
   }, []);
 
   const refreshRelayCaps = useCallback(async (url?: string) => {
@@ -201,20 +206,22 @@ export function App() {
       onContactsChanged: () => {
         void reloadContacts();
       },
-      onMessageReceived: (msg, contact) => {
+      onMessageReceived: (msg, contact, meta) => {
         if (activePeerRef.current === msg.peerUserId) {
           void reloadActiveMessages(msg.peerUserId);
         }
-        // Automatically download incoming media as soon as it arrives
+        // Stream automatically only when the receiver is online live as the sender sends the file.
+        // If the receiver was offline and received a stored placeholder later, let them tap Download.
         if (
           autoDownloadRef.current &&
+          meta.isLiveDelivery &&
           msg.kind === 'media' &&
           msg.media &&
           msg.direction === 'incoming' &&
           msg.media.transferState === 'available'
         ) {
           void mediaEngineRef.current
-            ?.requestMediaFromSender(contact, msg.id, msg.media.fileId)
+            ?.requestMediaFromSender(contact, msg.id, msg.media.fileId, { isAutoLive: true })
             .catch(() => {});
         }
       },
@@ -268,6 +275,17 @@ export function App() {
         if (activePeerRef.current === peerUserId) {
           void reloadActiveMessages(peerUserId);
         }
+      },
+      onMediaError: (_peerUserId, messageId, error) => {
+        setMediaErrors((prev) => {
+          if (!error) {
+            if (!(messageId in prev)) return prev;
+            const next = { ...prev };
+            delete next[messageId];
+            return next;
+          }
+          return { ...prev, [messageId]: error };
+        });
       },
     });
 
@@ -324,22 +342,6 @@ export function App() {
         void syncEngineRef.current?.sendReadReceipt(updated, unreadIncomingIds);
       }
     }
-
-    // Automatically pull any pending incoming media when opening a conversation
-    if (autoDownloadRef.current && mediaEngineRef.current) {
-      for (const m of msgs) {
-        if (
-          m.kind === 'media' &&
-          m.media &&
-          m.direction === 'incoming' &&
-          m.media.transferState === 'available'
-        ) {
-          void mediaEngineRef.current
-            .requestMediaFromSender(contact, m.id, m.media.fileId)
-            .catch(() => {});
-        }
-      }
-    }
   };
 
   const handleAddContact = async (contact: ContactRecord) => {
@@ -370,7 +372,7 @@ export function App() {
         activeContact,
         msg.id,
         msg.media.fileId,
-        { force }
+        { force, isAutoLive: false }
       );
     } catch (err) {
       setToastError(err instanceof Error ? err.message : 'Unable to request file.');
@@ -864,6 +866,7 @@ export function App() {
             messages={activeMessages}
             isTyping={Boolean(typingPeers[activeContact.userId])}
             mediaProgress={mediaProgress}
+            mediaErrors={mediaErrors}
             onBack={() => setActivePeerId(null)}
             onSendText={handleSendText}
             onSendFile={handleSendFile}
@@ -976,6 +979,7 @@ export function App() {
           }}
           onDecline={() => void callEngineRef.current?.declineIncomingCall()}
           onHangup={() => void callEngineRef.current?.hangup('hangup')}
+          onRetry={() => void callEngineRef.current?.retryIceConnection()}
           onToggleMute={() => callEngineRef.current?.toggleMute()}
           onToggleCamera={() => callEngineRef.current?.toggleCamera()}
         />

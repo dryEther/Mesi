@@ -10,6 +10,23 @@ import type { FederatedSyncEngine } from './syncEngine';
 export type CallPhase = 'idle' | 'calling' | 'ringing' | 'connecting' | 'active';
 export type CallTransportPath = 'mesh' | 'direct' | 'turn';
 
+export interface IceCandidateCounts {
+  hostIp: number;
+  hostMdns: number;
+  srflx: number;
+  relay: number;
+}
+
+export interface CallDiagnostics {
+  local: IceCandidateCounts;
+  remote: IceCandidateCounts;
+  iceState: string;
+  connState: string;
+  gatheringState: string;
+  answerReceived: boolean;
+  restarted: boolean;
+}
+
 export interface ActiveCallState {
   callId: string;
   peer: ContactRecord;
@@ -27,6 +44,7 @@ export interface ActiveCallState {
   cameraOff: boolean;
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
+  diagnostics?: CallDiagnostics;
   error?: string;
 }
 
@@ -38,24 +56,77 @@ interface PendingIncomingOffer {
   mediaKeyB64: string;
 }
 
-const ICE_BUNDLE_WAIT_MS = 750;
+const ICE_BUNDLE_WAIT_MS = 1_100;
 const TURN_FALLBACK_DELAY_MS = 2_200; // Give direct LAN & Mesh (Tailscale/ZeroTier/NetBird) 2.2s to win before sending TURN candidates
+const ICE_RESTART_DELAY_MS = 6_500; // Auto-attempt one ICE restart if direct ICE stalls in connecting
 const CONNECTING_WATCHDOG_MS = 16_000;
 const TURN_VIDEO_MAX_BITRATE_BPS = 600_000; // 600 kbps Data Saver on TURN (~0.45 GB/hr total both ways)
+
+function emptyCounts(): IceCandidateCounts {
+  return { hostIp: 0, hostMdns: 0, srflx: 0, relay: 0 };
+}
 
 function isRelayCandidateStr(cand?: string): boolean {
   return Boolean(cand && /\btyp\s+relay\b/i.test(cand));
 }
 
+function normalizeCandidateKey(cand?: string): string {
+  const clean = (cand || '').replace(/^a=/, '').trim();
+  if (!clean.startsWith('candidate:')) return clean;
+  const parts = clean.split(/\s+/);
+  // Core RFC 5245 identity: foundation component protocol priority address port typ type
+  return parts.length >= 8 ? parts.slice(0, 8).join(' ').toLowerCase() : clean.toLowerCase();
+}
+
+function classifyCandidateInto(counts: IceCandidateCounts, candStr?: string): void {
+  if (!candStr) return;
+  const clean = normalizeCandidateKey(candStr);
+  if (!clean.startsWith('candidate:')) return;
+  const parts = clean.split(/\s+/);
+  // RFC 5245: candidate:<foundation> <component> <protocol> <priority> <ip/host> <port> typ <type> ...
+  const address = (parts[4] || '').toLowerCase();
+  const typIdx = parts.indexOf('typ');
+  const typ = typIdx !== -1 ? (parts[typIdx + 1] || '').toLowerCase() : '';
+
+  if (typ === 'relay') {
+    counts.relay += 1;
+  } else if (typ === 'srflx' || typ === 'prflx') {
+    counts.srflx += 1;
+  } else if (typ === 'host') {
+    if (address.endsWith('.local')) {
+      counts.hostMdns += 1;
+    } else {
+      counts.hostIp += 1;
+    }
+  }
+}
+
+function extractSdpCandidateLines(sdp: string): string[] {
+  return sdp
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('a=candidate:'))
+    .map((line) => normalizeCandidateKey(line));
+}
+
 /**
  * Strips TURN relay candidates from initial bundled SDP so direct LAN & overlay mesh
  * networks (Tailscale, ZeroTier, NetBird) always get first priority without touching TURN.
+ * Also strips `a=end-of-candidates` when more candidates (trickled or held TURN) may follow,
+ * preventing Safari/Chrome/Firefox from prematurely aborting ICE.
  */
-function stripRelayCandidatesFromSdp(sdp: string): string {
-  return sdp
-    .split('\r\n')
-    .filter((line) => !(line.startsWith('a=candidate:') && isRelayCandidateStr(line)))
-    .join('\r\n');
+function prepareInitialSdp(sdp: string, keepOpenForTrickle: boolean): string {
+  const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
+  const lines = sdp.split(/\r?\n/);
+  const filtered = lines.filter((line) => {
+    if (line.startsWith('a=candidate:') && isRelayCandidateStr(line)) {
+      return false;
+    }
+    if (keepOpenForTrickle && line.trim() === 'a=end-of-candidates') {
+      return false;
+    }
+    return true;
+  });
+  return filtered.join(eol);
 }
 
 /**
@@ -98,21 +169,43 @@ function ipv4Slash24(ip?: string): string {
   return parts.length === 4 ? `${parts[0]}.${parts[1]}.${parts[2]}` : '';
 }
 
+/**
+ * Waits briefly for initial direct (host + srflx) ICE candidates so the first SDP
+ * already contains viable LAN/Mesh/STUN candidates in a single round-trip.
+ */
 function waitForInitialDirectIce(pc: RTCPeerConnection, timeoutMs: number): Promise<void> {
   if (pc.iceGatheringState === 'complete') return Promise.resolve();
   return new Promise((resolve) => {
     let settled = false;
+    let sawHost = false;
+    let sawSrflx = false;
+
     const done = () => {
       if (settled) return;
       settled = true;
       pc.removeEventListener('icegatheringstatechange', onState);
+      pc.removeEventListener('icecandidate', onCand);
       window.clearTimeout(timer);
       resolve();
     };
     const onState = () => {
       if (pc.iceGatheringState === 'complete') done();
     };
+    const onCand = (ev: RTCPeerConnectionIceEvent) => {
+      const c = ev.candidate?.candidate || '';
+      if (!c) {
+        done();
+        return;
+      }
+      if (/\btyp\s+host\b/i.test(c)) sawHost = true;
+      if (/\btyp\s+srflx\b/i.test(c)) sawSrflx = true;
+      // Once we have both a local host candidate and a public STUN candidate, proceed quickly
+      if (sawHost && sawSrflx) {
+        window.setTimeout(done, 120);
+      }
+    };
     pc.addEventListener('icegatheringstatechange', onState);
+    pc.addEventListener('icecandidate', onCand);
     const timer = window.setTimeout(done, timeoutMs);
   });
 }
@@ -137,12 +230,23 @@ export class FederatedCallEngine {
   private queuedRemoteIce: RTCIceCandidateInit[] = [];
   private earlyRemoteIceByCallId = new Map<string, RTCIceCandidateInit[]>();
 
-  // Separate direct/mesh candidates from TURN relay candidates so mesh/direct wins first
+  // Serialized inbound signal processing so call_answer & call_ice never race setRemoteDescription
+  private signalQueue: Promise<void> = Promise.resolve();
+
+  // Separate direct/mesh candidates from TURN relay candidates & deduplicate against bundled SDP
   private bufferedDirectIce: RTCIceCandidateInit[] = [];
   private delayedRelayIce: RTCIceCandidateInit[] = [];
+  private sentCandidateKeys = new Set<string>();
   private canTrickleDirectIce = false;
   private canTrickleRelayIce = false;
   private turnFallbackTimer: number | null = null;
+  private iceRestartTimer: number | null = null;
+  private iceRestartAttempted = false;
+
+  // Live diagnostics for actionable troubleshooting when a network blocks P2P
+  private localCounts: IceCandidateCounts = emptyCounts();
+  private remoteCounts: IceCandidateCounts = emptyCounts();
+  private answerReceived = false;
 
   private ringTimer: number | null = null;
   private connectTimer: number | null = null;
@@ -174,9 +278,29 @@ export class FederatedCallEngine {
     // WebRTC media uses mandatory DTLS-SRTP authenticated by PQ-encrypted SDP fingerprints.
   }
 
+  private buildDiagnostics(): CallDiagnostics {
+    return {
+      local: { ...this.localCounts },
+      remote: { ...this.remoteCounts },
+      iceState: this.pc?.iceConnectionState ?? 'none',
+      connState: this.pc?.connectionState ?? 'none',
+      gatheringState: this.pc?.iceGatheringState ?? 'none',
+      answerReceived: this.answerReceived,
+      restarted: this.iceRestartAttempted,
+    };
+  }
+
   private emit(next: ActiveCallState | null): void {
-    this.state = next;
-    this.onStateChange(next ? { ...next } : null);
+    if (next) {
+      this.state = {
+        ...next,
+        diagnostics: this.buildDiagnostics(),
+      };
+      this.onStateChange({ ...this.state });
+    } else {
+      this.state = null;
+      this.onStateChange(null);
+    }
   }
 
   private isCrossRelayPeer(peer: ContactRecord): boolean {
@@ -186,6 +310,11 @@ export class FederatedCallEngine {
   }
 
   private sendIceCandidate(peer: ContactRecord, callId: string, candidate: RTCIceCandidateInit): void {
+    const key = normalizeCandidateKey(candidate.candidate);
+    if (key) {
+      if (this.sentCandidateKeys.has(key)) return;
+      this.sentCandidateKeys.add(key);
+    }
     void this.syncEngine
       .sendCallSignal(peer, {
         kind: 'call_ice',
@@ -194,6 +323,18 @@ export class FederatedCallEngine {
         timestamp: Date.now(),
       })
       .catch(() => {});
+  }
+
+  private recordBundledSdpCandidates(sdp: string): void {
+    for (const line of extractSdpCandidateLines(sdp)) {
+      this.sentCandidateKeys.add(line);
+    }
+  }
+
+  private recordRemoteSdpCandidates(sdp: string): void {
+    for (const line of extractSdpCandidateLines(sdp)) {
+      classifyCandidateInto(this.remoteCounts, line);
+    }
   }
 
   private flushDirectIceAndScheduleTurn(peer: ContactRecord, callId: string): void {
@@ -226,15 +367,35 @@ export class FederatedCallEngine {
   }
 
   private buildFailureHint(state: ActiveCallState): string {
+    const diag = this.buildDiagnostics();
+
+    if (state.direction === 'outgoing' && !diag.answerReceived) {
+      return 'Call answer did not arrive from the other device. Ask them to check their connection and try again.';
+    }
+
     if (state.turnBlockedReason === 'monthly_cap_reached') {
-      return 'This relay reached its monthly free TURN limit. Connect both devices to the same Wi-Fi or mesh network (Tailscale, ZeroTier, NetBird) for direct calls.';
+      return 'This relay reached its monthly free TURN limit. Connect both devices to the same Wi-Fi (standalone app) or a mesh network (Tailscale, ZeroTier, NetBird) for direct calls.';
     }
+
     if (state.turnBlockedReason === 'disabled_by_host' || !state.turnActive) {
+      const mdnsMasked =
+        (diag.local.hostIp === 0 && diag.local.hostMdns > 0) ||
+        (diag.remote.hostIp === 0 && diag.remote.hostMdns > 0);
+      if (mdnsMasked) {
+        return 'Your browser hid the local Wi-Fi IP (.local mDNS) and this router blocked direct loopback, while TURN is disabled on this relay. Open MeshVault directly in its own browser tab/PWA on both devices (not an embedded preview), use a mesh VPN (Tailscale/ZeroTier), or enable TURN on your relay.';
+      }
+      if (diag.local.hostIp > 0 && diag.remote.hostIp > 0) {
+        return 'Direct Wi-Fi/LAN packets were blocked between these devices (often caused by Wi-Fi AP/client isolation or firewall) and TURN is disabled on this relay. Enable TURN on your relay or join a mesh network (Tailscale/ZeroTier/NetBird).';
+      }
+      if (diag.local.hostIp + diag.local.hostMdns + diag.local.srflx === 0) {
+        return 'This browser/network could not gather any WebRTC network candidates (UDP/STUN may be blocked) and TURN is disabled on this relay.';
+      }
       return state.isCrossRelay
-        ? 'Direct call was blocked by a firewall and TURN is not enabled on your relay. Join a shared mesh network (Tailscale/ZeroTier/NetBird) or use a relay with TURN enabled.'
-        : 'Direct call was blocked by a network firewall (TURN is disabled on this relay). Connect on the same Wi-Fi/mesh network, or enable TURN on a private relay.';
+        ? 'Direct call was blocked by NAT/firewall and TURN is not enabled on your relay. Join a shared mesh network (Tailscale/ZeroTier/NetBird) or use a relay with TURN enabled.'
+        : 'Direct call was blocked by NAT/firewall (TURN is disabled on this relay). Connect on a Wi-Fi without AP isolation, join a mesh network, or enable TURN on your relay.';
     }
-    return 'Could not establish a media path. Check your internet connection and try again.';
+
+    return 'Could not establish a media path. Check your internet connection and tap Retry.';
   }
 
   private async inspectActiveTransport(pc: RTCPeerConnection, callId: string): Promise<void> {
@@ -352,6 +513,7 @@ export class FederatedCallEngine {
     this.clearRingTimer();
     this.clearConnectTimer();
     this.clearTurnFallbackTimer();
+    this.clearIceRestartTimer();
     this.delayedRelayIce = [];
 
     if (this.state.phase !== 'active' || this.state.error) {
@@ -376,6 +538,22 @@ export class FederatedCallEngine {
 
   private startConnectWatchdog(callId: string): void {
     this.clearConnectTimer();
+    this.clearIceRestartTimer();
+
+    // Caller automatically tries one ICE restart at 6.5s if ICE hasn't connected yet
+    if (this.state?.direction === 'outgoing' && !this.iceRestartAttempted) {
+      this.iceRestartTimer = window.setTimeout(() => {
+        if (
+          this.state &&
+          this.state.callId === callId &&
+          this.state.phase === 'connecting' &&
+          !this.iceRestartAttempted
+        ) {
+          void this.retryIceConnection();
+        }
+      }, ICE_RESTART_DELAY_MS);
+    }
+
     this.connectTimer = window.setTimeout(() => {
       if (!this.state || this.state.callId !== callId || this.state.phase !== 'connecting') return;
       this.emit({
@@ -383,6 +561,61 @@ export class FederatedCallEngine {
         error: this.buildFailureHint(this.state),
       });
     }, CONNECTING_WATCHDOG_MS);
+  }
+
+  public async retryIceConnection(): Promise<void> {
+    if (!this.pc || !this.state || this.state.phase === 'active') return;
+    if (this.pc.signalingState !== 'stable') return;
+
+    const { callId, peer, mode } = this.state;
+    this.iceRestartAttempted = true;
+    this.sentCandidateKeys.clear();
+    this.bufferedDirectIce = [];
+    this.delayedRelayIce = [];
+    this.canTrickleDirectIce = false;
+    this.canTrickleRelayIce = true; // Allow all candidates immediately on retry
+
+    this.emit({
+      ...this.state,
+      phase: 'connecting',
+      statusDetail: 'Retrying network path...',
+      error: undefined,
+    });
+
+    try {
+      const offer = await this.pc.createOffer({
+        iceRestart: true,
+        offerToReceiveAudio: true,
+        offerToReceiveVideo: mode === 'video',
+      });
+      await this.pc.setLocalDescription(offer);
+      await waitForInitialDirectIce(this.pc, ICE_BUNDLE_WAIT_MS);
+      const rawSdp = this.pc.localDescription?.sdp || offer.sdp || '';
+      const preparedSdp = prepareInitialSdp(rawSdp, this.pc.iceGatheringState !== 'complete');
+      this.recordBundledSdpCandidates(preparedSdp);
+
+      await this.syncEngine.sendCallSignal(peer, {
+        kind: 'call_offer',
+        callId,
+        mode,
+        sdp: preparedSdp,
+        mediaKeyB64: toBase64(randomBytes(32)),
+        timestamp: Date.now(),
+      });
+
+      this.canTrickleDirectIce = true;
+      for (const c of this.bufferedDirectIce.splice(0)) {
+        this.sendIceCandidate(peer, callId, c);
+      }
+      for (const c of this.delayedRelayIce.splice(0)) {
+        this.sendIceCandidate(peer, callId, c);
+      }
+      this.startConnectWatchdog(callId);
+    } catch {
+      if (this.state && this.state.callId === callId) {
+        this.emit({ ...this.state, error: this.buildFailureHint(this.state) });
+      }
+    }
   }
 
   private async createPeerConnection(
@@ -400,19 +633,25 @@ export class FederatedCallEngine {
       iceTransportPolicy: 'all',
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
+      iceCandidatePoolSize: 2,
     });
 
     this.remoteStream = new MediaStream();
     this.bufferedDirectIce = [];
     this.delayedRelayIce = [];
+    this.sentCandidateKeys.clear();
+    this.localCounts = emptyCounts();
+    this.remoteCounts = emptyCounts();
     this.canTrickleDirectIce = false;
     this.canTrickleRelayIce = false;
     this.turnCapApplied = false;
     this.turnBytesReported = false;
+    this.iceRestartAttempted = false;
 
     pc.onicecandidate = (event) => {
       if (!event.candidate) return;
       const candidate = event.candidate.toJSON();
+      classifyCandidateInto(this.localCounts, candidate.candidate);
       const isRelay = isRelayCandidateStr(candidate.candidate);
 
       if (isRelay) {
@@ -479,17 +718,33 @@ export class FederatedCallEngine {
           });
           return;
         }
+        // Try one automatic ICE restart on caller before declaring failure
+        if (this.state.direction === 'outgoing' && !this.iceRestartAttempted && pc.signalingState === 'stable') {
+          void this.retryIceConnection();
+          return;
+        }
         this.emit({ ...this.state, error: this.buildFailureHint(this.state) });
         return;
       }
 
       if (conn === 'closed') {
         this.finishCall('completed');
+        return;
+      }
+
+      // Refresh diagnostics state when ICE transitions (e.g. new -> checking)
+      if (this.state.phase === 'connecting') {
+        this.emit({ ...this.state });
       }
     };
 
     pc.onconnectionstatechange = handleStateTransition;
     pc.oniceconnectionstatechange = handleStateTransition;
+    pc.onicegatheringstatechange = () => {
+      if (this.state && this.state.callId === callId && this.state.phase === 'connecting') {
+        this.emit({ ...this.state });
+      }
+    };
 
     this.pc = pc;
     return {
@@ -522,6 +777,7 @@ export class FederatedCallEngine {
     }
 
     this.queuedRemoteIce = [];
+    this.answerReceived = false;
     this.emit({
       callId,
       peer,
@@ -553,8 +809,9 @@ export class FederatedCallEngine {
 
       await waitForInitialDirectIce(pc, ICE_BUNDLE_WAIT_MS);
       const rawOfferSdp = pc.localDescription?.sdp || offer.sdp || '';
-      // Keep direct/mesh/STUN candidates in initial SDP; delay TURN relay candidates by 2.2s
-      const bundledOfferSdp = stripRelayCandidatesFromSdp(rawOfferSdp);
+      const keepOpen = turnActive || pc.iceGatheringState !== 'complete' || this.delayedRelayIce.length > 0;
+      const bundledOfferSdp = prepareInitialSdp(rawOfferSdp, keepOpen);
+      this.recordBundledSdpCandidates(bundledOfferSdp);
 
       const currentState = this.state as ActiveCallState | null;
       if (!currentState || currentState.callId !== callId) {
@@ -592,7 +849,25 @@ export class FederatedCallEngine {
     }
   }
 
-  public async handleIncomingSignal(
+  public handleIncomingSignal(
+    sender: ContactRecord,
+    signal: Extract<
+      DecryptedEnvelopeContent,
+      { kind: 'call_offer' | 'call_answer' | 'call_ice' | 'call_end' }
+    >
+  ): Promise<void> {
+    this.signalQueue = this.signalQueue
+      .then(() => this.processIncomingSignal(sender, signal))
+      .catch((err) => {
+        if (this.state && this.state.callId === signal.callId && this.state.phase !== 'active') {
+          const reason = err instanceof Error ? err.message : 'Call signaling error.';
+          this.emit({ ...this.state, error: reason });
+        }
+      });
+    return this.signalQueue;
+  }
+
+  private async processIncomingSignal(
     sender: ContactRecord,
     signal: Extract<
       DecryptedEnvelopeContent,
@@ -600,6 +875,39 @@ export class FederatedCallEngine {
     >
   ): Promise<void> {
     if (signal.kind === 'call_offer') {
+      // Handle mid-call ICE restart renegotiation for the SAME callId!
+      if (this.state && this.state.callId === signal.callId && this.pc) {
+        try {
+          this.recordRemoteSdpCandidates(signal.sdp);
+          await this.pc.setRemoteDescription({ type: 'offer', sdp: signal.sdp });
+          const answer = await this.pc.createAnswer();
+          await this.pc.setLocalDescription(answer);
+          await waitForInitialDirectIce(this.pc, ICE_BUNDLE_WAIT_MS);
+          const rawAns = this.pc.localDescription?.sdp || answer.sdp || '';
+          const preparedAns = prepareInitialSdp(rawAns, this.pc.iceGatheringState !== 'complete');
+          this.sentCandidateKeys.clear();
+          this.recordBundledSdpCandidates(preparedAns);
+          this.canTrickleDirectIce = true;
+          this.canTrickleRelayIce = true;
+
+          await this.syncEngine.sendCallSignal(sender, {
+            kind: 'call_answer',
+            callId: signal.callId,
+            sdp: preparedAns,
+            timestamp: Date.now(),
+          });
+          for (const c of this.bufferedDirectIce.splice(0)) {
+            this.sendIceCandidate(sender, signal.callId, c);
+          }
+          for (const c of this.delayedRelayIce.splice(0)) {
+            this.sendIceCandidate(sender, signal.callId, c);
+          }
+        } catch {
+          // Ignore failed renegotiation; watchdog handles fallback hint
+        }
+        return;
+      }
+
       if (this.state) {
         void this.syncEngine
           .sendCallSignal(sender, {
@@ -622,6 +930,7 @@ export class FederatedCallEngine {
       const earlyIce = this.earlyRemoteIceByCallId.get(signal.callId) ?? [];
       this.earlyRemoteIceByCallId.delete(signal.callId);
       this.queuedRemoteIce = [...earlyIce];
+      this.answerReceived = false;
 
       this.emit({
         callId: signal.callId,
@@ -651,10 +960,15 @@ export class FederatedCallEngine {
     if (signal.kind === 'call_answer') {
       if (!this.pc || !this.state || this.state.callId !== signal.callId) return;
       this.clearRingTimer();
+      this.answerReceived = true;
+      this.recordRemoteSdpCandidates(signal.sdp);
+
       this.emit({
         ...this.state,
         phase: 'connecting',
-        statusDetail: 'Trying direct & mesh network...',
+        statusDetail: this.iceRestartAttempted
+          ? 'Retrying network path...'
+          : 'Trying direct & mesh network...',
         error: undefined,
       });
       this.startConnectWatchdog(signal.callId);
@@ -665,6 +979,7 @@ export class FederatedCallEngine {
       const allQueued = [...this.queuedRemoteIce, ...early];
       this.queuedRemoteIce = [];
       for (const cand of allQueued) {
+        classifyCandidateInto(this.remoteCounts, cand.candidate);
         await this.pc.addIceCandidate(cand).catch(() => {});
       }
 
@@ -674,12 +989,15 @@ export class FederatedCallEngine {
         this.pc.iceConnectionState === 'completed'
       ) {
         this.markConnected(signal.callId);
+      } else if (this.state && this.state.callId === signal.callId) {
+        this.emit({ ...this.state });
       }
       return;
     }
 
     if (signal.kind === 'call_ice') {
       if (this.pc && this.pc.remoteDescription && this.state?.callId === signal.callId) {
+        classifyCandidateInto(this.remoteCounts, signal.candidate.candidate);
         await this.pc.addIceCandidate(signal.candidate).catch(() => {});
       } else if (
         this.state?.callId === signal.callId ||
@@ -729,6 +1047,7 @@ export class FederatedCallEngine {
       throw new Error('Microphone or camera permission is required to answer.');
     }
 
+    this.answerReceived = true;
     this.emit({
       ...this.state,
       phase: 'connecting',
@@ -748,12 +1067,14 @@ export class FederatedCallEngine {
         pc.addTrack(track, localStream);
       }
 
+      this.recordRemoteSdpCandidates(offer.sdp);
       await pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp });
       const early = this.earlyRemoteIceByCallId.get(offer.callId) ?? [];
       this.earlyRemoteIceByCallId.delete(offer.callId);
       const allQueued = [...this.queuedRemoteIce, ...early];
       this.queuedRemoteIce = [];
       for (const cand of allQueued) {
+        classifyCandidateInto(this.remoteCounts, cand.candidate);
         await pc.addIceCandidate(cand).catch(() => {});
       }
 
@@ -762,7 +1083,9 @@ export class FederatedCallEngine {
 
       await waitForInitialDirectIce(pc, ICE_BUNDLE_WAIT_MS);
       const rawAnswerSdp = pc.localDescription?.sdp || answer.sdp || '';
-      const bundledAnswerSdp = stripRelayCandidatesFromSdp(rawAnswerSdp);
+      const keepOpen = turnActive || pc.iceGatheringState !== 'complete' || this.delayedRelayIce.length > 0;
+      const bundledAnswerSdp = prepareInitialSdp(rawAnswerSdp, keepOpen);
+      this.recordBundledSdpCandidates(bundledAnswerSdp);
 
       if (!this.state || this.state.callId !== offer.callId) return;
       this.emit({
@@ -864,10 +1187,18 @@ export class FederatedCallEngine {
     }
   }
 
+  private clearIceRestartTimer(): void {
+    if (this.iceRestartTimer !== null) {
+      window.clearTimeout(this.iceRestartTimer);
+      this.iceRestartTimer = null;
+    }
+  }
+
   private cleanupMedia(): void {
     this.clearRingTimer();
     this.clearConnectTimer();
     this.clearTurnFallbackTimer();
+    this.clearIceRestartTimer();
     const pcToClose = this.pc;
     this.pc = null;
 
@@ -893,6 +1224,11 @@ export class FederatedCallEngine {
     this.queuedRemoteIce = [];
     this.bufferedDirectIce = [];
     this.delayedRelayIce = [];
+    this.sentCandidateKeys.clear();
+    this.localCounts = emptyCounts();
+    this.remoteCounts = emptyCounts();
+    this.answerReceived = false;
+    this.iceRestartAttempted = false;
     this.canTrickleDirectIce = false;
     this.canTrickleRelayIce = false;
   }

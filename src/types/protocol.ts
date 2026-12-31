@@ -196,6 +196,14 @@ export type DecryptedEnvelopeContent =
       timestamp: number;
     }
   | {
+      kind: 'media_unavailable';
+      transferId: string;
+      fileId: string;
+      messageId: string;
+      reason: 'file_deleted' | 'too_large_for_relay';
+      timestamp: number;
+    }
+  | {
       kind: 'receipt';
       messageIds: string[];
       receiptType: 'delivered' | 'read';

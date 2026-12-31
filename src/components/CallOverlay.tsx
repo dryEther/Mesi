@@ -1,14 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ChevronDown,
+  ChevronUp,
   Lock,
   Mic,
   MicOff,
   Phone,
   PhoneOff,
+  RotateCcw,
   Video,
   VideoOff,
+  Volume2,
 } from 'lucide-react';
-import type { ActiveCallState } from '../network/callEngine';
+import type { ActiveCallState, IceCandidateCounts } from '../network/callEngine';
 import { Avatar } from './Avatar';
 
 interface CallOverlayProps {
@@ -16,6 +20,7 @@ interface CallOverlayProps {
   onAccept: () => void;
   onDecline: () => void;
   onHangup: () => void;
+  onRetry: () => void;
   onToggleMute: () => void;
   onToggleCamera: () => void;
 }
@@ -28,11 +33,21 @@ function formatDuration(sec: number): string {
   return `${m}:${s}`;
 }
 
+function formatCandidateSummary(counts: IceCandidateCounts): string {
+  const parts: string[] = [];
+  if (counts.hostIp > 0) parts.push(`${counts.hostIp} LAN IP`);
+  if (counts.hostMdns > 0) parts.push(`${counts.hostMdns} .local mDNS`);
+  if (counts.srflx > 0) parts.push(`${counts.srflx} STUN`);
+  if (counts.relay > 0) parts.push(`${counts.relay} TURN`);
+  return parts.length > 0 ? parts.join(', ') : 'none';
+}
+
 export const CallOverlay: React.FC<CallOverlayProps> = ({
   call,
   onAccept,
   onDecline,
   onHangup,
+  onRetry,
   onToggleMute,
   onToggleCamera,
 }) => {
@@ -40,6 +55,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const [elapsed, setElapsed] = useState(0);
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
 
   useEffect(() => {
     if (localVideoRef.current && call.localStream) {
@@ -55,9 +72,17 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     }
     if (remoteAudioRef.current && call.remoteStream) {
       remoteAudioRef.current.srcObject = call.remoteStream;
-      void remoteAudioRef.current.play().catch(() => {});
+      remoteAudioRef.current.muted = false;
+      void remoteAudioRef.current
+        .play()
+        .then(() => setAudioBlocked(false))
+        .catch(() => setAudioBlocked(true));
     }
   }, [call.remoteStream, call.mode]);
+
+  useEffect(() => {
+    if (!call.error) setShowDetails(false);
+  }, [call.error]);
 
   useEffect(() => {
     if (call.phase !== 'active' || !call.startedAt) {
@@ -69,6 +94,19 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     const id = window.setInterval(tick, 1000);
     return () => window.clearInterval(id);
   }, [call.phase, call.startedAt]);
+
+  const handleResumeAudio = () => {
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.muted = false;
+      void remoteAudioRef.current
+        .play()
+        .then(() => setAudioBlocked(false))
+        .catch(() => {});
+    }
+    if (remoteVideoRef.current) {
+      void remoteVideoRef.current.play().catch(() => {});
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 bg-[#090B0E] text-[#F3F5F8] flex flex-col justify-between">
@@ -106,9 +144,58 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           {call.phase === 'connecting' && (call.statusDetail || 'Connecting...')}
           {call.phase === 'active' && formatDuration(elapsed)}
         </div>
+
+        {audioBlocked && call.phase === 'active' && (
+          <button
+            type="button"
+            onClick={handleResumeAudio}
+            className="mt-2 min-h-[40px] px-4 rounded-xl bg-[#E2A43B] text-[#090B0E] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Volume2 className="w-4 h-4" />
+            <span>Tap to enable call audio</span>
+          </button>
+        )}
+
         {call.error && (
-          <div className="max-w-sm mt-2 px-3.5 py-2.5 rounded-xl bg-[#E85D5D]/15 border border-[#E85D5D]/40 text-xs text-[#F8A5A5] leading-relaxed">
-            {call.error}
+          <div className="w-full max-w-sm mt-2 px-3.5 py-3 rounded-xl bg-[#E85D5D]/15 border border-[#E85D5D]/40 text-xs text-[#F8A5A5] leading-relaxed text-left space-y-2.5">
+            <p>{call.error}</p>
+
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <button
+                type="button"
+                onClick={onRetry}
+                className="min-h-[36px] px-3 rounded-lg bg-[#F3F5F8]/10 hover:bg-[#F3F5F8]/20 text-[#F3F5F8] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Retry</span>
+              </button>
+
+              {call.diagnostics && (
+                <button
+                  type="button"
+                  onClick={() => setShowDetails((v) => !v)}
+                  className="min-h-[36px] px-2 text-[11px] text-[#F8A5A5]/90 hover:text-[#F3F5F8] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <span>Details</span>
+                  {showDetails ? (
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              )}
+            </div>
+
+            {showDetails && call.diagnostics && (
+              <div className="pt-2 border-t border-[#E85D5D]/25 text-[11px] font-mono text-[#F3F5F8]/80 space-y-1">
+                <div>Local: {formatCandidateSummary(call.diagnostics.local)}</div>
+                <div>Remote: {formatCandidateSummary(call.diagnostics.remote)}</div>
+                <div>
+                  ICE: {call.diagnostics.iceState} · TURN:{' '}
+                  {call.turnActive ? 'enabled' : call.turnBlockedReason || 'off'}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
