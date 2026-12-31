@@ -10,6 +10,7 @@ export interface PeerCallReadiness {
   bestPath: DetectedCallPath | null;
   rttMs?: number;
   winningPair?: string;
+  peerSupportsTwoPhase?: boolean;
   localTurnEnabled: boolean;
   remoteTurnEnabled: boolean;
   peerResponded: boolean;
@@ -37,6 +38,7 @@ interface ActiveProbe {
   localMdnsOnly: boolean;
   remoteMdnsOnly: boolean;
   remoteTurnEnabled: boolean;
+  peerCallProto: number;
   peerResponded: boolean;
   settled: boolean;
   timer: number | null;
@@ -394,6 +396,7 @@ export class PeerPathProbeEngine {
       bestPath: path,
       rttMs,
       winningPair,
+      peerSupportsTwoPhase: probe.peerCallProto >= 2,
       localTurnEnabled: this.localTurnEnabled,
       remoteTurnEnabled: probe.remoteTurnEnabled,
       peerResponded: true,
@@ -408,7 +411,16 @@ export class PeerPathProbeEngine {
     probe.settled = true;
     const localSummary = Array.from(probe.localLabels).join(', ') || 'none';
     const remoteSummary = Array.from(probe.remoteLabels).join(', ') || 'none';
-    const { peer, role, startedAt, remoteTurnEnabled, peerResponded, localMdnsOnly, remoteMdnsOnly } = probe;
+    const {
+      peer,
+      role,
+      startedAt,
+      remoteTurnEnabled,
+      peerCallProto,
+      peerResponded,
+      localMdnsOnly,
+      remoteMdnsOnly,
+    } = probe;
     this.cleanupProbe(probe.probeId);
 
     // A background responder probe can time out if the initiator closed immediately after succeeding;
@@ -426,6 +438,7 @@ export class PeerPathProbeEngine {
       this.emitReadiness(peer.userId, {
         status: 'ready',
         bestPath: 'turn',
+        peerSupportsTwoPhase: peerCallProto >= 2,
         localTurnEnabled: this.localTurnEnabled,
         remoteTurnEnabled,
         peerResponded,
@@ -556,7 +569,7 @@ export class PeerPathProbeEngine {
       iceTransportPolicy: 'all',
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
-      iceCandidatePoolSize: 2,
+      iceCandidatePoolSize: 0,
     });
 
     const probe: ActiveProbe = {
@@ -571,6 +584,7 @@ export class PeerPathProbeEngine {
       localMdnsOnly: false,
       remoteMdnsOnly: false,
       remoteTurnEnabled: false,
+      peerCallProto: 1,
       peerResponded: false,
       settled: false,
       timer: null,
@@ -638,6 +652,7 @@ export class PeerPathProbeEngine {
         probeId,
         sdp,
         turnEnabled: this.localTurnEnabled,
+        callProto: 2,
         timestamp: Date.now(),
       });
 
@@ -665,7 +680,7 @@ export class PeerPathProbeEngine {
         iceTransportPolicy: 'all',
         bundlePolicy: 'max-bundle',
         rtcpMuxPolicy: 'require',
-        iceCandidatePoolSize: 2,
+        iceCandidatePoolSize: 0,
       });
 
       const probe: ActiveProbe = {
@@ -680,6 +695,7 @@ export class PeerPathProbeEngine {
         localMdnsOnly: false,
         remoteMdnsOnly: false,
         remoteTurnEnabled: Boolean(signal.turnEnabled),
+        peerCallProto: Number(signal.callProto || 1),
         peerResponded: true,
         settled: false,
         timer: null,
@@ -756,6 +772,7 @@ export class PeerPathProbeEngine {
           probeId: signal.probeId,
           sdp: ansSdp,
           turnEnabled: this.localTurnEnabled,
+          callProto: 2,
           timestamp: Date.now(),
         });
 
@@ -774,6 +791,7 @@ export class PeerPathProbeEngine {
       if (!probe || probe.settled) return;
       probe.peerResponded = true;
       probe.remoteTurnEnabled = Boolean(signal.turnEnabled);
+      probe.peerCallProto = Number(signal.callProto || 1);
       for (const line of extractCandidateLines(signal.sdp)) {
         this.recordCandidateMeta(probe, 'remote', line);
       }

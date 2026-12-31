@@ -916,6 +916,7 @@ export class FederatedSyncEngine {
     }
 
     let deliveredAtLeastOne = false;
+    let lastError: Error | null = null;
     const matchedTarget = preferredMailboxId
       ? targetContact.devices.find((d) => d.mailboxId === preferredMailboxId)
       : undefined;
@@ -936,7 +937,29 @@ export class FederatedSyncEngine {
         );
         deliveredAtLeastOne = true;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : '';
+        const errObj = err instanceof Error ? err : new Error(String(err || 'delivery_failed'));
+        lastError = errObj;
+        const msg = errObj.message;
+
+        // If a relay rejected priority=call with 403 delivery_unauthorized (e.g. discoverable account
+        // with missing/stale delivery token), immediately retry at priority=normal so calls still deliver!
+        if (priority === 'call' && msg.includes('delivery_unauthorized')) {
+          try {
+            await this.encryptAndForwardToDevice(
+              targetContact,
+              devRef.mailboxId,
+              content,
+              'normal',
+              bundleCache
+            );
+            deliveredAtLeastOne = true;
+            continue;
+          } catch (retryErr) {
+            lastError =
+              retryErr instanceof Error ? retryErr : new Error(String(retryErr || 'delivery_failed'));
+          }
+        }
+
         if (!deliveredAtLeastOne && (msg.includes('mailbox_not_found') || msg.includes('404'))) {
           bundleCache = await fetchUserBundleViaHomeRelay({
             homeRelayUrl: this.identity.homeRelayUrl,
@@ -974,7 +997,7 @@ export class FederatedSyncEngine {
     }
 
     if (!deliveredAtLeastOne) {
-      throw new Error('Could not forward encrypted envelope to recipient device.');
+      throw lastError ?? new Error('Could not forward encrypted envelope to recipient device.');
     }
   }
 

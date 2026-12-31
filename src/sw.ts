@@ -4,13 +4,23 @@ declare const self: ServiceWorkerGlobalScope & {
   __WB_MANIFEST: Array<string | { url: string; revision: string | null }>;
 };
 
-const CACHE_NAME = 'meshvault-v2-precache';
+const manifestEntries = self.__WB_MANIFEST || [];
+const manifestSig = manifestEntries
+  .map((entry) => (typeof entry === 'string' ? entry : `${entry.url}:${entry.revision || ''}`))
+  .join('|');
+let hash = 2166136261;
+for (let i = 0; i < manifestSig.length; i++) {
+  hash ^= manifestSig.charCodeAt(i);
+  hash = Math.imul(hash, 16777619);
+}
+const CACHE_NAME = `meshvault-v3-${(hash >>> 0).toString(36)}`;
 
-const precacheUrls: string[] = (self.__WB_MANIFEST || []).map((entry) =>
+const precacheUrls: string[] = manifestEntries.map((entry) =>
   typeof entry === 'string' ? entry : entry.url
 );
 
 self.addEventListener('install', (event) => {
+  void self.skipWaiting();
   event.waitUntil(
     (async () => {
       try {
@@ -43,7 +53,8 @@ self.addEventListener('message', (event) => {
   }
 });
 
-// Cache-first for precached app shell assets; network-only for federated relay APIs
+// Network-first for HTML navigations so PWAs always pick up new builds immediately when online;
+// cache-first for hashed immutable static assets; network-only for relay APIs.
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
@@ -51,6 +62,31 @@ self.addEventListener('fetch', (event) => {
 
   // Never cache federated relay API calls or WebSocket upgrades
   if (url.origin !== self.location.origin || url.pathname.startsWith('/v1/')) {
+    return;
+  }
+
+  const isNavigation =
+    req.mode === 'navigate' || url.pathname === '/' || url.pathname.endsWith('.html');
+
+  if (isNavigation) {
+    event.respondWith(
+      (async () => {
+        const cache = await caches.open(CACHE_NAME);
+        try {
+          const fresh = await fetch(req, { cache: 'no-cache' });
+          if (fresh.ok) {
+            void cache.put(req, fresh.clone());
+          }
+          return fresh;
+        } catch {
+          const cached =
+            (await cache.match(req, { ignoreSearch: true })) ||
+            (await cache.match('./index.html'));
+          if (cached) return cached;
+          throw new Error('Offline and app shell not cached');
+        }
+      })()
+    );
     return;
   }
 

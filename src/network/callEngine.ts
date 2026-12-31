@@ -33,7 +33,11 @@ export interface IceCandidateCounts {
   relay: number;
 }
 
+export const CALL_ENGINE_BUILD = 'v2.4-hybrid';
+
 export interface CallDiagnostics {
+  build: string;
+  protocolMode: '2-phase' | 'compat-v1';
   local: IceCandidateCounts;
   remote: IceCandidateCounts;
   localInterfaces: string;
@@ -47,6 +51,7 @@ export interface CallDiagnostics {
   restarted: boolean;
   iceAddErrors: number;
   probeSummary?: string;
+  trace: string[];
 }
 
 export interface ActiveCallState {
@@ -328,11 +333,16 @@ export class FederatedCallEngine {
 
   private activePreferredPath: DetectedCallPath | null = null;
   private activeProbeSummary: string | undefined = undefined;
+  private peerUsesLegacyCompat = false;
 
-  // Live diagnostics
+  // Live diagnostics & event trace
+  private callStartedAt = 0;
+  private traceLog: string[] = [];
   private phaseStep = 'idle';
   private localCounts: IceCandidateCounts = emptyCounts();
   private remoteCounts: IceCandidateCounts = emptyCounts();
+  private countedLocalKeys = new Set<string>();
+  private countedRemoteKeys = new Set<string>();
   private localLabels = new Set<string>();
   private remoteLabels = new Set<string>();
   private answerReceived = false;
@@ -369,8 +379,19 @@ export class FederatedCallEngine {
     this.localTurnEnabled = enabled;
   }
 
+  private logTrace(event: string): void {
+    const base = this.callStartedAt || Date.now();
+    const sec = ((Date.now() - base) / 1000).toFixed(1);
+    this.traceLog.push(`${sec}s ${event}`);
+    if (this.traceLog.length > 24) {
+      this.traceLog = this.traceLog.slice(-24);
+    }
+  }
+
   private buildDiagnostics(): CallDiagnostics {
     return {
+      build: CALL_ENGINE_BUILD,
+      protocolMode: this.peerUsesLegacyCompat ? 'compat-v1' : '2-phase',
       local: { ...this.localCounts },
       remote: { ...this.remoteCounts },
       localInterfaces: Array.from(this.localLabels).join(', ') || 'none',
@@ -384,6 +405,7 @@ export class FederatedCallEngine {
       restarted: this.iceRestartAttempted,
       iceAddErrors: this.iceAddErrors,
       probeSummary: this.activeProbeSummary,
+      trace: [...this.traceLog],
     };
   }
 
@@ -454,6 +476,25 @@ export class FederatedCallEngine {
     if (batch.length === 0) return;
 
     const targetMailboxId = this.targetMailboxId;
+    if (this.peerUsesLegacyCompat) {
+      // Legacy peers only understand individual call_ice messages
+      for (const candidate of batch) {
+        void this.syncEngine
+          .sendCallSignal(
+            peer,
+            {
+              kind: 'call_ice',
+              callId,
+              candidate,
+              timestamp: Date.now(),
+            },
+            { targetMailboxId }
+          )
+          .catch(() => {});
+      }
+      return;
+    }
+
     void this.syncEngine
       .sendCallSignal(
         peer,
@@ -468,17 +509,33 @@ export class FederatedCallEngine {
       .catch(() => {});
   }
 
+  private recordLocalCandidateOnce(sdpMid: string, line?: string): void {
+    if (!line) return;
+    const key = `${sdpMid}|${normalizeCandidateCore(line)}`;
+    if (this.countedLocalKeys.has(key)) return;
+    this.countedLocalKeys.add(key);
+    recordCandidateStats(this.localCounts, this.localLabels, line);
+  }
+
+  private recordRemoteCandidateOnce(sdpMid: string, line?: string): void {
+    if (!line) return;
+    const key = `${sdpMid}|${normalizeCandidateCore(line)}`;
+    if (this.countedRemoteKeys.has(key)) return;
+    this.countedRemoteKeys.add(key);
+    recordCandidateStats(this.remoteCounts, this.remoteLabels, line);
+  }
+
   private recordBundledSdpCandidates(sdp: string): void {
     for (const item of extractSdpCandidatesWithMid(sdp)) {
       const key = `${item.sdpMid}|${normalizeCandidateCore(item.line)}`;
       this.sentCandidateKeys.add(key);
-      recordCandidateStats(this.localCounts, this.localLabels, item.line);
+      this.recordLocalCandidateOnce(item.sdpMid, item.line);
     }
   }
 
   private recordRemoteSdpCandidates(sdp: string): void {
     for (const item of extractSdpCandidatesWithMid(sdp)) {
-      recordCandidateStats(this.remoteCounts, this.remoteLabels, item.line);
+      this.recordRemoteCandidateOnce(item.sdpMid, item.line);
     }
   }
 
@@ -676,6 +733,7 @@ export class FederatedCallEngine {
     this.clearCalleeFailGraceTimer();
     this.delayedRelayIce = [];
     this.phaseStep = 'active';
+    this.logTrace('active');
 
     if (this.state.phase !== 'active' || this.state.error) {
       this.emit({
@@ -843,7 +901,7 @@ export class FederatedCallEngine {
       iceTransportPolicy: 'all',
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
-      iceCandidatePoolSize: 2,
+      iceCandidatePoolSize: 0,
     });
 
     this.remoteStream = new MediaStream();
@@ -851,6 +909,8 @@ export class FederatedCallEngine {
     this.delayedRelayIce = [];
     this.pendingBatchOut = [];
     this.sentCandidateKeys.clear();
+    this.countedLocalKeys.clear();
+    this.countedRemoteKeys.clear();
     this.localCounts = emptyCounts();
     this.remoteCounts = emptyCounts();
     this.localLabels.clear();
@@ -865,7 +925,8 @@ export class FederatedCallEngine {
     pc.onicecandidate = (event) => {
       if (!event.candidate) return;
       const candidate = event.candidate.toJSON();
-      recordCandidateStats(this.localCounts, this.localLabels, candidate.candidate);
+      const mid = candidate.sdpMid ?? (typeof candidate.sdpMLineIndex === 'number' ? String(candidate.sdpMLineIndex) : '');
+      this.recordLocalCandidateOnce(mid, candidate.candidate);
       const isRelay = isRelayCandidateStr(candidate.candidate);
 
       if (isRelay) {
@@ -883,18 +944,6 @@ export class FederatedCallEngine {
         return;
       }
       this.queueIceForBatchSend(peer, callId, candidate);
-    };
-
-    pc.ondatachannel = (ev) => {
-      ev.channel.onopen = () => {
-        if (
-          this.state?.callId === callId &&
-          pc.iceConnectionState !== 'failed' &&
-          pc.connectionState !== 'failed'
-        ) {
-          this.markConnected(callId);
-        }
-      };
     };
 
     pc.ontrack = (event) => {
@@ -924,6 +973,7 @@ export class FederatedCallEngine {
       if (!this.state || this.state.callId !== callId) return;
       const conn = pc.connectionState;
       const ice = pc.iceConnectionState;
+      this.logTrace(`ice:${ice}/conn:${conn}`);
 
       if (conn === 'connected' || ice === 'connected' || ice === 'completed') {
         this.markConnected(callId);
@@ -1001,7 +1051,8 @@ export class FederatedCallEngine {
   private async addRemoteCandidates(pc: RTCPeerConnection, list: RTCIceCandidateInit[]): Promise<void> {
     for (const cand of list) {
       if (!cand?.candidate) continue;
-      recordCandidateStats(this.remoteCounts, this.remoteLabels, cand.candidate);
+      const mid = cand.sdpMid ?? (typeof cand.sdpMLineIndex === 'number' ? String(cand.sdpMLineIndex) : '');
+      this.recordRemoteCandidateOnce(mid, cand.candidate);
       try {
         await pc.addIceCandidate(cand);
       } catch {
@@ -1046,10 +1097,17 @@ export class FederatedCallEngine {
     this.targetMailboxId = undefined;
     this.queuedRemoteIce = [];
     this.answerReceived = false;
+    this.callStartedAt = Date.now();
+    this.traceLog = [];
     this.activePreferredPath =
       readiness?.bestPath ?? (this.localTurnEnabled ? 'turn' : null);
     this.activeProbeSummary = this.formatProbeSummary(readiness);
-    this.phaseStep = 'ring_sent';
+    // Use 2-phase call_ring when the peer advertised callProto=2 in path probe;
+    // otherwise use legacy-compatible full-ICE call_offer so older/cached clients still ring & connect!
+    const useTwoPhase = readiness?.peerSupportsTwoPhase === true;
+    this.peerUsesLegacyCompat = !useTwoPhase;
+    this.phaseStep = useTwoPhase ? 'ring_sent' : 'compat_offer_creating';
+    this.logTrace(`start(${useTwoPhase ? '2-phase' : 'compat-v1'},path=${this.activePreferredPath || 'none'})`);
 
     this.emit({
       callId,
@@ -1069,14 +1127,52 @@ export class FederatedCallEngine {
     });
 
     try {
-      await this.syncEngine.sendCallSignal(peer, {
-        kind: 'call_ring',
-        callId,
-        mode,
-        mediaKeyB64,
-        preferredPath: this.activePreferredPath,
-        timestamp: Date.now(),
-      });
+      if (useTwoPhase) {
+        await this.syncEngine.sendCallSignal(peer, {
+          kind: 'call_ring',
+          callId,
+          mode,
+          mediaKeyB64,
+          preferredPath: this.activePreferredPath,
+          timestamp: Date.now(),
+        });
+        this.logTrace('ring_sent');
+      } else {
+        // Legacy-compatible path: send full-ICE call_offer directly so older clients ring immediately
+        const { pc, turnActive, turnBlockedReason } = await this.createPeerConnection(peer, callId);
+        for (const track of localStream.getTracks()) {
+          pc.addTrack(track, localStream);
+        }
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        await waitForFullIce(pc, ICE_FULL_GATHER_WAIT_MS, this.activePreferredPath);
+        const currentState = this.state as ActiveCallState | null;
+        if (!currentState || currentState.callId !== callId || this.pc !== pc) return;
+
+        const rawOfferSdp = pc.localDescription?.sdp || offer.sdp || '';
+        const stripRelays = this.activePreferredPath !== 'turn';
+        const bundledOfferSdp = prepareInitialSdp(rawOfferSdp, stripRelays);
+        this.recordBundledSdpCandidates(bundledOfferSdp);
+        this.phaseStep = 'offer_sent';
+        this.logTrace(`compat_offer_sent(${Array.from(this.localLabels).join('+') || 'none'})`);
+
+        this.emit({
+          ...currentState,
+          turnActive,
+          turnBlockedReason,
+          strictPqActive: false,
+        });
+
+        await this.syncEngine.sendCallSignal(peer, {
+          kind: 'call_offer',
+          callId,
+          mode,
+          sdp: bundledOfferSdp,
+          mediaKeyB64,
+          timestamp: Date.now(),
+        });
+        this.flushDirectIceAndScheduleTurn(peer, callId);
+      }
 
       this.clearRingTimer();
       this.ringTimer = window.setTimeout(() => {
@@ -1107,6 +1203,7 @@ export class FederatedCallEngine {
     this.clearRingTimer();
     this.targetMailboxId = targetMailboxId;
     this.phaseStep = 'creating_offer';
+    this.logTrace('accept_rx');
 
     this.emit({
       ...this.state,
@@ -1119,20 +1216,10 @@ export class FederatedCallEngine {
     try {
       const { pc, turnActive, turnBlockedReason } = await this.createPeerConnection(peer, callId);
 
-      // Pure Unified Plan: add local media tracks + bundled control DataChannel
+      // Standard Unified Plan: add local media tracks cleanly (minimal RFC-compliant media SDP)
       for (const track of this.localStream.getTracks()) {
         pc.addTrack(track, this.localStream);
       }
-      const ctrlDc = pc.createDataChannel('mv-call-ctrl', { ordered: false });
-      ctrlDc.onopen = () => {
-        if (
-          this.state?.callId === callId &&
-          pc.iceConnectionState !== 'failed' &&
-          pc.connectionState !== 'failed'
-        ) {
-          this.markConnected(callId);
-        }
-      };
 
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
@@ -1145,6 +1232,7 @@ export class FederatedCallEngine {
       const bundledOfferSdp = prepareInitialSdp(rawOfferSdp, stripRelays);
       this.recordBundledSdpCandidates(bundledOfferSdp);
       this.phaseStep = 'offer_sent';
+      this.logTrace(`offer_sent(${Array.from(this.localLabels).join('+') || 'none'})`);
 
       this.emit({
         ...this.state,
@@ -1169,6 +1257,7 @@ export class FederatedCallEngine {
       this.flushDirectIceAndScheduleTurn(peer, callId);
     } catch (err) {
       const reason = err instanceof Error ? err.message : 'Could not negotiate call.';
+      this.logTrace(`offer_err:${reason}`);
       if (this.state && this.state.callId === callId) {
         this.emit({ ...this.state, error: reason });
       }
@@ -1187,30 +1276,19 @@ export class FederatedCallEngine {
     if (!this.state || this.state.callId !== callId || !this.localStream) return;
     this.targetMailboxId = callerMailboxId;
     this.phaseStep = 'creating_answer';
+    this.logTrace('offer_rx');
 
     try {
       const { pc, turnActive, turnBlockedReason } = await this.createPeerConnection(sender, callId);
 
       this.recordRemoteSdpCandidates(offerSdp);
+      this.logTrace(`offer_cands(${Array.from(this.remoteLabels).join('+') || 'none'})`);
       await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
 
-      // Deterministic Unified Plan transceiver binding (safe across Chrome, Safari, iOS, Firefox)
+      // Standard Unified Plan: pc.addTrack after setRemoteDescription attaches cleanly to matching
+      // recvonly transceivers with proper msid stream binding across Chrome, Safari, iOS, and Firefox.
       for (const track of this.localStream.getTracks()) {
-        const match = pc
-          .getTransceivers()
-          .find(
-            (t) =>
-              t.receiver.track?.kind === track.kind &&
-              !t.sender.track &&
-              t.direction !== 'stopped' &&
-              t.currentDirection !== 'stopped'
-          );
-        if (match) {
-          await match.sender.replaceTrack(track);
-          match.direction = 'sendrecv';
-        } else {
-          pc.addTrack(track, this.localStream);
-        }
+        pc.addTrack(track, this.localStream);
       }
 
       const early = this.earlyRemoteIceByCallId.get(callId) ?? [];
@@ -1230,6 +1308,7 @@ export class FederatedCallEngine {
       this.recordBundledSdpCandidates(bundledAnswerSdp);
       this.phaseStep = 'answer_sent';
       this.answerReceived = true;
+      this.logTrace(`answer_sent(${Array.from(this.localLabels).join('+') || 'none'})`);
 
       this.emit({
         ...this.state,
@@ -1261,6 +1340,7 @@ export class FederatedCallEngine {
       }
     } catch (err) {
       const reason = err instanceof Error ? err.message : 'Could not answer call.';
+      this.logTrace(`answer_err:${reason}`);
       if (this.state && this.state.callId === callId) {
         this.emit({ ...this.state, error: reason });
       }
@@ -1502,6 +1582,10 @@ export class FederatedCallEngine {
       this.answerReceived = true;
       this.phaseStep = 'answer_received';
       this.recordRemoteSdpCandidates(signal.sdp);
+      this.logTrace(`answer_rx(${Array.from(this.remoteLabels).join('+') || 'none'})`);
+      if (this.state.phase === 'calling') {
+        this.startConnectWatchdog(signal.callId);
+      }
 
       this.emit({
         ...this.state,
@@ -1601,10 +1685,14 @@ export class FederatedCallEngine {
 
     this.localStream = localStream;
     this.targetMailboxId = callerMailboxId;
+    this.callStartedAt = Date.now();
+    this.traceLog = [];
+    this.peerUsesLegacyCompat = !ring;
     this.activePreferredPath =
       readiness?.bestPath ?? ring?.preferredPath ?? (this.localTurnEnabled ? 'turn' : null);
     this.activeProbeSummary = this.formatProbeSummary(readiness);
     this.phaseStep = ring ? 'accepted' : 'legacy_answering';
+    this.logTrace(`accept(${ring ? '2-phase' : 'compat-v1'},path=${this.activePreferredPath || 'none'})`);
 
     this.emit({
       ...this.state,
@@ -1626,8 +1714,10 @@ export class FederatedCallEngine {
           },
           { targetMailboxId: callerMailboxId }
         );
+        this.logTrace('accept_sent');
       } catch (err) {
         const reason = err instanceof Error ? err.message : 'Could not accept call.';
+        this.logTrace(`accept_err:${reason}`);
         if (this.state && this.state.callId === callId) {
           this.emit({ ...this.state, error: reason });
         }
@@ -1782,6 +1872,8 @@ export class FederatedCallEngine {
     this.delayedRelayIce = [];
     this.pendingBatchOut = [];
     this.sentCandidateKeys.clear();
+    this.countedLocalKeys.clear();
+    this.countedRemoteKeys.clear();
     this.localCounts = emptyCounts();
     this.remoteCounts = emptyCounts();
     this.localLabels.clear();
@@ -1793,6 +1885,9 @@ export class FederatedCallEngine {
     this.canTrickleRelayIce = false;
     this.activePreferredPath = null;
     this.activeProbeSummary = undefined;
+    this.peerUsesLegacyCompat = false;
+    this.callStartedAt = 0;
+    this.traceLog = [];
     this.phaseStep = 'idle';
   }
 

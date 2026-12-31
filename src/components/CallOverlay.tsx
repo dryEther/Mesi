@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   Lock,
   Mic,
   MicOff,
@@ -57,6 +59,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   const [elapsed, setElapsed] = useState(0);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
+  const [copiedReport, setCopiedReport] = useState(false);
 
   useEffect(() => {
     if (localVideoRef.current && call.localStream) {
@@ -189,6 +192,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             {showDetails && call.diagnostics && (
               <div className="pt-2 border-t border-[#E85D5D]/25 text-[11px] font-mono text-[#F3F5F8]/80 space-y-1">
                 <div>
+                  Build: {call.diagnostics.build} · Mode: {call.diagnostics.protocolMode} · Dir:{' '}
+                  {call.direction}
+                </div>
+                <div>
                   Local:{' '}
                   {call.diagnostics.localInterfaces !== 'none'
                     ? call.diagnostics.localInterfaces
@@ -211,6 +218,42 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                 {call.diagnostics.iceAddErrors > 0 && (
                   <div>ICE errors: {call.diagnostics.iceAddErrors}</div>
                 )}
+                {call.diagnostics.trace.length > 0 && (
+                  <div className="pt-1 text-[10px] text-[#C8D0DC]/80 break-words">
+                    Trace: {call.diagnostics.trace.join(' → ')}
+                  </div>
+                )}
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const d = call.diagnostics!;
+                      const report = [
+                        `MeshVault Call Report (${d.build} / ${d.protocolMode} / ${call.direction} / ${call.mode})`,
+                        `Error: ${call.error || 'unknown'}`,
+                        `Local: ${d.localInterfaces} (${formatCandidateSummary(d.local)})`,
+                        `Remote: ${d.remoteInterfaces} (${formatCandidateSummary(d.remote)})`,
+                        `State: step=${d.phaseStep} sig=${d.signalingState} ice=${d.iceState} conn=${d.connState} gather=${d.gatheringState} ans=${d.answerReceived} restart=${d.restarted} iceErr=${d.iceAddErrors}`,
+                        `TURN: ${call.turnActive ? 'enabled' : call.turnBlockedReason || 'off'} · CrossRelay: ${call.isCrossRelay}`,
+                        d.probeSummary ? `Probe: ${d.probeSummary}` : null,
+                        d.trace.length > 0 ? `Trace: ${d.trace.join(' -> ')}` : null,
+                      ]
+                        .filter(Boolean)
+                        .join('\n');
+                      await navigator.clipboard.writeText(report).catch(() => {});
+                      setCopiedReport(true);
+                      window.setTimeout(() => setCopiedReport(false), 2000);
+                    }}
+                    className="min-h-[30px] px-2.5 rounded-md bg-[#F3F5F8]/10 hover:bg-[#F3F5F8]/20 text-[#F3F5F8] text-[10px] font-sans font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {copiedReport ? (
+                      <Check className="w-3 h-3 text-[#34C77B]" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    <span>{copiedReport ? 'Copied report' : 'Copy diagnostic report'}</span>
+                  </button>
+                </div>
               </div>
             )}
           </div>

@@ -265,6 +265,7 @@ export type DecryptedEnvelopeContent =
       probeId: string;
       sdp: string;
       turnEnabled: boolean;
+      callProto?: number;
       timestamp: number;
     }
   | {
@@ -272,6 +273,7 @@ export type DecryptedEnvelopeContent =
       probeId: string;
       sdp: string;
       turnEnabled: boolean;
+      callProto?: number;
       timestamp: number;
     }
   | {
