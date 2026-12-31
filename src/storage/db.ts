@@ -102,6 +102,7 @@ export interface LocalAppSettings {
   pushEnabled: boolean;
   strictPqCalls: boolean;
   readReceipts: boolean;
+  autoDownloadMedia: boolean;
   allowUsernameSearch: boolean;
   lastBackupAt?: number;
   customRelays: string[];
@@ -111,6 +112,7 @@ export const DEFAULT_APP_SETTINGS: LocalAppSettings = {
   pushEnabled: false,
   strictPqCalls: false,
   readReceipts: true,
+  autoDownloadMedia: true,
   allowUsernameSearch: false,
   customRelays: [],
 };
@@ -383,11 +385,13 @@ export async function encryptVaultBackupSnapshot(
     handle: identity.handle,
     homeRelayUrl: identity.homeRelayUrl,
     displayName: identity.displayName,
+    avatarDataUrl: identity.avatarDataUrl,
     contacts: contacts.map((c) => ({
       userId: c.userId,
       handle: c.handle,
       homeRelayUrl: c.homeRelayUrl,
       displayName: c.displayName,
+      avatarDataUrl: c.avatarDataUrl,
       userPublicKeys: c.userPublicKeys,
       deliveryToken: c.deliveryToken,
       verified: c.verified,

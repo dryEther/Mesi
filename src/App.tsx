@@ -57,6 +57,7 @@ import { AddContactSheet } from './components/AddContactSheet';
 import { SafetyNumberModal } from './components/SafetyNumberModal';
 import { CallOverlay } from './components/CallOverlay';
 import { SettingsView } from './components/SettingsView';
+import { Avatar } from './components/Avatar';
 
 type NavTab = 'chats' | 'calls' | 'contacts' | 'settings';
 
@@ -110,11 +111,16 @@ export function App() {
   const callEngineRef = useRef<FederatedCallEngine | null>(null);
   const mediaEngineRef = useRef<SenderHostedMediaEngine | null>(null);
   const activePeerRef = useRef<string | null>(null);
+  const autoDownloadRef = useRef<boolean>(DEFAULT_APP_SETTINGS.autoDownloadMedia);
 
   useEffect(() => {
     activePeerRef.current = activePeerId;
     syncEngineRef.current?.setActivePeer(activePeerId);
   }, [activePeerId]);
+
+  useEffect(() => {
+    autoDownloadRef.current = settings.autoDownloadMedia;
+  }, [settings.autoDownloadMedia]);
 
   // Boot local encrypted vault
   useEffect(() => {
@@ -195,9 +201,21 @@ export function App() {
       onContactsChanged: () => {
         void reloadContacts();
       },
-      onMessageReceived: (msg) => {
+      onMessageReceived: (msg, contact) => {
         if (activePeerRef.current === msg.peerUserId) {
           void reloadActiveMessages(msg.peerUserId);
+        }
+        // Automatically download incoming media as soon as it arrives
+        if (
+          autoDownloadRef.current &&
+          msg.kind === 'media' &&
+          msg.media &&
+          msg.direction === 'incoming' &&
+          msg.media.transferState === 'available'
+        ) {
+          void mediaEngineRef.current
+            ?.requestMediaFromSender(contact, msg.id, msg.media.fileId)
+            .catch(() => {});
         }
       },
       onMessageStatusChanged: (peerUserId) => {
@@ -306,6 +324,22 @@ export function App() {
         void syncEngineRef.current?.sendReadReceipt(updated, unreadIncomingIds);
       }
     }
+
+    // Automatically pull any pending incoming media when opening a conversation
+    if (autoDownloadRef.current && mediaEngineRef.current) {
+      for (const m of msgs) {
+        if (
+          m.kind === 'media' &&
+          m.media &&
+          m.direction === 'incoming' &&
+          m.media.transferState === 'available'
+        ) {
+          void mediaEngineRef.current
+            .requestMediaFromSender(contact, m.id, m.media.fileId)
+            .catch(() => {});
+        }
+      }
+    }
   };
 
   const handleAddContact = async (contact: ContactRecord) => {
@@ -328,11 +362,16 @@ export function App() {
     await reloadActiveMessages(activeContact.userId);
   };
 
-  const handleRequestMedia = async (msg: MessageRecord) => {
+  const handleRequestMedia = async (msg: MessageRecord, force = false) => {
     if (!activeContact || !mediaEngineRef.current || !msg.media) return;
     try {
       setToastError(null);
-      await mediaEngineRef.current.requestMediaFromSender(activeContact, msg.id, msg.media.fileId);
+      await mediaEngineRef.current.requestMediaFromSender(
+        activeContact,
+        msg.id,
+        msg.media.fileId,
+        { force }
+      );
     } catch (err) {
       setToastError(err instanceof Error ? err.message : 'Unable to request file.');
     }
@@ -362,6 +401,21 @@ export function App() {
   const handleUpdateSettings = async (next: LocalAppSettings) => {
     setSettings(next);
     await saveAppSettings(next);
+  };
+
+  const handleUpdateAvatar = async (avatarDataUrl: string | undefined) => {
+    if (!identity) return;
+    const updatedIdentity: UserIdentitySecrets = {
+      ...identity,
+      avatarDataUrl,
+    };
+    setIdentity(updatedIdentity);
+    await saveIdentity(updatedIdentity);
+    syncEngineRef.current?.updateIdentity(updatedIdentity);
+    const latestContacts = await listContacts();
+    if (latestContacts.length > 0) {
+      void syncEngineRef.current?.broadcastProfileUpdate(latestContacts);
+    }
   };
 
   const handleWipeVault = async () => {
@@ -476,14 +530,29 @@ export function App() {
           </nav>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowAddContact(true)}
-          title="Add Contact"
-          className="w-11 h-11 rounded-2xl bg-[#E2A43B] hover:bg-[#EDA93E] text-[#090B0E] flex items-center justify-center transition-colors cursor-pointer"
-        >
-          <Plus className="w-5 h-5" />
-        </button>
+        <div className="flex flex-col items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setNavTab('settings')}
+            title={`${identity.displayName} · Settings`}
+            className="rounded-full focus:outline-none focus:ring-2 focus:ring-[#E2A43B] cursor-pointer"
+          >
+            <Avatar
+              name={identity.displayName}
+              avatarDataUrl={identity.avatarDataUrl}
+              size="md"
+            />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowAddContact(true)}
+            title="Add Contact"
+            className="w-11 h-11 rounded-2xl bg-[#E2A43B] hover:bg-[#EDA93E] text-[#090B0E] flex items-center justify-center transition-colors cursor-pointer"
+          >
+            <Plus className="w-5 h-5" />
+          </button>
+        </div>
       </aside>
 
       {/* Left Column: Chats / Calls / Contacts List (Hidden on mobile when inside active chat or settings) */}
@@ -594,9 +663,11 @@ export function App() {
                           selected ? 'bg-[#171C24]' : 'hover:bg-[#171C24]/50'
                         }`}
                       >
-                        <div className="w-11 h-11 rounded-full bg-[#171C24] border border-[#232A35] flex items-center justify-center text-sm font-bold text-[#E2A43B] shrink-0">
-                          {contact.displayName.slice(0, 1).toUpperCase()}
-                        </div>
+                        <Avatar
+                          name={contact.displayName}
+                          avatarDataUrl={contact.avatarDataUrl}
+                          size="lg"
+                        />
                         <div className="flex-1 min-w-0">
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-sm font-semibold text-[#F3F5F8] truncate flex items-center gap-1.5">
@@ -657,9 +728,11 @@ export function App() {
                       onClick={() => void openChat(contact)}
                       className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
                     >
-                      <div className="w-10 h-10 rounded-full bg-[#171C24] border border-[#232A35] flex items-center justify-center text-sm font-bold text-[#E2A43B] shrink-0">
-                        {contact.displayName.slice(0, 1).toUpperCase()}
-                      </div>
+                      <Avatar
+                        name={contact.displayName}
+                        avatarDataUrl={contact.avatarDataUrl}
+                        size="md"
+                      />
                       <div className="min-w-0">
                         <div className="text-sm font-semibold truncate flex items-center gap-1.5">
                           <span className="truncate">{contact.displayName}</span>
@@ -715,14 +788,21 @@ export function App() {
                         className="min-h-[64px] px-4 py-3 flex items-center justify-between gap-3"
                       >
                         <div className="flex items-center gap-3 min-w-0">
-                          <div className="w-9 h-9 rounded-full bg-[#171C24] border border-[#232A35] flex items-center justify-center shrink-0">
-                            {log.outcome === 'missed' ? (
-                              <PhoneMissed className="w-4 h-4 text-[#E85D5D]" />
-                            ) : log.direction === 'incoming' ? (
-                              <PhoneIncoming className="w-4 h-4 text-[#34C77B]" />
-                            ) : (
-                              <PhoneOutgoing className="w-4 h-4 text-[#E2A43B]" />
-                            )}
+                          <div className="relative shrink-0">
+                            <Avatar
+                              name={peer?.displayName || log.peerName}
+                              avatarDataUrl={peer?.avatarDataUrl}
+                              size="md"
+                            />
+                            <span className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-[#11151B] border border-[#232A35] flex items-center justify-center">
+                              {log.outcome === 'missed' ? (
+                                <PhoneMissed className="w-2.5 h-2.5 text-[#E85D5D]" />
+                              ) : log.direction === 'incoming' ? (
+                                <PhoneIncoming className="w-2.5 h-2.5 text-[#34C77B]" />
+                              ) : (
+                                <PhoneOutgoing className="w-2.5 h-2.5 text-[#E2A43B]" />
+                              )}
+                            </span>
                           </div>
                           <div className="min-w-0">
                             <div className="text-sm font-semibold truncate">{log.peerName}</div>
@@ -772,6 +852,7 @@ export function App() {
             relayCaps={relayCaps}
             settings={settings}
             onUpdateSettings={handleUpdateSettings}
+            onUpdateAvatar={handleUpdateAvatar}
             onRefreshRelay={() => refreshRelayCaps()}
             onCheckAppUpdate={checkForUpdate}
             updateCheckStatus={updateCheckStatus}

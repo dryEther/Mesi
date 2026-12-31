@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Bell,
+  Camera,
   Check,
   ChevronDown,
   ChevronUp,
@@ -28,6 +29,8 @@ import {
 import { disableWebPushForDevice, enableWebPushForDevice } from '../network/pushManager';
 import { splitRecoveryWords } from '../crypto/seedPhrase';
 import { formatFullHandle, getRelayHost } from '../utils/inviteLink';
+import { cropAndCompressAvatar } from '../utils/mediaHelpers';
+import { Avatar } from './Avatar';
 
 interface SettingsViewProps {
   identity: UserIdentitySecrets;
@@ -36,6 +39,7 @@ interface SettingsViewProps {
   relayCaps: RelayCapabilities | null;
   settings: LocalAppSettings;
   onUpdateSettings: (next: LocalAppSettings) => Promise<void>;
+  onUpdateAvatar: (avatarDataUrl: string | undefined) => Promise<void>;
   onRefreshRelay: () => Promise<void>;
   onCheckAppUpdate: () => Promise<void>;
   updateCheckStatus: string;
@@ -61,6 +65,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   relayCaps,
   settings,
   onUpdateSettings,
+  onUpdateAvatar,
   onRefreshRelay,
   onCheckAppUpdate,
   updateCheckStatus,
@@ -75,10 +80,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [privacyNote, setPrivacyNote] = useState<string | null>(null);
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupNote, setBackupNote] = useState<string | null>(null);
+  const [avatarBusy, setAvatarBusy] = useState(false);
+  const [avatarNote, setAvatarNote] = useState<string | null>(null);
   const [confirmWipe, setConfirmWipe] = useState(false);
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
 
   const fullHandle = formatFullHandle(identity.handle, identity.homeRelayUrl);
   const seedWords = splitRecoveryWords(identity.seedPhrase);
+
+  const handleAvatarSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setAvatarBusy(true);
+    setAvatarNote(null);
+    try {
+      const dataUrl = await cropAndCompressAvatar(file);
+      await onUpdateAvatar(dataUrl);
+      setAvatarNote('Profile photo updated and synced to your contacts.');
+    } catch (err) {
+      setAvatarNote(err instanceof Error ? err.message : 'Could not update profile photo.');
+    } finally {
+      setAvatarBusy(false);
+    }
+  };
+
+  const handleRemoveAvatar = async () => {
+    setAvatarBusy(true);
+    setAvatarNote(null);
+    try {
+      await onUpdateAvatar(undefined);
+      setAvatarNote('Profile photo removed.');
+    } finally {
+      setAvatarBusy(false);
+    }
+  };
 
   const copyText = async (label: string, text: string) => {
     await navigator.clipboard.writeText(text).catch(() => {});
@@ -154,29 +190,83 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <h1 className="text-xl font-bold tracking-tight">Settings</h1>
 
         {/* Profile */}
-        <section className="rounded-2xl bg-[#11151B] border border-[#232A35] p-5 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3.5 min-w-0">
-            <div className="w-12 h-12 rounded-full bg-[#171C24] border border-[#232A35] flex items-center justify-center text-lg font-bold text-[#E2A43B] shrink-0">
-              {identity.displayName.slice(0, 1).toUpperCase()}
+        <section className="rounded-2xl bg-[#11151B] border border-[#232A35] p-5 space-y-4">
+          <input
+            ref={avatarInputRef}
+            type="file"
+            accept="image/*"
+            onChange={handleAvatarSelected}
+            className="hidden"
+          />
+
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => avatarInputRef.current?.click()}
+                disabled={avatarBusy}
+                className="relative group rounded-full focus:outline-none focus:ring-2 focus:ring-[#E2A43B] shrink-0 cursor-pointer"
+                aria-label="Change profile photo"
+              >
+                <Avatar
+                  name={identity.displayName}
+                  avatarDataUrl={identity.avatarDataUrl}
+                  size="xl"
+                />
+                <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full bg-[#E2A43B] text-[#090B0E] border-2 border-[#11151B] flex items-center justify-center">
+                  <Camera className="w-3.5 h-3.5" />
+                </span>
+              </button>
+
+              <div className="min-w-0">
+                <div className="text-base font-semibold truncate">{identity.displayName}</div>
+                <div className="text-xs font-mono text-[#8C96A6] truncate">@{identity.handle}</div>
+              </div>
             </div>
-            <div className="min-w-0">
-              <div className="text-base font-semibold truncate">{identity.displayName}</div>
-              <div className="text-xs font-mono text-[#8C96A6] truncate">@{identity.handle}</div>
-            </div>
+
+            <button
+              type="button"
+              onClick={() => void copyText('handle', fullHandle)}
+              className="min-h-[44px] px-3.5 rounded-xl bg-[#171C24] hover:bg-[#1E2530] border border-[#232A35] text-xs font-medium flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              {copiedKey === 'handle' ? (
+                <Check className="w-4 h-4 text-[#34C77B]" />
+              ) : (
+                <Copy className="w-4 h-4 text-[#8C96A6]" />
+              )}
+              <span>{copiedKey === 'handle' ? 'Copied' : 'Copy Address'}</span>
+            </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void copyText('handle', fullHandle)}
-            className="min-h-[44px] px-3.5 rounded-xl bg-[#171C24] hover:bg-[#1E2530] border border-[#232A35] text-xs font-medium flex items-center gap-1.5 shrink-0 cursor-pointer"
-          >
-            {copiedKey === 'handle' ? (
-              <Check className="w-4 h-4 text-[#34C77B]" />
-            ) : (
-              <Copy className="w-4 h-4 text-[#8C96A6]" />
-            )}
-            <span>{copiedKey === 'handle' ? 'Copied' : 'Copy Address'}</span>
-          </button>
+          <div className="pt-3 border-t border-[#232A35] flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs text-[#8C96A6]">
+              {avatarNote || 'Profile photo is end-to-end encrypted and shared only with your contacts.'}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => avatarInputRef.current?.click()}
+                disabled={avatarBusy}
+                className="min-h-[40px] px-3 rounded-xl bg-[#171C24] hover:bg-[#1E2530] border border-[#232A35] text-xs font-medium text-[#F3F5F8] cursor-pointer disabled:opacity-50"
+              >
+                {avatarBusy
+                  ? 'Saving...'
+                  : identity.avatarDataUrl
+                    ? 'Change Photo'
+                    : 'Add Photo'}
+              </button>
+              {identity.avatarDataUrl && (
+                <button
+                  type="button"
+                  onClick={() => void handleRemoveAvatar()}
+                  disabled={avatarBusy}
+                  className="min-h-[40px] px-3 rounded-xl bg-[#090B0E] hover:bg-[#171C24] border border-[#232A35] text-xs font-medium text-[#8C96A6] hover:text-[#F8A5A5] cursor-pointer disabled:opacity-50"
+                >
+                  Remove
+                </button>
+              )}
+            </div>
+          </div>
         </section>
 
         {/* Notifications & Privacy */}
@@ -225,6 +315,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               }`}
             >
               {privacyBusy ? '...' : settings.allowUsernameSearch ? 'On' : 'Off'}
+            </button>
+          </div>
+
+          <div className="p-5 flex items-center justify-between gap-4">
+            <div className="space-y-0.5">
+              <div className="text-sm font-semibold">Auto-Download Media</div>
+              <p className="text-xs text-[#8C96A6]">
+                Automatically download incoming photos, audio, and files as soon as they arrive.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                void onUpdateSettings({
+                  ...settings,
+                  autoDownloadMedia: !settings.autoDownloadMedia,
+                })
+              }
+              className={`min-h-[44px] px-4 rounded-xl text-xs font-semibold shrink-0 border transition-colors cursor-pointer ${
+                settings.autoDownloadMedia
+                  ? 'bg-[#171C24] border-[#E2A43B]/50 text-[#E2A43B]'
+                  : 'bg-[#090B0E] border-[#232A35] text-[#8C96A6]'
+              }`}
+            >
+              {settings.autoDownloadMedia ? 'On' : 'Off'}
             </button>
           </div>
 

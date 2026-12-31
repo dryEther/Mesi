@@ -9,6 +9,7 @@ import {
   VideoOff,
 } from 'lucide-react';
 import type { ActiveCallState } from '../network/callEngine';
+import { Avatar } from './Avatar';
 
 interface CallOverlayProps {
   call: ActiveCallState;
@@ -114,9 +115,11 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
       {(!call.remoteStream || call.mode === 'audio') && (
         <div className="relative z-10 flex items-center justify-center my-auto">
-          <div className="w-28 h-28 rounded-full bg-[#171C24] border border-[#232A35] flex items-center justify-center text-4xl font-bold text-[#E2A43B]">
-            {call.peer.displayName.slice(0, 1).toUpperCase()}
-          </div>
+          <Avatar
+            name={call.peer.displayName}
+            avatarDataUrl={call.peer.avatarDataUrl}
+            size="2xl"
+          />
         </div>
       )}
 

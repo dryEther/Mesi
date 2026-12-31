@@ -6,16 +6,33 @@ import {
   CheckCheck,
   Clock,
   Download,
+  ExternalLink,
   FileText,
+  Film,
   Lock,
+  Maximize2,
+  Music,
   Paperclip,
   Phone,
+  RefreshCw,
   Send,
   ShieldCheck,
   Video,
 } from 'lucide-react';
 import type { ContactRecord, MessageRecord } from '../types/protocol';
 import { loadLocalMediaBlob } from '../storage/db';
+import {
+  formatMediaBytes,
+  isAudioMedia,
+  isImageMedia,
+  isVideoMedia,
+  openOrShareLocalFile,
+  resolveMediaMimeType,
+  saveLocalFile,
+} from '../utils/mediaHelpers';
+import { Avatar } from './Avatar';
+import { AudioMessagePlayer } from './AudioMessagePlayer';
+import { ImageViewerModal, type ViewerImageItem } from './ImageViewerModal';
 
 interface ChatThreadProps {
   contact: ContactRecord;
@@ -25,19 +42,13 @@ interface ChatThreadProps {
   onBack: () => void;
   onSendText: (text: string) => Promise<void>;
   onSendFile: (file: File) => Promise<void>;
-  onRequestMedia: (msg: MessageRecord) => Promise<void>;
+  onRequestMedia: (msg: MessageRecord, force?: boolean) => Promise<void>;
   onStartCall: (mode: 'audio' | 'video') => void;
   onInspectSafety: () => void;
 }
 
 function formatTime(ts: number): string {
   return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export const ChatThread: React.FC<ChatThreadProps> = ({
@@ -57,15 +68,31 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [preparingFile, setPreparingFile] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [localMediaUrls, setLocalMediaUrls] = useState<Record<string, string>>({});
+  const [viewerImage, setViewerImage] = useState<ViewerImageItem | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const createdUrlsRef = useRef<Record<string, string>>({});
+
+  useEffect(() => {
+    setViewerImage(null);
+  }, [contact.userId]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, contact.userId]);
 
-  // Load any locally-stored encrypted image previews (sender's own sent images or already-downloaded received images)
+  // Revoke all object URLs cleanly on unmount
+  useEffect(() => {
+    const urlsMap = createdUrlsRef.current;
+    return () => {
+      for (const url of Object.values(urlsMap)) {
+        URL.revokeObjectURL(url);
+      }
+    };
+  }, []);
+
+  // Load locally-stored encrypted media blobs (outgoing files or downloaded incoming files)
   useEffect(() => {
     let active = true;
     const needed = messages.filter(
@@ -73,19 +100,20 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         m.kind === 'media' &&
         m.media &&
         (m.direction === 'outgoing' || m.media.transferState === 'downloaded') &&
-        !localMediaUrls[m.media.fileId]
+        !createdUrlsRef.current[m.media.fileId]
     );
     if (needed.length === 0) return;
 
     void (async () => {
       const additions: Record<string, string> = {};
       for (const m of needed) {
-        if (!m.media) continue;
+        if (!m.media || createdUrlsRef.current[m.media.fileId]) continue;
         const blob = await loadLocalMediaBlob(m.media.fileId);
         if (blob) {
-          additions[m.media.fileId] = URL.createObjectURL(
-            new Blob([blob.bytes], { type: blob.mimeType })
-          );
+          const mime = resolveMediaMimeType(blob.mimeType || m.media.mimeType, blob.fileName || m.media.fileName);
+          const url = URL.createObjectURL(new Blob([blob.bytes], { type: mime }));
+          createdUrlsRef.current[m.media.fileId] = url;
+          additions[m.media.fileId] = url;
         }
       }
       if (active && Object.keys(additions).length > 0) {
@@ -96,7 +124,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     return () => {
       active = false;
     };
-  }, [messages, localMediaUrls]);
+  }, [messages]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -130,19 +158,32 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
   };
 
-  const handleMediaAction = async (msg: MessageRecord) => {
-    if (!msg.media) return;
-    const localUrl = localMediaUrls[msg.media.fileId];
-    if (localUrl) {
-      const a = document.createElement('a');
-      a.href = localUrl;
-      a.download = msg.media.fileName;
-      a.click();
-      return;
-    }
-    if (msg.direction === 'incoming') {
-      await onRequestMedia(msg);
-    }
+  const handleOpenWithFile = async (
+    fileId: string,
+    fallbackName: string,
+    fallbackMime: string
+  ): Promise<'shared' | 'downloaded' | 'cancelled'> => {
+    const blob = await loadLocalMediaBlob(fileId);
+    if (!blob) return 'cancelled';
+    return openOrShareLocalFile({
+      fileName: blob.fileName || fallbackName,
+      mimeType: blob.mimeType || fallbackMime,
+      bytes: blob.bytes,
+    });
+  };
+
+  const handleSaveFile = async (
+    fileId: string,
+    fallbackName: string,
+    fallbackMime: string
+  ): Promise<void> => {
+    const blob = await loadLocalMediaBlob(fileId);
+    if (!blob) return;
+    saveLocalFile({
+      fileName: blob.fileName || fallbackName,
+      mimeType: blob.mimeType || fallbackMime,
+      bytes: blob.bytes,
+    });
   };
 
   return (
@@ -163,9 +204,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             onClick={onInspectSafety}
             className="flex items-center gap-3 min-w-0 text-left py-1 rounded-xl hover:bg-[#171C24]/70 px-1.5 transition-colors cursor-pointer"
           >
-            <div className="w-9 h-9 rounded-full bg-[#171C24] border border-[#232A35] flex items-center justify-center text-sm font-semibold text-[#E2A43B] shrink-0">
-              {contact.displayName.slice(0, 1).toUpperCase()}
-            </div>
+            <Avatar name={contact.displayName} avatarDataUrl={contact.avatarDataUrl} size="sm" />
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
                 <span className="text-sm font-semibold text-[#F3F5F8] truncate">
@@ -226,12 +265,33 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           const media = msg.media;
           const localUrl = media ? localMediaUrls[media.fileId] : undefined;
           const pct = mediaProgress[msg.id];
-          const isImage = Boolean(media?.mimeType.startsWith('image/'));
+          const isImage = Boolean(media && isImageMedia(media.mimeType, media.fileName));
+          const isAudio = Boolean(media && isAudioMedia(media.mimeType, media.fileName));
+          const isVideo = Boolean(media && isVideoMedia(media.mimeType, media.fileName));
+          const isReadyLocally = Boolean(
+            media && (isMe || media.transferState === 'downloaded') && localUrl
+          );
+
+          const statusLabel = media
+            ? isMe
+              ? media.transferState === 'downloaded'
+                ? `${formatMediaBytes(media.size)} · Received`
+                : `${formatMediaBytes(media.size)} · Ready on your device`
+              : media.transferState === 'downloaded'
+                ? `${formatMediaBytes(media.size)} · Downloaded`
+                : media.transferState === 'transferring'
+                  ? `Downloading ${pct ?? 0}%...`
+                  : media.transferState === 'requested'
+                    ? 'Auto-downloading · Waiting for sender...'
+                    : media.transferState === 'failed'
+                      ? 'Download interrupted · Tap to retry'
+                      : `${formatMediaBytes(media.size)} · Tap to download`
+            : '';
 
           return (
             <div key={msg.id} className={`flex ${isMe ? 'justify-end' : 'justify-start'}`}>
               <div
-                className={`max-w-[82%] sm:max-w-[68%] rounded-2xl px-3.5 py-2.5 space-y-1.5 ${
+                className={`max-w-[86%] sm:max-w-[70%] rounded-2xl px-3.5 py-2.5 space-y-1.5 ${
                   isMe
                     ? 'bg-[#221D14] border border-[#E2A43B]/30 text-[#F3F5F8] rounded-br-md'
                     : 'bg-[#171C24] border border-[#232A35] text-[#F3F5F8] rounded-bl-md'
@@ -239,58 +299,198 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               >
                 {msg.kind === 'media' && media && (
                   <div className="space-y-2">
-                    {isImage && localUrl ? (
-                      <img
-                        src={localUrl}
-                        alt={media.fileName}
-                        className="max-h-64 rounded-xl object-cover border border-[#232A35]"
-                      />
+                    {/* 1. IMAGES: Inline preview + tap to open full-screen ImageViewerModal */}
+                    {isImage && isReadyLocally && localUrl ? (
+                      <div className="space-y-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setViewerImage({
+                              fileId: media.fileId,
+                              fileName: media.fileName,
+                              mimeType: media.mimeType,
+                              size: media.size,
+                              url: localUrl,
+                            })
+                          }
+                          className="group relative block rounded-xl overflow-hidden border border-[#232A35] focus:outline-none focus:ring-2 focus:ring-[#E2A43B] cursor-pointer"
+                          aria-label={`View image ${media.fileName}`}
+                        >
+                          <img
+                            src={localUrl}
+                            alt={media.fileName}
+                            referrerPolicy="no-referrer"
+                            className="max-h-72 w-auto max-w-full object-cover transition-opacity group-hover:opacity-95"
+                          />
+                          <span className="absolute bottom-2 right-2 w-8 h-8 rounded-lg bg-[#090B0E]/75 backdrop-blur-sm border border-[#232A35] flex items-center justify-center text-[#F3F5F8] opacity-85 group-hover:opacity-100">
+                            <Maximize2 className="w-4 h-4" />
+                          </span>
+                        </button>
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-[#8C96A6]">
+                          <span className="truncate">{media.fileName}</span>
+                          <span className="shrink-0 tabular-nums">
+                            {formatMediaBytes(media.size)}
+                          </span>
+                        </div>
+                      </div>
                     ) : isImage && media.thumbDataUrl ? (
                       <div className="relative rounded-xl overflow-hidden border border-[#232A35]">
                         <img
                           src={media.thumbDataUrl}
                           alt={media.fileName}
-                          className="w-56 h-40 object-cover blur-[2px] opacity-80"
+                          referrerPolicy="no-referrer"
+                          className="w-60 h-44 object-cover blur-[2px] opacity-80"
                         />
                         <button
                           type="button"
-                          onClick={() => void handleMediaAction(msg)}
-                          className="absolute inset-0 bg-black/45 flex flex-col items-center justify-center gap-1.5 text-xs font-semibold text-[#F3F5F8] cursor-pointer"
+                          onClick={() => void onRequestMedia(msg, true)}
+                          className="absolute inset-0 bg-black/50 flex flex-col items-center justify-center gap-1.5 px-3 text-center text-xs font-semibold text-[#F3F5F8] cursor-pointer"
                         >
-                          <Download className="w-5 h-5 text-[#E2A43B]" />
+                          {media.transferState === 'failed' ? (
+                            <RefreshCw className="w-5 h-5 text-[#E2A43B]" />
+                          ) : (
+                            <Download className="w-5 h-5 text-[#E2A43B]" />
+                          )}
                           <span>
                             {media.transferState === 'transferring'
                               ? `Downloading ${pct ?? 0}%`
                               : media.transferState === 'requested'
-                                ? 'Waiting for sender...'
-                                : `Download (${formatBytes(media.size)})`}
+                                ? 'Downloading from sender...'
+                                : media.transferState === 'failed'
+                                  ? 'Retry Download'
+                                  : `Download (${formatMediaBytes(media.size)})`}
                           </span>
                         </button>
                       </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => void handleMediaAction(msg)}
-                        className="w-full min-h-[52px] px-3 py-2 rounded-xl bg-[#090B0E]/70 border border-[#232A35] hover:border-[#E2A43B]/50 flex items-center gap-3 text-left transition-colors cursor-pointer"
-                      >
-                        <FileText className="w-5 h-5 text-[#E2A43B] shrink-0" />
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-medium truncate">{media.fileName}</div>
-                          <div className="text-[11px] text-[#8C96A6]">
-                            {isMe
-                              ? media.transferState === 'downloaded'
-                                ? `${formatBytes(media.size)} · Received`
-                                : `${formatBytes(media.size)} · Ready on your device`
-                              : media.transferState === 'downloaded'
-                                ? `${formatBytes(media.size)} · Tap to save`
-                                : media.transferState === 'transferring'
-                                  ? `Receiving directly (${pct ?? 0}%)...`
-                                  : media.transferState === 'requested'
-                                    ? 'Waiting for sender to come online...'
-                                    : `${formatBytes(media.size)} · Tap to download`}
+                    ) : isAudio && isReadyLocally && localUrl ? (
+                      /* 2. AUDIO: Custom Inline Audio Player */
+                      <AudioMessagePlayer
+                        src={localUrl}
+                        fileName={media.fileName}
+                        size={media.size}
+                        onOpenWith={async () => {
+                          await handleOpenWithFile(media.fileId, media.fileName, media.mimeType);
+                        }}
+                        onSave={async () => {
+                          await handleSaveFile(media.fileId, media.fileName, media.mimeType);
+                        }}
+                      />
+                    ) : isVideo && isReadyLocally && localUrl ? (
+                      /* 3. VIDEO: Inline Video Preview + Open With / Save */
+                      <div className="space-y-2">
+                        <video
+                          src={localUrl}
+                          controls
+                          playsInline
+                          preload="metadata"
+                          className="max-h-64 w-full rounded-xl bg-black border border-[#232A35]"
+                        />
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium text-[#F3F5F8] truncate">
+                              {media.fileName}
+                            </div>
+                            <div className="text-[11px] text-[#8C96A6] tabular-nums">
+                              {formatMediaBytes(media.size)}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleOpenWithFile(
+                                  media.fileId,
+                                  media.fileName,
+                                  media.mimeType
+                                )
+                              }
+                              className="min-h-[36px] px-2.5 rounded-lg bg-[#090B0E]/80 hover:bg-[#1E2530] border border-[#232A35] text-[11px] font-medium text-[#F3F5F8] inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5 text-[#E2A43B]" />
+                              <span>Open With</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleSaveFile(media.fileId, media.fileName, media.mimeType)
+                              }
+                              className="min-h-[36px] px-2.5 rounded-lg bg-[#090B0E]/80 hover:bg-[#1E2530] border border-[#232A35] text-[11px] font-medium text-[#C8D0DC] inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>Save</span>
+                            </button>
                           </div>
                         </div>
-                        <Download className="w-4 h-4 text-[#8C96A6] shrink-0" />
+                      </div>
+                    ) : isReadyLocally ? (
+                      /* 4. DOCUMENTS & GENERAL FILES (Downloaded / Outgoing): Open With Device Apps + Save */
+                      <div className="w-full min-w-[220px] rounded-xl bg-[#090B0E]/75 border border-[#232A35] p-3 space-y-2.5">
+                        <div className="flex items-center gap-3">
+                          <div className="w-10 h-10 rounded-xl bg-[#171C24] border border-[#232A35] flex items-center justify-center shrink-0">
+                            <FileText className="w-5 h-5 text-[#E2A43B]" />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-medium text-[#F3F5F8] truncate">
+                              {media.fileName}
+                            </div>
+                            <div className="text-[11px] text-[#8C96A6] tabular-nums">
+                              {statusLabel}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="pt-2 border-t border-[#232A35]/80 flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleOpenWithFile(media.fileId, media.fileName, media.mimeType)
+                            }
+                            className="flex-1 min-h-[40px] px-3 rounded-lg bg-[#E2A43B] hover:bg-[#EDA93E] text-[#090B0E] text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>Open With</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleSaveFile(media.fileId, media.fileName, media.mimeType)
+                            }
+                            className="min-h-[40px] px-3.5 rounded-lg bg-[#171C24] hover:bg-[#1E2530] border border-[#232A35] text-xs font-medium text-[#F3F5F8] inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5 text-[#8C96A6]" />
+                            <span>Save</span>
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      /* 5. PENDING / AUTO-DOWNLOADING MEDIA CARD (Audio, Video, Image w/o thumb, or Document) */
+                      <button
+                        type="button"
+                        onClick={() => void onRequestMedia(msg, true)}
+                        className="w-full min-w-[220px] min-h-[56px] px-3 py-2.5 rounded-xl bg-[#090B0E]/75 border border-[#232A35] hover:border-[#E2A43B]/50 flex items-center gap-3 text-left transition-colors cursor-pointer"
+                      >
+                        <div className="w-10 h-10 rounded-xl bg-[#171C24] border border-[#232A35] flex items-center justify-center shrink-0">
+                          {isAudio ? (
+                            <Music className="w-5 h-5 text-[#E2A43B]" />
+                          ) : isVideo ? (
+                            <Film className="w-5 h-5 text-[#E2A43B]" />
+                          ) : (
+                            <FileText className="w-5 h-5 text-[#E2A43B]" />
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-medium text-[#F3F5F8] truncate">
+                            {media.fileName}
+                          </div>
+                          <div className="text-[11px] text-[#8C96A6] tabular-nums">
+                            {statusLabel}
+                          </div>
+                        </div>
+                        {media.transferState === 'failed' ? (
+                          <RefreshCw className="w-4 h-4 text-[#E2A43B] shrink-0" />
+                        ) : (
+                          <Download className="w-4 h-4 text-[#8C96A6] shrink-0" />
+                        )}
                       </button>
                     )}
 
@@ -383,6 +583,19 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           <Send className="w-5 h-5" />
         </button>
       </form>
+
+      {viewerImage && (
+        <ImageViewerModal
+          image={viewerImage}
+          onClose={() => setViewerImage(null)}
+          onOpenWith={() =>
+            handleOpenWithFile(viewerImage.fileId, viewerImage.fileName, viewerImage.mimeType)
+          }
+          onSave={() =>
+            handleSaveFile(viewerImage.fileId, viewerImage.fileName, viewerImage.mimeType)
+          }
+        />
+      )}
     </div>
   );
 };

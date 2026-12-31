@@ -206,7 +206,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
       await saveSignedPrekey(spk);
       await saveOneTimePrekeys(otpks);
 
-      // Silently restore backed-up contacts when restoring with recovery phrase
+      // Silently restore backed-up contacts & profile picture when restoring with recovery phrase
       if (mode === 'restore') {
         try {
           const backup = await downloadEncryptedVaultBackup(identity);
@@ -215,6 +215,10 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
               identity.vaultBackupKeyB64,
               backup.encryptedBlob
             );
+            if (snapshot.avatarDataUrl) {
+              identity.avatarDataUrl = snapshot.avatarDataUrl;
+              await saveIdentity(identity);
+            }
             const myPub = {
               ed25519PublicKey: identity.ed25519PublicKey,
               mlDsa65PublicKey: identity.mlDsa65PublicKey,
@@ -227,6 +231,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
                 homeRelayUrl: c.homeRelayUrl,
                 fullHandle: formatFullHandle(c.handle, c.homeRelayUrl),
                 displayName: c.displayName,
+                avatarDataUrl: c.avatarDataUrl,
                 userPublicKeys: c.userPublicKeys,
                 safetyNumber,
                 verified: c.verified,

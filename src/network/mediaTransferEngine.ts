@@ -21,6 +21,7 @@ import {
 } from '../storage/db';
 import { FREE_STUN_ICE_SERVERS } from './relayClient';
 import type { FederatedSyncEngine } from './syncEngine';
+import { resolveMediaMimeType } from '../utils/mediaHelpers';
 
 const CHUNK_SIZE = 48 * 1024; // 48 KB encrypted chunks over WebRTC DataChannel
 const MAX_MEDIA_FILE_BYTES = 50 * 1024 * 1024; // 50 MB sender-hosted limit (0 bytes on Worker!)
@@ -98,6 +99,7 @@ export class SenderHostedMediaEngine {
   private transfers = new Map<string, ActiveTransfer>();
   private earlyIce = new Map<string, RTCIceCandidateInit[]>();
   private relayBuffers = new Map<string, RelayReceiveBuffer>();
+  private inFlightMessageIds = new Set<string>();
 
   constructor(params: {
     homeRelayUrl: string;
@@ -125,6 +127,7 @@ export class SenderHostedMediaEngine {
     this.transfers.clear();
     this.earlyIce.clear();
     this.relayBuffers.clear();
+    this.inFlightMessageIds.clear();
   }
 
   /**
@@ -147,17 +150,18 @@ export class SenderHostedMediaEngine {
     const fileId = `med_${Date.now()}_${toHex(randomBytes(6))}`;
     const thumbDataUrl = await generateImageThumbnail(file);
 
+    const mimeType = resolveMediaMimeType(file.type, file.name);
     await saveLocalMediaBlob({
       fileId,
       fileName: file.name,
-      mimeType: file.type || 'application/octet-stream',
+      mimeType,
       bytes,
     });
 
     return {
       fileId,
       fileName: file.name,
-      mimeType: file.type || 'application/octet-stream',
+      mimeType,
       size: file.size,
       sha256: hash,
       thumbDataUrl,
@@ -166,24 +170,39 @@ export class SenderHostedMediaEngine {
 
   /**
    * Receiver side: sends an encrypted on-demand request to the sender's device.
-   * If sender is online, streaming begins immediately; if offline, sender responds on wake.
+   * Deduplicated per messageId so automatic downloads never double-request;
+   * pass { force: true } for manual user retries.
    */
   public async requestMediaFromSender(
     contact: ContactRecord,
     messageId: string,
-    fileId: string
+    fileId: string,
+    opts?: { force?: boolean }
   ): Promise<void> {
+    if (!opts?.force && this.inFlightMessageIds.has(messageId)) {
+      return;
+    }
+    this.inFlightMessageIds.add(messageId);
+    window.setTimeout(() => {
+      this.inFlightMessageIds.delete(messageId);
+    }, 30_000);
+
     const transferId = `tx_${Date.now()}_${toHex(randomBytes(5))}`;
     await updateMessageMediaState(messageId, 'requested');
     this.onMediaUpdated(contact.userId, messageId);
 
-    await this.syncEngine.sendMediaSignal(contact, {
-      kind: 'media_request',
-      transferId,
-      fileId,
-      messageId,
-      timestamp: Date.now(),
-    });
+    try {
+      await this.syncEngine.sendMediaSignal(contact, {
+        kind: 'media_request',
+        transferId,
+        fileId,
+        messageId,
+        timestamp: Date.now(),
+      });
+    } catch (err) {
+      this.inFlightMessageIds.delete(messageId);
+      throw err;
+    }
   }
 
   public async handleSignal(sender: ContactRecord, signal: MediaSignal): Promise<void> {
@@ -450,10 +469,11 @@ export class SenderHostedMediaEngine {
                 await saveLocalMediaBlob({
                   fileId: offer.fileId,
                   fileName,
-                  mimeType,
+                  mimeType: resolveMediaMimeType(mimeType, fileName),
                   bytes: fullBytes,
                 });
                 await updateMessageMediaState(offer.messageId, 'downloaded');
+                this.inFlightMessageIds.delete(offer.messageId);
                 this.onProgress(offer.messageId, 100);
                 this.onMediaUpdated(sender.userId, offer.messageId);
 
@@ -564,10 +584,11 @@ export class SenderHostedMediaEngine {
         await saveLocalMediaBlob({
           fileId: chunk.fileId,
           fileName: buf.fileName,
-          mimeType: buf.mimeType,
+          mimeType: resolveMediaMimeType(buf.mimeType, buf.fileName),
           bytes: fullBytes,
         });
         await updateMessageMediaState(chunk.messageId, 'downloaded');
+        this.inFlightMessageIds.delete(chunk.messageId);
         this.onProgress(chunk.messageId, 100);
         this.onMediaUpdated(sender.userId, chunk.messageId);
 
@@ -584,6 +605,7 @@ export class SenderHostedMediaEngine {
         this.cleanupTransfer(chunk.transferId);
       }
     } catch {
+      this.inFlightMessageIds.delete(chunk.messageId);
       await updateMessageMediaState(chunk.messageId, 'failed');
       this.onMediaUpdated(sender.userId, chunk.messageId);
       this.relayBuffers.delete(chunk.transferId);
@@ -595,6 +617,7 @@ export class SenderHostedMediaEngine {
     const tx = this.transfers.get(transferId);
     if (!tx) return;
     if (tx.fallbackTimer) window.clearTimeout(tx.fallbackTimer);
+    this.inFlightMessageIds.delete(tx.messageId);
     try {
       tx.pc.close();
     } catch {

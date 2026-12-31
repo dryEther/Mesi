@@ -61,7 +61,8 @@ export async function computeSenderMailboxTag(
 function buildInnerPayload(
   identity: UserIdentitySecrets,
   localDevice: LocalDeviceSecrets,
-  content: DecryptedEnvelopeContent
+  content: DecryptedEnvelopeContent,
+  includeAvatar = false
 ): SealedInnerPayload {
   const canonical = JSON.stringify(content);
   const signature = signEd25519Message(
@@ -81,6 +82,7 @@ function buildInnerPayload(
     senderDeviceCert: localDevice.cert,
     senderMailboxId: localDevice.mailboxId,
     senderDeliveryToken: identity.accessKey,
+    senderAvatarDataUrl: includeAvatar ? identity.avatarDataUrl : undefined,
     signature,
     content,
   };
@@ -165,7 +167,7 @@ export async function sealPqxdhInitEnvelope(params: {
 
   const { nextChainKey, messageKey } = await kdfChainStep(initSendChain);
 
-  const inner = buildInnerPayload(identity, localDevice, content);
+  const inner = buildInnerPayload(identity, localDevice, content, true);
   const encrypted = await encryptRawAesGcm(messageKey, encoder.encode(JSON.stringify(inner)));
 
   const localRatchetDh = x25519.keygen();

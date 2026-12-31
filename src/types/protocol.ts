@@ -8,6 +8,7 @@ export interface UserIdentitySecrets {
   handle: string; // normalized local handle (e.g. "alice")
   homeRelayUrl: string; // normalized https:// origin
   displayName: string;
+  avatarDataUrl?: string; // Compact client-cropped JPEG data URL, shared only inside E2E encrypted envelopes
   seedPhrase: string; // 12 or 24-word BIP-39 mnemonic
   ed25519PublicKey: string;
   ed25519SecretKey: string;
@@ -230,6 +231,12 @@ export type DecryptedEnvelopeContent =
       callId: string;
       reason: 'hangup' | 'declined' | 'busy' | 'missed';
       timestamp: number;
+    }
+  | {
+      kind: 'profile_update';
+      displayName: string;
+      avatarDataUrl: string | null;
+      timestamp: number;
     };
 
 export interface SealedSenderEnvelope {
@@ -257,6 +264,7 @@ export interface SealedInnerPayload {
   senderDeviceCert: DevicePublicKeyBundle;
   senderMailboxId: string;
   senderDeliveryToken?: string; // Exchanged inside PQ-encrypted envelope so replies bypass public lookup
+  senderAvatarDataUrl?: string; // Included on initial handshake so contacts see your profile picture
   signature: string;
   content: DecryptedEnvelopeContent;
 }
@@ -273,6 +281,7 @@ export interface ContactRecord {
   homeRelayUrl: string;
   fullHandle: string;
   displayName: string;
+  avatarDataUrl?: string;
   userPublicKeys: UserPublicKeyBundle;
   safetyNumber: string;
   verified: boolean;
@@ -356,11 +365,13 @@ export interface VaultBackupSnapshot {
   handle: string;
   homeRelayUrl: string;
   displayName: string;
+  avatarDataUrl?: string;
   contacts: Array<{
     userId: string;
     handle: string;
     homeRelayUrl: string;
     displayName: string;
+    avatarDataUrl?: string;
     userPublicKeys: UserPublicKeyBundle;
     deliveryToken?: string;
     verified: boolean;

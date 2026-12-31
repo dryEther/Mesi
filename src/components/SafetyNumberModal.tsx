@@ -1,6 +1,7 @@
 import React from 'react';
 import { CheckCircle2, ShieldAlert, ShieldCheck, X } from 'lucide-react';
 import type { ContactRecord } from '../types/protocol';
+import { Avatar } from './Avatar';
 
 interface SafetyNumberModalProps {
   contact: ContactRecord;
@@ -39,9 +40,12 @@ export const SafetyNumberModal: React.FC<SafetyNumberModalProps> = ({
           </button>
         </div>
 
-        <div className="space-y-1">
-          <div className="text-sm font-semibold text-[#F3F5F8]">{contact.displayName}</div>
-          <div className="text-xs font-mono text-[#8C96A6]">{contact.fullHandle}</div>
+        <div className="flex items-center gap-3">
+          <Avatar name={contact.displayName} avatarDataUrl={contact.avatarDataUrl} size="lg" />
+          <div className="min-w-0 space-y-0.5">
+            <div className="text-sm font-semibold text-[#F3F5F8] truncate">{contact.displayName}</div>
+            <div className="text-xs font-mono text-[#8C96A6] truncate">{contact.fullHandle}</div>
+          </div>
         </div>
 
         {contact.keyChangedWarning && (

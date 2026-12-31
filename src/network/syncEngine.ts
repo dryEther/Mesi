@@ -50,6 +50,7 @@ import {
 } from './relayClient';
 import type { MediaSignal } from './mediaTransferEngine';
 import { formatFullHandle } from '../utils/inviteLink';
+import { getMediaPreviewLabel } from '../utils/mediaHelpers';
 
 export type ConnectionPhase = 'connecting' | 'connected' | 'reconnecting' | 'offline';
 
@@ -134,6 +135,24 @@ export class FederatedSyncEngine {
 
   public setReadReceiptsEnabled(enabled: boolean): void {
     this.readReceiptsEnabled = enabled;
+  }
+
+  public updateIdentity(next: UserIdentitySecrets): void {
+    this.identity = next;
+  }
+
+  public async broadcastProfileUpdate(contacts: ContactRecord[]): Promise<void> {
+    const payload: DecryptedEnvelopeContent = {
+      kind: 'profile_update',
+      displayName: this.identity.displayName,
+      avatarDataUrl: this.identity.avatarDataUrl ?? null,
+      timestamp: Date.now(),
+    };
+    await Promise.all(
+      contacts.map((contact) =>
+        this.queueEnvelope(contact, payload, 'normal').catch(() => {})
+      )
+    );
   }
 
   public start(): void {
@@ -443,6 +462,7 @@ export class FederatedSyncEngine {
           homeRelayUrl: inner.senderRelayUrl,
           fullHandle: formatFullHandle(inner.senderHandle, inner.senderRelayUrl),
           displayName: inner.senderDisplayName || inner.senderHandle,
+          avatarDataUrl: inner.senderAvatarDataUrl || undefined,
           userPublicKeys: inner.senderUserPublicKeys,
           safetyNumber,
           verified: false,
@@ -478,6 +498,7 @@ export class FederatedSyncEngine {
             inner.senderRelayUrl || contact.homeRelayUrl
           ),
           displayName: inner.senderDisplayName || contact.displayName,
+          avatarDataUrl: inner.senderAvatarDataUrl || contact.avatarDataUrl,
           userPublicKeys: inner.senderUserPublicKeys,
           safetyNumber,
           verified: keyChanged ? false : contact.verified,
@@ -516,7 +537,9 @@ export class FederatedSyncEngine {
         await saveMessage(msg);
 
         contact.lastMessagePreview =
-          content.kind === 'media_offer' ? `File: ${content.media.fileName}` : content.text;
+          content.kind === 'media_offer'
+            ? getMediaPreviewLabel(content.media.mimeType, content.media.fileName)
+            : content.text;
         contact.lastMessageAt = msg.timestamp;
         contact.unreadCount = isActive ? 0 : (contact.unreadCount || 0) + 1;
         await saveContact(contact);
@@ -568,6 +591,14 @@ export class FederatedSyncEngine {
       ) {
         await saveContact(contact);
         this.callbacks.onMediaSignal(contact, content);
+      } else if (content.kind === 'profile_update') {
+        contact = {
+          ...contact,
+          displayName: content.displayName || contact.displayName,
+          avatarDataUrl: content.avatarDataUrl || undefined,
+        };
+        await saveContact(contact);
+        this.callbacks.onContactsChanged();
       }
     } catch {
       await this.ackEnvelope(raw.id);
@@ -638,7 +669,7 @@ export class FederatedSyncEngine {
     await saveMessage(msg);
     const updatedContact: ContactRecord = {
       ...contact,
-      lastMessagePreview: `File: ${prepared.fileName}`,
+      lastMessagePreview: getMediaPreviewLabel(prepared.mimeType, prepared.fileName),
       lastMessageAt: now,
     };
     await saveContact(updatedContact);

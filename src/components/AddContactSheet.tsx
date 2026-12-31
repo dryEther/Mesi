@@ -31,6 +31,7 @@ import {
   formatFullHandle,
   parseFederatedHandle,
 } from '../utils/inviteLink';
+import { Avatar } from './Avatar';
 
 interface AddContactSheetProps {
   identity: UserIdentitySecrets;
@@ -415,9 +416,16 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
                   className="w-44 h-44 rounded-xl bg-[#F3F5F8] p-2"
                 />
               )}
-              <div className="text-center">
-                <div className="text-sm font-semibold">{identity.displayName}</div>
-                <div className="text-xs font-mono text-[#8C96A6]">@{identity.handle}</div>
+              <div className="flex items-center gap-2.5">
+                <Avatar
+                  name={identity.displayName}
+                  avatarDataUrl={identity.avatarDataUrl}
+                  size="sm"
+                />
+                <div className="text-left">
+                  <div className="text-sm font-semibold">{identity.displayName}</div>
+                  <div className="text-xs font-mono text-[#8C96A6]">@{identity.handle}</div>
+                </div>
               </div>
               <div className="w-full grid grid-cols-2 gap-2 pt-1">
                 <button
