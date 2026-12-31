@@ -85,8 +85,16 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
       <div className="relative z-10 pt-safe px-6 pt-8 pb-6 bg-gradient-to-b from-[#090B0E]/90 to-transparent flex flex-col items-center text-center space-y-2">
         <div className="flex items-center gap-1.5 text-xs text-[#8C96A6]">
-          <Lock className="w-3.5 h-3.5 text-[#34C77B]" />
-          <span>End-to-end encrypted</span>
+          <Lock
+            className={`w-3.5 h-3.5 ${
+              call.transportPath === 'turn' ? 'text-[#E2A43B]' : 'text-[#34C77B]'
+            }`}
+          />
+          <span>
+            {call.phase === 'active' && call.statusDetail
+              ? `${call.statusDetail} · End-to-end encrypted`
+              : 'End-to-end encrypted'}
+          </span>
         </div>
 
         <h2 className="text-2xl font-bold tracking-tight">{call.peer.displayName}</h2>
@@ -94,11 +102,11 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           {call.phase === 'calling' && 'Calling...'}
           {call.phase === 'ringing' &&
             `Incoming ${call.mode === 'video' ? 'Video' : 'Voice'} Call`}
-          {call.phase === 'connecting' && 'Connecting...'}
+          {call.phase === 'connecting' && (call.statusDetail || 'Connecting...')}
           {call.phase === 'active' && formatDuration(elapsed)}
         </div>
         {call.error && (
-          <div className="max-w-sm mt-2 px-3.5 py-2 rounded-xl bg-[#E85D5D]/15 border border-[#E85D5D]/40 text-xs text-[#F8A5A5]">
+          <div className="max-w-sm mt-2 px-3.5 py-2.5 rounded-xl bg-[#E85D5D]/15 border border-[#E85D5D]/40 text-xs text-[#F8A5A5] leading-relaxed">
             {call.error}
           </div>
         )}

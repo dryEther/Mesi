@@ -9,6 +9,11 @@ RELAY_MODE = "open"
 RELAY_NAME = "MeshVault Federated Relay"
 # Number of SQLite Durable Object shards for horizontal mailbox scaling (16, 64, 256, or 1024)
 MAILBOX_SHARDS = "64"
+# Optional calls-only TURN monthly hard cap in GB:
+#   "0"         = Disable TURN completely (recommended for public open relays; STUN & mesh still work)
+#   "900"       = Hard stop at 900 GB/month (default guardrail under Cloudflare's 1,000 GB free tier)
+#   "unlimited" = No cap (e.g. for self-hosted coturn)
+# TURN_MONTHLY_CAP_GB = "0"
 
 [[durable_objects.bindings]]
 name = "RELAY_HUB"

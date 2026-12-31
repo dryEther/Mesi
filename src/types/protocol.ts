@@ -339,6 +339,10 @@ export interface RelayCapabilities {
   pushEnabled: boolean;
   vapidPublicKey: string | null;
   turnEnabled: boolean;
+  turnCallsOnly?: boolean;
+  turnCapGb?: number | null;
+  turnUsedGb?: number;
+  turnCapReached?: boolean;
   federatedForwarding: boolean;
   privateByDefault?: boolean;
   maxEnvelopeBytes: number;

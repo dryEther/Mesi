@@ -19,7 +19,7 @@ import {
   saveLocalMediaBlob,
   updateMessageMediaState,
 } from '../storage/db';
-import { fetchTurnCredentials } from './relayClient';
+import { FREE_STUN_ICE_SERVERS } from './relayClient';
 import type { FederatedSyncEngine } from './syncEngine';
 
 const CHUNK_SIZE = 48 * 1024; // 48 KB encrypted chunks over WebRTC DataChannel
@@ -237,8 +237,8 @@ export class SenderHostedMediaEngine {
     const blob = await loadLocalMediaBlob(req.fileId);
     if (!blob) return;
 
-    const turn = await fetchTurnCredentials(this.homeRelayUrl, this.localDevice);
-    const pc = new RTCPeerConnection({ iceServers: turn.iceServers });
+    // Calls-only TURN policy: file transfers use free STUN / direct mesh P2P + 3s encrypted chunk fallback (0 TURN bytes!)
+    const pc = new RTCPeerConnection({ iceServers: FREE_STUN_ICE_SERVERS });
     const transferKey = randomBytes(32);
     const transferKeyB64 = toBase64(transferKey);
 
@@ -378,8 +378,8 @@ export class SenderHostedMediaEngine {
     sender: ContactRecord,
     offer: Extract<MediaSignal, { kind: 'media_webrtc_offer' }>
   ): Promise<void> {
-    const turn = await fetchTurnCredentials(this.homeRelayUrl, this.localDevice);
-    const pc = new RTCPeerConnection({ iceServers: turn.iceServers });
+    // Calls-only TURN policy: file transfers never consume TURN bandwidth
+    const pc = new RTCPeerConnection({ iceServers: FREE_STUN_ICE_SERVERS });
     const transferKey = fromBase64(offer.transferKeyB64);
 
     const preQueuedIce = this.earlyIce.get(offer.transferId) ?? [];

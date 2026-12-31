@@ -48,9 +48,11 @@ cd relay && npx wrangler deploy
 # Optional: Private invite-only group mode
 npx wrangler secret put RELAY_INVITE_CODE
 
-# Optional: Cloudflare Realtime TURN for calls behind strict CGNAT
+# Optional: Calls-only Cloudflare Realtime TURN (defaults to 900 GB free-tier hard cap)
 npx wrangler secret put CF_TURN_TOKEN_ID
-npx wrangler secret put CF_TURN_API_TOKEN`;
+npx wrangler secret put CF_TURN_API_TOKEN
+
+# Optional: Set TURN_MONTHLY_CAP_GB in wrangler.toml ("0" = off for public relays, "900", or "unlimited")`;
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   identity,
@@ -363,9 +365,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
                 <div className="p-3 rounded-xl bg-[#090B0E] border border-[#232A35]">
-                  <div className="text-[#8C96A6]">TURN Calls</div>
-                  <div className="font-medium text-[#F3F5F8] mt-0.5">
-                    {relayCaps?.turnEnabled ? 'Active' : 'STUN fallback'}
+                  <div className="text-[#8C96A6]">Call TURN</div>
+                  <div className="font-medium text-[#F3F5F8] mt-0.5 truncate">
+                    {relayCaps?.turnCapReached
+                      ? 'Cap reached (Direct/Mesh)'
+                      : relayCaps?.turnEnabled
+                        ? relayCaps.turnCapGb === null
+                          ? 'Active · Unlimited'
+                          : `Active · ${relayCaps.turnUsedGb ?? 0}/${relayCaps.turnCapGb ?? 900} GB`
+                        : 'Direct / Mesh only'}
                   </div>
                 </div>
               </div>

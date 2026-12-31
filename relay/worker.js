@@ -358,12 +358,94 @@ async function sendWebPushWakeup(sub, priority, vapid) {
 /*  Ephemeral TURN-over-TLS Credential Minting (Cloudflare Realtime / coturn) */
 /* -------------------------------------------------------------------------- */
 
-async function mintTurnCredentials(env, userId) {
-  const defaultIce = [
-    { urls: 'stun:stun.cloudflare.com:3478' },
-    { urls: 'stun:stun.l.google.com:19302' },
-  ];
+const DEFAULT_STUN_SERVERS = [
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.l.google.com:19302' },
+];
+const TURN_CREDENTIAL_TTL_SEC = 900; // 15-minute short-lived call credentials
+const TURN_FLOOR_BYTES_PER_MINT = 15 * 1024 * 1024; // 15 MB conservative floor per call mint
+const TURN_MAX_REPORT_BYTES = 4 * 1024 * 1024 * 1024; // 4 GB clamp per call report
+const BYTES_PER_GB = 1024 * 1024 * 1024;
 
+function hasTurnProviderConfigured(env) {
+  return Boolean(
+    (env.CF_TURN_TOKEN_ID && env.CF_TURN_API_TOKEN) ||
+      (env.COTURN_URLS && env.COTURN_SECRET)
+  );
+}
+
+/**
+ * Parses host-configured TURN_MONTHLY_CAP_GB:
+ *  - "0" or TURN_POLICY="disabled" -> 0 (TURN disabled, STUN/Mesh only)
+ *  - "unlimited" | "none" | "-1"   -> null (no monthly cap)
+ *  - positive number (e.g. "900")  -> hard monthly cap in GB
+ *  - omitted: defaults to 900 GB for Cloudflare Realtime TURN (90% of 1 TB free tier),
+ *             or null (unlimited) for self-hosted coturn.
+ */
+function parseTurnCapGb(env) {
+  if (String(env.TURN_POLICY || '').trim().toLowerCase() === 'disabled') {
+    return 0;
+  }
+  const raw = String(env.TURN_MONTHLY_CAP_GB ?? '').trim().toLowerCase();
+  if (!raw) {
+    if (env.CF_TURN_TOKEN_ID && env.CF_TURN_API_TOKEN) return 900;
+    return null;
+  }
+  if (raw === 'unlimited' || raw === 'none' || raw === 'off' || raw === '-1') {
+    return null;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+  return Math.round(parsed * 10) / 10;
+}
+
+function getCurrentMonthKey() {
+  return new Date().toISOString().slice(0, 7); // YYYY-MM (UTC)
+}
+
+async function fetchCloudflareTurnExactBytes(env, monthKey) {
+  if (!env.CF_ACCOUNT_ID || !env.CF_ANALYTICS_API_TOKEN) return null;
+  try {
+    const startIso = `${monthKey}-01T00:00:00Z`;
+    const endIso = new Date().toISOString();
+    const query = `query($accountTag: string!, $start: Time!, $end: Time!) {
+      viewer {
+        accounts(filter: { accountTag: $accountTag }) {
+          callsTurnUsageAdaptiveGroups(
+            limit: 100
+            filter: { datetime_geq: $start, datetime_leq: $end }
+          ) {
+            sum { egressBytes }
+          }
+        }
+      }
+    }`;
+    const resp = await fetch('https://api.cloudflare.com/client/v4/graphql', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.CF_ANALYTICS_API_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        query,
+        variables: { accountTag: env.CF_ACCOUNT_ID, start: startIso, end: endIso },
+      }),
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    const groups = data?.data?.viewer?.accounts?.[0]?.callsTurnUsageAdaptiveGroups;
+    if (!Array.isArray(groups)) return null;
+    let total = 0;
+    for (const g of groups) {
+      total += Number(g?.sum?.egressBytes || 0);
+    }
+    return Math.max(0, Math.floor(total));
+  } catch {
+    return null;
+  }
+}
+
+async function mintTurnCredentials(env, userId) {
   if (env.CF_TURN_TOKEN_ID && env.CF_TURN_API_TOKEN) {
     try {
       const resp = await fetch(
@@ -374,7 +456,7 @@ async function mintTurnCredentials(env, userId) {
             Authorization: `Bearer ${env.CF_TURN_API_TOKEN}`,
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({ ttl: 3600 }),
+          body: JSON.stringify({ ttl: TURN_CREDENTIAL_TTL_SEC }),
         }
       );
       if (resp.ok) {
@@ -383,8 +465,8 @@ async function mintTurnCredentials(env, userId) {
         return {
           turnConfigured: true,
           provider: 'cloudflare-realtime',
-          ttl: 3600,
-          iceServers: [...servers, ...defaultIce],
+          ttl: TURN_CREDENTIAL_TTL_SEC,
+          iceServers: [...servers, ...DEFAULT_STUN_SERVERS],
         };
       }
     } catch {
@@ -393,7 +475,7 @@ async function mintTurnCredentials(env, userId) {
   }
 
   if (env.COTURN_URLS && env.COTURN_SECRET) {
-    const expiry = Math.floor(Date.now() / 1000) + 3600;
+    const expiry = Math.floor(Date.now() / 1000) + TURN_CREDENTIAL_TTL_SEC;
     const username = `${expiry}:${userId.slice(0, 12)}`;
     const hmacKey = await crypto.subtle.importKey(
       'raw',
@@ -412,16 +494,16 @@ async function mintTurnCredentials(env, userId) {
     return {
       turnConfigured: true,
       provider: 'self-hosted-coturn',
-      ttl: 3600,
-      iceServers: [{ urls, username, credential }, ...defaultIce],
+      ttl: TURN_CREDENTIAL_TTL_SEC,
+      iceServers: [{ urls, username, credential }, ...DEFAULT_STUN_SERVERS],
     };
   }
 
   return {
     turnConfigured: false,
     provider: 'stun-only',
-    ttl: 3600,
-    iceServers: defaultIce,
+    ttl: TURN_CREDENTIAL_TTL_SEC,
+    iceServers: DEFAULT_STUN_SERVERS,
   };
 }
 
@@ -452,17 +534,36 @@ export default {
         }
       }
 
+      const providerReady = hasTurnProviderConfigured(env);
+      const turnCapGb = parseTurnCapGb(env);
+      let turnUsedGb = 0;
+      let turnCapReached = false;
+
+      if (providerReady && turnCapGb !== 0) {
+        const tResp = await getDirectoryStub(env).fetch(
+          new Request('https://internal/dir/turn-status')
+        );
+        if (tResp.ok) {
+          const tData = await tResp.json();
+          turnUsedGb = Number(tData.usedGb || 0);
+          turnCapReached = Boolean(tData.capReached);
+        }
+      }
+
+      const turnEnabled = providerReady && turnCapGb !== 0 && !turnCapReached;
+
       return json({
         service: 'meshvault-federated-relay',
-        version: '2.2.0',
+        version: '2.3.0',
         name: env.RELAY_NAME || 'MeshVault Federated Relay',
         mode: env.RELAY_INVITE_CODE ? 'invite-only' : env.RELAY_MODE || 'open',
         pushEnabled: Boolean(vapidPublicKey),
         vapidPublicKey,
-        turnEnabled: Boolean(
-          (env.CF_TURN_TOKEN_ID && env.CF_TURN_API_TOKEN) ||
-            (env.COTURN_URLS && env.COTURN_SECRET)
-        ),
+        turnEnabled,
+        turnCallsOnly: true,
+        turnCapGb: providerReady ? turnCapGb : 0,
+        turnUsedGb,
+        turnCapReached,
         federatedForwarding: true,
         privateByDefault: true,
         maxEnvelopeBytes: MAX_ENVELOPE_BYTES,
@@ -930,7 +1031,7 @@ export default {
       );
     }
 
-    // 12. Authenticated Ephemeral TURN-over-TLS Credentials
+    // 12. Authenticated Ephemeral Calls-Only TURN-over-TLS Credentials (with host-configurable monthly hard cap)
     if (request.method === 'POST' && path === '/v1/turn-credentials') {
       let body;
       try {
@@ -941,12 +1042,14 @@ export default {
       const mailboxId = String(body.mailboxId || '').toLowerCase();
       const ts = Number(body.ts || 0);
       const sig = String(body.sig || '');
+      const purpose = String(body.purpose || 'call').toLowerCase();
       if (!MAILBOX_REGEX.test(mailboxId) || Math.abs(Date.now() - ts) > AUTH_WINDOW_MS) {
         return json({ error: 'unauthorized' }, 401);
       }
       const verifyResp = await getMailboxStub(env, mailboxId).fetch(
         new Request('https://internal/mbx/verify-auth', {
           method: 'POST',
+          headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             mailboxId,
             message: `meshvault-turn-v2:${mailboxId}:${ts}`,
@@ -956,8 +1059,99 @@ export default {
       );
       if (!verifyResp.ok) return json({ error: 'invalid_signature' }, 401);
       const { userId } = await verifyResp.json();
+
+      // Strict calls-only enforcement: never issue TURN for file transfers or background traffic
+      if (purpose !== 'call') {
+        return json({
+          turnConfigured: false,
+          turnBlockedReason: 'calls_only',
+          provider: 'stun-only',
+          ttl: TURN_CREDENTIAL_TTL_SEC,
+          iceServers: DEFAULT_STUN_SERVERS,
+        });
+      }
+
+      const providerReady = hasTurnProviderConfigured(env);
+      const capGb = parseTurnCapGb(env);
+      if (!providerReady || capGb === 0) {
+        return json({
+          turnConfigured: false,
+          turnBlockedReason: providerReady ? 'disabled_by_host' : 'not_configured',
+          monthlyCapGb: providerReady ? 0 : null,
+          monthlyUsedGb: 0,
+          provider: 'stun-only',
+          ttl: TURN_CREDENTIAL_TTL_SEC,
+          iceServers: DEFAULT_STUN_SERVERS,
+        });
+      }
+
+      const gateResp = await getDirectoryStub(env).fetch(
+        new Request('https://internal/dir/turn-authorize', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ userId: userId || mailboxId }),
+        })
+      );
+      const gate = await gateResp.json();
+      if (!gate.allowed) {
+        return json({
+          turnConfigured: false,
+          turnBlockedReason: gate.reason || 'monthly_cap_reached',
+          monthlyCapGb: gate.capGb ?? capGb,
+          monthlyUsedGb: gate.usedGb ?? 0,
+          provider: 'stun-only',
+          ttl: TURN_CREDENTIAL_TTL_SEC,
+          iceServers: DEFAULT_STUN_SERVERS,
+        });
+      }
+
       const creds = await mintTurnCredentials(env, userId || mailboxId);
-      return json(creds);
+      return json({
+        ...creds,
+        monthlyCapGb: gate.capGb ?? capGb,
+        monthlyUsedGb: gate.usedGb ?? 0,
+      });
+    }
+
+    // 12b. Authenticated call-end TURN relayed byte reporting (feeds SQLite monthly cap)
+    if (request.method === 'POST' && path === '/v1/turn-usage') {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ error: 'invalid_json' }, 400);
+      }
+      const mailboxId = String(body.mailboxId || '').toLowerCase();
+      const bytes = Math.max(
+        0,
+        Math.min(TURN_MAX_REPORT_BYTES, Math.floor(Number(body.bytes || 0)))
+      );
+      const ts = Number(body.ts || 0);
+      const sig = String(body.sig || '');
+      if (!MAILBOX_REGEX.test(mailboxId) || Math.abs(Date.now() - ts) > AUTH_WINDOW_MS) {
+        return json({ error: 'unauthorized' }, 401);
+      }
+      const verifyResp = await getMailboxStub(env, mailboxId).fetch(
+        new Request('https://internal/mbx/verify-auth', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            mailboxId,
+            message: `meshvault-turn-usage-v2:${mailboxId}:${bytes}:${ts}`,
+            sig,
+          }),
+        })
+      );
+      if (!verifyResp.ok) return json({ error: 'invalid_signature' }, 401);
+      if (bytes === 0) return json({ ok: true });
+
+      return getDirectoryStub(env).fetch(
+        new Request('https://internal/dir/turn-report', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ bytes }),
+        })
+      );
     }
 
     // 13. Authenticated Hibernating Home Relay WebSocket
@@ -1071,6 +1265,16 @@ export class RelayHub {
         reset_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_rl_reset ON rate_limits(reset_at);
+
+      CREATE TABLE IF NOT EXISTS turn_usage (
+        month TEXT PRIMARY KEY,
+        reported_bytes INTEGER NOT NULL DEFAULT 0,
+        floor_bytes INTEGER NOT NULL DEFAULT 0,
+        mints INTEGER NOT NULL DEFAULT 0,
+        cf_exact_bytes INTEGER NOT NULL DEFAULT 0,
+        cf_checked_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
     `);
 
     // Live-migration-safe column additions for existing v2.0 / v2.1 Workers
@@ -1283,6 +1487,111 @@ export class RelayHub {
     }
 
     // --- Directory Routes ---
+    if (path === '/dir/turn-status' || path === '/dir/turn-authorize') {
+      const month = getCurrentMonthKey();
+      const now = Date.now();
+      const capGb = parseTurnCapGb(this.env);
+      const row =
+        this.sql
+          .exec('SELECT * FROM turn_usage WHERE month = ?', month)
+          .toArray()[0] || {
+          month,
+          reported_bytes: 0,
+          floor_bytes: 0,
+          mints: 0,
+          cf_exact_bytes: 0,
+          cf_checked_at: 0,
+        };
+
+      let cfExactBytes = Number(row.cf_exact_bytes || 0);
+      let cfCheckedAt = Number(row.cf_checked_at || 0);
+      if (
+        this.env.CF_ACCOUNT_ID &&
+        this.env.CF_ANALYTICS_API_TOKEN &&
+        now - cfCheckedAt > 10 * 60_000
+      ) {
+        const fetched = await fetchCloudflareTurnExactBytes(this.env, month);
+        if (fetched !== null) {
+          cfExactBytes = fetched;
+          cfCheckedAt = now;
+          this.sql.exec(
+            `INSERT INTO turn_usage (month, reported_bytes, floor_bytes, mints, cf_exact_bytes, cf_checked_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(month) DO UPDATE SET cf_exact_bytes = excluded.cf_exact_bytes, cf_checked_at = excluded.cf_checked_at, updated_at = excluded.updated_at`,
+            month,
+            Number(row.reported_bytes || 0),
+            Number(row.floor_bytes || 0),
+            Number(row.mints || 0),
+            cfExactBytes,
+            cfCheckedAt,
+            now
+          );
+        }
+      }
+
+      const usedBytes = Math.max(
+        Number(row.reported_bytes || 0),
+        Number(row.floor_bytes || 0),
+        cfExactBytes
+      );
+      const usedGb = Math.round((usedBytes / BYTES_PER_GB) * 100) / 100;
+      const capReached =
+        capGb === 0 || (capGb !== null && usedBytes >= capGb * BYTES_PER_GB);
+
+      if (path === '/dir/turn-status') {
+        return json({ month, usedGb, capGb, capReached });
+      }
+
+      const body = await request.json().catch(() => ({}));
+      const uid = String(body.userId || 'anon');
+      if (capGb === 0) {
+        return json({ allowed: false, reason: 'disabled_by_host', usedGb, capGb });
+      }
+      if (capReached) {
+        return json({ allowed: false, reason: 'monthly_cap_reached', usedGb, capGb });
+      }
+      // Per-user rate limit: max 20 TURN call mints per hour
+      if (!this.checkRateLimit(`turn:${uid}`, 20, 60 * 60_000)) {
+        return json({ allowed: false, reason: 'rate_limited', usedGb, capGb });
+      }
+
+      this.sql.exec(
+        `INSERT INTO turn_usage (month, reported_bytes, floor_bytes, mints, cf_exact_bytes, cf_checked_at, updated_at)
+         VALUES (?, 0, ?, 1, ?, ?, ?)
+         ON CONFLICT(month) DO UPDATE SET
+           floor_bytes = turn_usage.floor_bytes + ?,
+           mints = turn_usage.mints + 1,
+           updated_at = excluded.updated_at`,
+        month,
+        TURN_FLOOR_BYTES_PER_MINT,
+        cfExactBytes,
+        cfCheckedAt,
+        now,
+        TURN_FLOOR_BYTES_PER_MINT
+      );
+
+      return json({ allowed: true, usedGb, capGb });
+    }
+
+    if (path === '/dir/turn-report') {
+      const body = await request.json().catch(() => ({}));
+      const bytes = Math.max(0, Math.min(TURN_MAX_REPORT_BYTES, Math.floor(Number(body.bytes || 0))));
+      const month = getCurrentMonthKey();
+      const now = Date.now();
+      this.sql.exec(
+        `INSERT INTO turn_usage (month, reported_bytes, floor_bytes, mints, cf_exact_bytes, cf_checked_at, updated_at)
+         VALUES (?, ?, 0, 0, 0, 0, ?)
+         ON CONFLICT(month) DO UPDATE SET
+           reported_bytes = turn_usage.reported_bytes + ?,
+           updated_at = excluded.updated_at`,
+        month,
+        bytes,
+        now,
+        bytes
+      );
+      return json({ ok: true });
+    }
+
     if (path === '/dir/check') {
       const ip = url.searchParams.get('ip') || 'unknown';
       if (!this.checkRateLimit(`chk:${ip}`, 20, 60_000)) {

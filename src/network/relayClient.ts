@@ -67,6 +67,15 @@ export async function fetchRelayCapabilities(relayUrl: string): Promise<RelayCap
       pushEnabled: Boolean(data.pushEnabled),
       vapidPublicKey: data.vapidPublicKey || null,
       turnEnabled: Boolean(data.turnEnabled),
+      turnCallsOnly: data.turnCallsOnly !== false,
+      turnCapGb:
+        data.turnCapGb === null
+          ? null
+          : typeof data.turnCapGb === 'number'
+            ? data.turnCapGb
+            : undefined,
+      turnUsedGb: typeof data.turnUsedGb === 'number' ? data.turnUsedGb : 0,
+      turnCapReached: Boolean(data.turnCapReached),
       federatedForwarding: Boolean(data.federatedForwarding),
       privateByDefault: Boolean(data.privateByDefault),
       maxEnvelopeBytes: Number(data.maxEnvelopeBytes || 262_144),
@@ -464,10 +473,23 @@ export async function downloadEncryptedVaultBackup(
 
 export interface TurnCredentialsResponse {
   turnConfigured: boolean;
+  turnBlockedReason?:
+    | 'calls_only'
+    | 'disabled_by_host'
+    | 'not_configured'
+    | 'monthly_cap_reached'
+    | 'rate_limited';
+  monthlyCapGb?: number | null;
+  monthlyUsedGb?: number;
   provider: string;
   ttl: number;
   iceServers: RTCIceServer[];
 }
+
+export const FREE_STUN_ICE_SERVERS: RTCIceServer[] = [
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.l.google.com:19302' },
+];
 
 export async function fetchTurnCredentials(
   homeRelayUrl: string,
@@ -483,7 +505,12 @@ export async function fetchTurnCredentials(
     const resp = await fetchWithTimeout(`${origin}/v1/turn-credentials`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ mailboxId: device.mailboxId, ts, sig }),
+      body: JSON.stringify({
+        mailboxId: device.mailboxId,
+        purpose: 'call',
+        ts,
+        sig,
+      }),
     });
     if (resp.ok) return await resp.json();
   } catch {
@@ -491,13 +518,40 @@ export async function fetchTurnCredentials(
   }
   return {
     turnConfigured: false,
+    turnBlockedReason: 'not_configured',
     provider: 'stun-fallback',
-    ttl: 3600,
-    iceServers: [
-      { urls: 'stun:stun.cloudflare.com:3478' },
-      { urls: 'stun:stun.l.google.com:19302' },
-    ],
+    ttl: 900,
+    iceServers: FREE_STUN_ICE_SERVERS,
   };
+}
+
+export async function reportTurnUsageBytes(
+  homeRelayUrl: string,
+  device: LocalDeviceSecrets,
+  bytes: number
+): Promise<void> {
+  const safeBytes = Math.max(0, Math.floor(bytes));
+  if (safeBytes <= 0) return;
+  const origin = safeOrigin(homeRelayUrl);
+  const ts = Date.now();
+  const sig = signEd25519Message(
+    `meshvault-turn-usage-v2:${device.mailboxId}:${safeBytes}:${ts}`,
+    device.ed25519SecretKey
+  );
+  await fetchWithTimeout(
+    `${origin}/v1/turn-usage`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mailboxId: device.mailboxId,
+        bytes: safeBytes,
+        ts,
+        sig,
+      }),
+    },
+    6000
+  ).catch(() => {});
 }
 
 export function buildAuthenticatedWsUrl(
