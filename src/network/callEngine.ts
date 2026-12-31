@@ -6,6 +6,7 @@ import {
   type TurnCredentialsResponse,
 } from './relayClient';
 import type { FederatedSyncEngine } from './syncEngine';
+import type { DetectedCallPath } from './pathProbeEngine';
 
 export type CallPhase = 'idle' | 'calling' | 'ringing' | 'connecting' | 'active';
 export type CallTransportPath = 'mesh' | 'direct' | 'turn';
@@ -114,11 +115,15 @@ function extractSdpCandidateLines(sdp: string): string[] {
  * Also strips `a=end-of-candidates` when more candidates (trickled or held TURN) may follow,
  * preventing Safari/Chrome/Firefox from prematurely aborting ICE.
  */
-function prepareInitialSdp(sdp: string, keepOpenForTrickle: boolean): string {
+function prepareInitialSdp(
+  sdp: string,
+  keepOpenForTrickle: boolean,
+  stripRelays = true
+): string {
   const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
   const lines = sdp.split(/\r?\n/);
   const filtered = lines.filter((line) => {
-    if (line.startsWith('a=candidate:') && isRelayCandidateStr(line)) {
+    if (stripRelays && line.startsWith('a=candidate:') && isRelayCandidateStr(line)) {
       return false;
     }
     if (keepOpenForTrickle && line.trim() === 'a=end-of-candidates') {
@@ -173,12 +178,18 @@ function ipv4Slash24(ip?: string): string {
  * Waits briefly for initial direct (host + srflx) ICE candidates so the first SDP
  * already contains viable LAN/Mesh/STUN candidates in a single round-trip.
  */
-function waitForInitialDirectIce(pc: RTCPeerConnection, timeoutMs: number): Promise<void> {
+function waitForInitialDirectIce(
+  pc: RTCPeerConnection,
+  timeoutMs: number,
+  preferredPath?: DetectedCallPath | null
+): Promise<void> {
   if (pc.iceGatheringState === 'complete') return Promise.resolve();
   return new Promise((resolve) => {
     let settled = false;
     let sawHost = false;
+    let sawHostIp = false;
     let sawSrflx = false;
+    let sawRelay = false;
 
     const done = () => {
       if (settled) return;
@@ -197,8 +208,23 @@ function waitForInitialDirectIce(pc: RTCPeerConnection, timeoutMs: number): Prom
         done();
         return;
       }
-      if (/\btyp\s+host\b/i.test(c)) sawHost = true;
+      if (/\btyp\s+host\b/i.test(c)) {
+        sawHost = true;
+        const parts = c.trim().split(/\s+/);
+        const addr = (parts[4] || '').toLowerCase();
+        if (addr && !addr.endsWith('.local')) sawHostIp = true;
+      }
       if (/\btyp\s+srflx\b/i.test(c)) sawSrflx = true;
+      if (/\btyp\s+relay\b/i.test(c)) sawRelay = true;
+
+      if (preferredPath === 'turn' && sawRelay) {
+        window.setTimeout(done, 100);
+        return;
+      }
+      if ((preferredPath === 'lan' || preferredPath === 'mesh') && sawHostIp) {
+        window.setTimeout(done, 120);
+        return;
+      }
       // Once we have both a local host candidate and a public STUN candidate, proceed quickly
       if (sawHost && sawSrflx) {
         window.setTimeout(done, 120);
@@ -252,6 +278,7 @@ export class FederatedCallEngine {
   private connectTimer: number | null = null;
   private turnCapApplied = false;
   private turnBytesReported = false;
+  private activePreferredPath: DetectedCallPath | null = null;
 
   constructor(params: {
     homeRelayUrl: string;
@@ -337,11 +364,29 @@ export class FederatedCallEngine {
     }
   }
 
+  private connectingLabelForPath(path: DetectedCallPath | null): string {
+    if (path === 'mesh') return 'Connecting over Mesh...';
+    if (path === 'lan') return 'Connecting over Wi-Fi/LAN...';
+    if (path === 'stun') return 'Connecting Direct P2P...';
+    if (path === 'turn') return 'Connecting via TURN relay...';
+    return 'Trying direct & mesh network...';
+  }
+
   private flushDirectIceAndScheduleTurn(peer: ContactRecord, callId: string): void {
     this.canTrickleDirectIce = true;
     const directBatch = this.bufferedDirectIce.splice(0);
     for (const candidate of directBatch) {
       this.sendIceCandidate(peer, callId, candidate);
+    }
+
+    // If path probe already determined TURN is needed, flush relay candidates immediately with 0s delay
+    if (this.activePreferredPath === 'turn') {
+      this.canTrickleRelayIce = true;
+      const relayBatch = this.delayedRelayIce.splice(0);
+      for (const candidate of relayBatch) {
+        this.sendIceCandidate(peer, callId, candidate);
+      }
+      return;
     }
 
     // Hold TURN relay candidates briefly so LAN & Mesh (Tailscale/ZeroTier/NetBird) connect first with 0 TURN bytes
@@ -589,9 +634,9 @@ export class FederatedCallEngine {
         offerToReceiveVideo: mode === 'video',
       });
       await this.pc.setLocalDescription(offer);
-      await waitForInitialDirectIce(this.pc, ICE_BUNDLE_WAIT_MS);
+      await waitForInitialDirectIce(this.pc, ICE_BUNDLE_WAIT_MS, this.activePreferredPath);
       const rawSdp = this.pc.localDescription?.sdp || offer.sdp || '';
-      const preparedSdp = prepareInitialSdp(rawSdp, this.pc.iceGatheringState !== 'complete');
+      const preparedSdp = prepareInitialSdp(rawSdp, this.pc.iceGatheringState !== 'complete', false);
       this.recordBundledSdpCandidates(preparedSdp);
 
       await this.syncEngine.sendCallSignal(peer, {
@@ -754,7 +799,11 @@ export class FederatedCallEngine {
     };
   }
 
-  public async startCall(peer: ContactRecord, mode: 'audio' | 'video'): Promise<void> {
+  public async startCall(
+    peer: ContactRecord,
+    mode: 'audio' | 'video',
+    preferredPath?: DetectedCallPath | null
+  ): Promise<void> {
     if (this.state) {
       throw new Error('Another call is already active.');
     }
@@ -778,6 +827,7 @@ export class FederatedCallEngine {
 
     this.queuedRemoteIce = [];
     this.answerReceived = false;
+    this.activePreferredPath = preferredPath ?? null;
     this.emit({
       callId,
       peer,
@@ -786,7 +836,7 @@ export class FederatedCallEngine {
       phase: 'calling',
       turnActive: false,
       transportPath: null,
-      statusDetail: 'Checking direct & mesh network...',
+      statusDetail: this.connectingLabelForPath(this.activePreferredPath),
       isCrossRelay: this.isCrossRelayPeer(peer),
       strictPqActive: false,
       muted: false,
@@ -797,6 +847,9 @@ export class FederatedCallEngine {
 
     try {
       const { pc, turnActive, turnBlockedReason } = await this.createPeerConnection(peer, callId);
+      if (this.activePreferredPath === 'turn') {
+        this.canTrickleRelayIce = true;
+      }
       for (const track of localStream.getTracks()) {
         pc.addTrack(track, localStream);
       }
@@ -807,10 +860,11 @@ export class FederatedCallEngine {
       });
       await pc.setLocalDescription(offer);
 
-      await waitForInitialDirectIce(pc, ICE_BUNDLE_WAIT_MS);
+      await waitForInitialDirectIce(pc, ICE_BUNDLE_WAIT_MS, this.activePreferredPath);
       const rawOfferSdp = pc.localDescription?.sdp || offer.sdp || '';
+      const stripRelays = this.activePreferredPath !== 'turn';
       const keepOpen = turnActive || pc.iceGatheringState !== 'complete' || this.delayedRelayIce.length > 0;
-      const bundledOfferSdp = prepareInitialSdp(rawOfferSdp, keepOpen);
+      const bundledOfferSdp = prepareInitialSdp(rawOfferSdp, keepOpen, stripRelays);
       this.recordBundledSdpCandidates(bundledOfferSdp);
 
       const currentState = this.state as ActiveCallState | null;
@@ -882,9 +936,9 @@ export class FederatedCallEngine {
           await this.pc.setRemoteDescription({ type: 'offer', sdp: signal.sdp });
           const answer = await this.pc.createAnswer();
           await this.pc.setLocalDescription(answer);
-          await waitForInitialDirectIce(this.pc, ICE_BUNDLE_WAIT_MS);
+          await waitForInitialDirectIce(this.pc, ICE_BUNDLE_WAIT_MS, this.activePreferredPath);
           const rawAns = this.pc.localDescription?.sdp || answer.sdp || '';
-          const preparedAns = prepareInitialSdp(rawAns, this.pc.iceGatheringState !== 'complete');
+          const preparedAns = prepareInitialSdp(rawAns, this.pc.iceGatheringState !== 'complete', false);
           this.sentCandidateKeys.clear();
           this.recordBundledSdpCandidates(preparedAns);
           this.canTrickleDirectIce = true;
@@ -968,7 +1022,7 @@ export class FederatedCallEngine {
         phase: 'connecting',
         statusDetail: this.iceRestartAttempted
           ? 'Retrying network path...'
-          : 'Trying direct & mesh network...',
+          : this.connectingLabelForPath(this.activePreferredPath),
         error: undefined,
       });
       this.startConnectWatchdog(signal.callId);
@@ -1026,7 +1080,7 @@ export class FederatedCallEngine {
     }
   }
 
-  public async acceptIncomingCall(): Promise<void> {
+  public async acceptIncomingCall(preferredPath?: DetectedCallPath | null): Promise<void> {
     if (!this.pendingOffer || !this.state || this.state.phase !== 'ringing') return;
     const offer = this.pendingOffer;
     this.pendingOffer = null;
@@ -1048,10 +1102,11 @@ export class FederatedCallEngine {
     }
 
     this.answerReceived = true;
+    this.activePreferredPath = preferredPath ?? null;
     this.emit({
       ...this.state,
       phase: 'connecting',
-      statusDetail: 'Trying direct & mesh network...',
+      statusDetail: this.connectingLabelForPath(this.activePreferredPath),
       localStream,
       error: undefined,
     });
@@ -1062,13 +1117,18 @@ export class FederatedCallEngine {
         offer.peer,
         offer.callId
       );
+      if (this.activePreferredPath === 'turn') {
+        this.canTrickleRelayIce = true;
+      }
+
+      // Unified Plan: apply remote offer FIRST so local tracks bind cleanly to offered m-line transceivers
+      this.recordRemoteSdpCandidates(offer.sdp);
+      await pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp });
 
       for (const track of localStream.getTracks()) {
         pc.addTrack(track, localStream);
       }
 
-      this.recordRemoteSdpCandidates(offer.sdp);
-      await pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp });
       const early = this.earlyRemoteIceByCallId.get(offer.callId) ?? [];
       this.earlyRemoteIceByCallId.delete(offer.callId);
       const allQueued = [...this.queuedRemoteIce, ...early];
@@ -1081,10 +1141,11 @@ export class FederatedCallEngine {
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
 
-      await waitForInitialDirectIce(pc, ICE_BUNDLE_WAIT_MS);
+      await waitForInitialDirectIce(pc, ICE_BUNDLE_WAIT_MS, this.activePreferredPath);
       const rawAnswerSdp = pc.localDescription?.sdp || answer.sdp || '';
+      const stripRelays = this.activePreferredPath !== 'turn';
       const keepOpen = turnActive || pc.iceGatheringState !== 'complete' || this.delayedRelayIce.length > 0;
-      const bundledAnswerSdp = prepareInitialSdp(rawAnswerSdp, keepOpen);
+      const bundledAnswerSdp = prepareInitialSdp(rawAnswerSdp, keepOpen, stripRelays);
       this.recordBundledSdpCandidates(bundledAnswerSdp);
 
       if (!this.state || this.state.callId !== offer.callId) return;
@@ -1231,6 +1292,7 @@ export class FederatedCallEngine {
     this.iceRestartAttempted = false;
     this.canTrickleDirectIce = false;
     this.canTrickleRelayIce = false;
+    this.activePreferredPath = null;
   }
 
   private finishCall(outcome: 'completed' | 'missed' | 'declined'): void {

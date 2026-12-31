@@ -20,8 +20,10 @@ import {
   Send,
   ShieldCheck,
   Video,
+  X,
 } from 'lucide-react';
 import type { ContactRecord, MessageRecord } from '../types/protocol';
+import { formatPathLabel, type PeerCallReadiness } from '../network/pathProbeEngine';
 import { loadLocalMediaBlob } from '../storage/db';
 import {
   formatMediaBytes,
@@ -48,6 +50,8 @@ interface ChatThreadProps {
   onRequestMedia: (msg: MessageRecord, force?: boolean) => Promise<void>;
   onStartCall: (mode: 'audio' | 'video') => void;
   onInspectSafety: () => void;
+  callReadiness?: PeerCallReadiness;
+  onRecheckCallPath: (unlockMic?: boolean) => void;
 }
 
 function formatTime(ts: number): string {
@@ -66,6 +70,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   onRequestMedia,
   onStartCall,
   onInspectSafety,
+  callReadiness,
+  onRecheckCallPath,
 }) => {
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
@@ -73,6 +79,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [localMediaUrls, setLocalMediaUrls] = useState<Record<string, string>>({});
   const [viewerImage, setViewerImage] = useState<ViewerImageItem | null>(null);
+  const [showCallNotice, setShowCallNotice] = useState(false);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -80,7 +87,14 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
   useEffect(() => {
     setViewerImage(null);
+    setShowCallNotice(false);
   }, [contact.userId]);
+
+  useEffect(() => {
+    if (callReadiness?.status === 'ready') {
+      setShowCallNotice(false);
+    }
+  }, [callReadiness?.status]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -226,24 +240,126 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={() => onStartCall('audio')}
-            className="min-h-[44px] min-w-[44px] rounded-xl hover:bg-[#171C24] flex items-center justify-center text-[#C8D0DC] hover:text-[#E2A43B] transition-colors cursor-pointer"
-            aria-label="Voice call"
-          >
-            <Phone className="w-5 h-5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => onStartCall('video')}
-            className="min-h-[44px] min-w-[44px] rounded-xl hover:bg-[#171C24] flex items-center justify-center text-[#C8D0DC] hover:text-[#E2A43B] transition-colors cursor-pointer"
-            aria-label="Video call"
-          >
-            <Video className="w-5 h-5" />
-          </button>
+          {(() => {
+            const callReady = callReadiness?.status === 'ready';
+            const callChecking = !callReadiness || callReadiness.status === 'checking';
+            const pathLabel = callReady ? formatPathLabel(callReadiness.bestPath) : '';
+            const voiceTitle = callReady
+              ? `Voice call · ${pathLabel}`
+              : callChecking
+                ? 'Checking direct Wi-Fi, mesh, or TURN path...'
+                : 'Calls unavailable on current network — tap for details';
+            const videoTitle = callReady
+              ? `Video call · ${pathLabel}`
+              : callChecking
+                ? 'Checking direct Wi-Fi, mesh, or TURN path...'
+                : 'Calls unavailable on current network — tap for details';
+            const btnClass = callReady
+              ? 'min-h-[44px] min-w-[44px] rounded-xl hover:bg-[#171C24] flex items-center justify-center text-[#C8D0DC] hover:text-[#E2A43B] transition-colors cursor-pointer'
+              : callChecking
+                ? 'min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-[#8C96A6] opacity-45 cursor-wait'
+                : 'min-h-[44px] min-w-[44px] rounded-xl hover:bg-[#171C24]/50 flex items-center justify-center text-[#5B6575] opacity-40 cursor-pointer';
+
+            const handleCallButton = (mode: 'audio' | 'video') => {
+              if (callReady) {
+                onStartCall(mode);
+                return;
+              }
+              setShowCallNotice(true);
+            };
+
+            return (
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleCallButton('audio')}
+                  aria-disabled={!callReady}
+                  title={voiceTitle}
+                  data-call-state={callReadiness?.status ?? 'checking'}
+                  data-call-path={callReadiness?.bestPath ?? ''}
+                  className={btnClass}
+                  aria-label="Voice call"
+                >
+                  <Phone className="w-5 h-5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleCallButton('video')}
+                  aria-disabled={!callReady}
+                  title={videoTitle}
+                  data-call-state={callReadiness?.status ?? 'checking'}
+                  data-call-path={callReadiness?.bestPath ?? ''}
+                  className={btnClass}
+                  aria-label="Video call"
+                >
+                  <Video className="w-5 h-5" />
+                </button>
+              </>
+            );
+          })()}
         </div>
       </header>
+
+      {showCallNotice && callReadiness?.status !== 'ready' && (
+        <div
+          role="status"
+          className="px-4 py-3 bg-[#171C24] border-b border-[#232A35] text-xs text-[#C8D0DC] space-y-2"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1 min-w-0">
+              <div className="font-semibold text-[#F3F5F8]">
+                {!callReadiness || callReadiness.status === 'checking'
+                  ? 'Checking connection path...'
+                  : 'Calls unavailable on current network'}
+              </div>
+              <p className="text-[#8C96A6] leading-relaxed">
+                {!callReadiness || callReadiness.status === 'checking'
+                  ? 'Testing direct Wi-Fi/LAN, mesh VPN (Tailscale/ZeroTier/NetBird), and relay TURN availability.'
+                  : callReadiness.reason ||
+                    'No direct Wi-Fi, LAN, or mesh connection succeeded between devices, and TURN is off on this relay.'}
+              </p>
+              {callReadiness?.status === 'unavailable' &&
+                callReadiness.peerResponded &&
+                (callReadiness.localSummary || callReadiness.remoteSummary) && (
+                  <div className="text-[11px] font-mono text-[#8C96A6] pt-0.5 break-all">
+                    Local: {callReadiness.localSummary || 'none'} · Remote:{' '}
+                    {callReadiness.remoteSummary || 'none'}
+                  </div>
+                )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowCallNotice(false)}
+              className="p-1 rounded-lg hover:bg-[#232A35] text-[#8C96A6] hover:text-[#F3F5F8] shrink-0 cursor-pointer"
+              aria-label="Dismiss call availability notice"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {callReadiness?.status === 'unavailable' && (
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <button
+                type="button"
+                onClick={() => onRecheckCallPath(false)}
+                className="min-h-[34px] px-3 rounded-lg bg-[#090B0E] hover:bg-[#232A35] border border-[#232A35] text-xs font-medium text-[#F3F5F8] inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5 text-[#E2A43B]" />
+                <span>Re-check</span>
+              </button>
+              {callReadiness.needsMicPermissionHint && (
+                <button
+                  type="button"
+                  onClick={() => onRecheckCallPath(true)}
+                  className="min-h-[34px] px-3 rounded-lg bg-[#E2A43B] hover:bg-[#EDA93E] text-[#090B0E] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <span>Allow Mic &amp; Re-check</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {contact.keyChangedWarning && (
         <button

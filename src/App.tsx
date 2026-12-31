@@ -43,6 +43,11 @@ import { fetchRelayCapabilities, updateRelayPrivacySettings } from './network/re
 import { FederatedSyncEngine, type ConnectionPhase } from './network/syncEngine';
 import { FederatedCallEngine, type ActiveCallState } from './network/callEngine';
 import { SenderHostedMediaEngine } from './network/mediaTransferEngine';
+import {
+  formatPathLabel,
+  PeerPathProbeEngine,
+  type PeerCallReadiness,
+} from './network/pathProbeEngine';
 import { hasDevBypass, usePWAInstall } from './hooks/usePWAInstall';
 import { usePWAUpdate } from './hooks/usePWAUpdate';
 import {
@@ -106,11 +111,15 @@ export function App() {
   const [activeCall, setActiveCall] = useState<ActiveCallState | null>(null);
   const [mediaProgress, setMediaProgress] = useState<Record<string, number>>({});
   const [mediaErrors, setMediaErrors] = useState<Record<string, string>>({});
+  const [callReadinessByPeer, setCallReadinessByPeer] = useState<Record<string, PeerCallReadiness>>({});
   const [toastError, setToastError] = useState<string | null>(null);
 
   const syncEngineRef = useRef<FederatedSyncEngine | null>(null);
   const callEngineRef = useRef<FederatedCallEngine | null>(null);
   const mediaEngineRef = useRef<SenderHostedMediaEngine | null>(null);
+  const pathProbeEngineRef = useRef<PeerPathProbeEngine | null>(null);
+  const callReadinessRef = useRef<Record<string, PeerCallReadiness>>({});
+  const relayTurnEnabledRef = useRef<boolean>(false);
   const activePeerRef = useRef<string | null>(null);
   const messagesLoadSeqRef = useRef(0);
   const autoDownloadRef = useRef<boolean>(DEFAULT_APP_SETTINGS.autoDownloadMedia);
@@ -210,6 +219,12 @@ export function App() {
         if (activePeerRef.current === msg.peerUserId) {
           void reloadActiveMessages(msg.peerUserId);
         }
+        if (
+          meta.isLiveDelivery &&
+          callReadinessRef.current[contact.userId]?.status === 'unavailable'
+        ) {
+          void pathProbeEngineRef.current?.probePeer(contact, { force: true });
+        }
         // Stream automatically only when the receiver is online live as the sender sends the file.
         // If the receiver was offline and received a stored placeholder later, let them tap Download.
         if (
@@ -228,6 +243,12 @@ export function App() {
       onMessageStatusChanged: (peerUserId) => {
         if (activePeerRef.current === peerUserId) {
           void reloadActiveMessages(peerUserId);
+          if (callReadinessRef.current[peerUserId]?.status === 'unavailable') {
+            void listContacts().then((list) => {
+              const peer = list.find((c) => c.userId === peerUserId);
+              if (peer) void pathProbeEngineRef.current?.probePeer(peer, { force: true });
+            });
+          }
         }
       },
       onTypingChanged: (peerUserId, isTyping) => {
@@ -238,6 +259,9 @@ export function App() {
       },
       onMediaSignal: (sender, signal) => {
         void mediaEngineRef.current?.handleSignal(sender, signal);
+      },
+      onPathProbeSignal: (sender, signal) => {
+        void pathProbeEngineRef.current?.handleSignal(sender, signal);
       },
     });
 
@@ -289,23 +313,41 @@ export function App() {
       },
     });
 
+    const pathProbeEngine = new PeerPathProbeEngine({
+      syncEngine,
+      localTurnEnabled: relayTurnEnabledRef.current,
+      onReadinessChange: (peerUserId, readiness) => {
+        callReadinessRef.current = { ...callReadinessRef.current, [peerUserId]: readiness };
+        setCallReadinessByPeer((prev) => ({ ...prev, [peerUserId]: readiness }));
+      },
+    });
+
     syncEngine.setReadReceiptsEnabled(settings.readReceipts);
     syncEngine.setActivePeer(activePeerRef.current);
 
     syncEngineRef.current = syncEngine;
     callEngineRef.current = callEngine;
     mediaEngineRef.current = mediaEngine;
+    pathProbeEngineRef.current = pathProbeEngine;
     syncEngine.start();
 
     return () => {
+      pathProbeEngine.stopAll();
       mediaEngine.stopAll();
       syncEngine.stop();
       syncEngineRef.current = null;
       callEngineRef.current = null;
       mediaEngineRef.current = null;
+      pathProbeEngineRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [identity?.userId, localDevice?.mailboxId]);
+
+  useEffect(() => {
+    const enabled = Boolean(relayCaps?.turnEnabled);
+    relayTurnEnabledRef.current = enabled;
+    pathProbeEngineRef.current?.setLocalTurnEnabled(enabled);
+  }, [relayCaps?.turnEnabled]);
 
   useEffect(() => {
     syncEngineRef.current?.setReadReceiptsEnabled(settings.readReceipts);
@@ -324,6 +366,26 @@ export function App() {
     () => contacts.find((c) => c.userId === activePeerId) || null,
     [contacts, activePeerId]
   );
+
+  // Auto-probe direct Wi-Fi/LAN, Mesh, STUN, or TURN reachability whenever a chat opens or returns online
+  useEffect(() => {
+    if (!activeContact || !pathProbeEngineRef.current) return;
+    void pathProbeEngineRef.current.probePeer(activeContact);
+
+    const onReconnect = () => {
+      if (document.visibilityState === 'hidden') return;
+      const prev = callReadinessRef.current[activeContact.userId];
+      void pathProbeEngineRef.current?.probePeer(activeContact, {
+        force: !prev || prev.status === 'unavailable',
+      });
+    };
+    window.addEventListener('online', onReconnect);
+    document.addEventListener('visibilitychange', onReconnect);
+    return () => {
+      window.removeEventListener('online', onReconnect);
+      document.removeEventListener('visibilitychange', onReconnect);
+    };
+  }, [activeContact?.userId]);
 
   const openChat = async (contact: ContactRecord) => {
     setNavTab('chats');
@@ -381,12 +443,27 @@ export function App() {
 
   const handleStartCall = async (contact: ContactRecord, mode: 'audio' | 'video') => {
     if (!callEngineRef.current) return;
+    const readiness = callReadinessRef.current[contact.userId];
+    const preferredPath =
+      readiness?.bestPath ?? (relayCaps?.turnEnabled ? 'turn' : null);
     try {
       setToastError(null);
-      await callEngineRef.current.startCall(contact, mode);
+      await callEngineRef.current.startCall(contact, mode, preferredPath);
     } catch (err) {
       setToastError(err instanceof Error ? err.message : 'Unable to place call.');
     }
+  };
+
+  const handleRecheckCallPath = async (contact: ContactRecord, unlockMic = false) => {
+    if (unlockMic) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        for (const t of stream.getTracks()) t.stop();
+      } catch {
+        setToastError('Microphone permission was denied — local IP discovery may stay masked.');
+      }
+    }
+    void pathProbeEngineRef.current?.probePeer(contact, { force: true });
   };
 
   const handleToggleVerified = async (contact: ContactRecord, verified: boolean) => {
@@ -421,9 +498,12 @@ export function App() {
   };
 
   const handleWipeVault = async () => {
+    pathProbeEngineRef.current?.stopAll();
     mediaEngineRef.current?.stopAll();
     syncEngineRef.current?.stop();
     await wipeEntireVault();
+    callReadinessRef.current = {};
+    setCallReadinessByPeer({});
     setIdentity(null);
     setLocalDevice(null);
     setContacts([]);
@@ -720,54 +800,79 @@ export function App() {
                   </button>
                 </div>
 
-                {filteredContacts.map((contact) => (
-                  <div
-                    key={contact.userId}
-                    className="min-h-[68px] px-4 py-3 flex items-center justify-between gap-3"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => void openChat(contact)}
-                      className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
+                {filteredContacts.map((contact) => {
+                  const readiness = callReadinessByPeer[contact.userId];
+                  const ready = readiness?.status === 'ready' || Boolean(relayCaps?.turnEnabled);
+                  const pathHint = readiness?.bestPath
+                    ? formatPathLabel(readiness.bestPath)
+                    : relayCaps?.turnEnabled
+                      ? 'TURN Relay'
+                      : 'Open chat to check direct connection';
+                  return (
+                    <div
+                      key={contact.userId}
+                      className="min-h-[68px] px-4 py-3 flex items-center justify-between gap-3"
                     >
-                      <Avatar
-                        name={contact.displayName}
-                        avatarDataUrl={contact.avatarDataUrl}
-                        size="md"
-                      />
-                      <div className="min-w-0">
-                        <div className="text-sm font-semibold truncate flex items-center gap-1.5">
-                          <span className="truncate">{contact.displayName}</span>
-                          {contact.verified && (
-                            <ShieldCheck className="w-3.5 h-3.5 text-[#34C77B] shrink-0" />
-                          )}
+                      <button
+                        type="button"
+                        onClick={() => void openChat(contact)}
+                        className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
+                      >
+                        <Avatar
+                          name={contact.displayName}
+                          avatarDataUrl={contact.avatarDataUrl}
+                          size="md"
+                        />
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold truncate flex items-center gap-1.5">
+                            <span className="truncate">{contact.displayName}</span>
+                            {contact.verified && (
+                              <ShieldCheck className="w-3.5 h-3.5 text-[#34C77B] shrink-0" />
+                            )}
+                          </div>
+                          <div className="text-[11px] font-mono text-[#8C96A6] truncate">
+                            {contact.fullHandle}
+                          </div>
                         </div>
-                        <div className="text-[11px] font-mono text-[#8C96A6] truncate">
-                          {contact.fullHandle}
-                        </div>
-                      </div>
-                    </button>
+                      </button>
 
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => void handleStartCall(contact, 'audio')}
-                        className="min-h-[44px] min-w-[44px] rounded-xl hover:bg-[#171C24] flex items-center justify-center text-[#8C96A6] hover:text-[#E2A43B] cursor-pointer"
-                        aria-label={`Voice call ${contact.displayName}`}
-                      >
-                        <Phone className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleStartCall(contact, 'video')}
-                        className="min-h-[44px] min-w-[44px] rounded-xl hover:bg-[#171C24] flex items-center justify-center text-[#8C96A6] hover:text-[#E2A43B] cursor-pointer"
-                        aria-label={`Video call ${contact.displayName}`}
-                      >
-                        <Video className="w-4 h-4" />
-                      </button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            ready ? void handleStartCall(contact, 'audio') : void openChat(contact)
+                          }
+                          aria-disabled={!ready}
+                          title={ready ? `Voice call · ${pathHint}` : pathHint}
+                          className={`min-h-[44px] min-w-[44px] rounded-xl hover:bg-[#171C24] flex items-center justify-center cursor-pointer ${
+                            ready
+                              ? 'text-[#C8D0DC] hover:text-[#E2A43B]'
+                              : 'text-[#5B6575] opacity-40'
+                          }`}
+                          aria-label={`Voice call ${contact.displayName}`}
+                        >
+                          <Phone className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            ready ? void handleStartCall(contact, 'video') : void openChat(contact)
+                          }
+                          aria-disabled={!ready}
+                          title={ready ? `Video call · ${pathHint}` : pathHint}
+                          className={`min-h-[44px] min-w-[44px] rounded-xl hover:bg-[#171C24] flex items-center justify-center cursor-pointer ${
+                            ready
+                              ? 'text-[#C8D0DC] hover:text-[#E2A43B]'
+                              : 'text-[#5B6575] opacity-40'
+                          }`}
+                          aria-label={`Video call ${contact.displayName}`}
+                        >
+                          <Video className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </>
             )}
 
@@ -816,20 +921,35 @@ export function App() {
                           </div>
                         </div>
 
-                        {peer && (
-                          <button
-                            type="button"
-                            onClick={() => void handleStartCall(peer, log.mode)}
-                            className="min-h-[44px] min-w-[44px] rounded-xl hover:bg-[#171C24] flex items-center justify-center text-[#E2A43B] cursor-pointer"
-                            aria-label={`Call ${log.peerName} back`}
-                          >
-                            {log.mode === 'video' ? (
-                              <Video className="w-4 h-4" />
-                            ) : (
-                              <Phone className="w-4 h-4" />
-                            )}
-                          </button>
-                        )}
+                        {peer && (() => {
+                          const readiness = callReadinessByPeer[peer.userId];
+                          const ready =
+                            readiness?.status === 'ready' || Boolean(relayCaps?.turnEnabled);
+                          return (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                ready ? void handleStartCall(peer, log.mode) : void openChat(peer)
+                              }
+                              aria-disabled={!ready}
+                              title={
+                                ready
+                                  ? `Call ${log.peerName} back`
+                                  : 'Open chat to check direct connection'
+                              }
+                              className={`min-h-[44px] min-w-[44px] rounded-xl hover:bg-[#171C24] flex items-center justify-center cursor-pointer ${
+                                ready ? 'text-[#E2A43B]' : 'text-[#5B6575] opacity-40'
+                              }`}
+                              aria-label={`Call ${log.peerName} back`}
+                            >
+                              {log.mode === 'video' ? (
+                                <Video className="w-4 h-4" />
+                              ) : (
+                                <Phone className="w-4 h-4" />
+                              )}
+                            </button>
+                          );
+                        })()}
                       </div>
                     );
                   })
@@ -873,6 +993,8 @@ export function App() {
             onRequestMedia={handleRequestMedia}
             onStartCall={(mode) => void handleStartCall(activeContact, mode)}
             onInspectSafety={() => setSafetyContact(activeContact)}
+            callReadiness={callReadinessByPeer[activeContact.userId]}
+            onRecheckCallPath={(unlockMic) => void handleRecheckCallPath(activeContact, unlockMic)}
           />
         ) : (
           <div className="h-full flex flex-col items-center justify-center px-6 text-center space-y-4">
@@ -973,7 +1095,10 @@ export function App() {
         <CallOverlay
           call={activeCall}
           onAccept={() => {
-            void callEngineRef.current?.acceptIncomingCall().catch((err) => {
+            const preferredPath =
+              callReadinessRef.current[activeCall.peer.userId]?.bestPath ??
+              (relayCaps?.turnEnabled ? 'turn' : null);
+            void callEngineRef.current?.acceptIncomingCall(preferredPath).catch((err) => {
               setToastError(err instanceof Error ? err.message : 'Could not accept call.');
             });
           }}

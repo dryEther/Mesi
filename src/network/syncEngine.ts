@@ -72,6 +72,13 @@ export interface SyncEngineCallbacks {
     >
   ) => void;
   onMediaSignal: (senderContact: ContactRecord, signal: MediaSignal) => void;
+  onPathProbeSignal?: (
+    senderContact: ContactRecord,
+    signal: Extract<
+      DecryptedEnvelopeContent,
+      { kind: 'path_probe_offer' | 'path_probe_answer' | 'path_probe_ice' }
+    >
+  ) => void;
 }
 
 export class FederatedSyncEngine {
@@ -614,6 +621,16 @@ export class FederatedSyncEngine {
       ) {
         await saveContact(contact);
         this.callbacks.onMediaSignal(contact, content);
+      } else if (
+        content.kind === 'path_probe_offer' ||
+        content.kind === 'path_probe_answer' ||
+        content.kind === 'path_probe_ice'
+      ) {
+        // Strict contacts-only & freshness gate: never answer stale offline probes
+        if (!isExistingContact) return;
+        if (Math.abs(Date.now() - content.timestamp) > 25_000) return;
+        await saveContact(contact);
+        this.callbacks.onPathProbeSignal?.(contact, content);
       } else if (content.kind === 'profile_update') {
         contact = {
           ...contact,
@@ -753,6 +770,16 @@ export class FederatedSyncEngine {
   ): Promise<void> {
     const priority = signal.kind === 'call_offer' ? 'call' : 'normal';
     await this.deliverContentToContact(contact, signal, priority);
+  }
+
+  public async sendPathProbeSignal(
+    contact: ContactRecord,
+    signal: Extract<
+      DecryptedEnvelopeContent,
+      { kind: 'path_probe_offer' | 'path_probe_answer' | 'path_probe_ice' }
+    >
+  ): Promise<void> {
+    await this.deliverContentToContact(contact, signal, 'normal');
   }
 
   private async queueEnvelope(

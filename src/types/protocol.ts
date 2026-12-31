@@ -241,6 +241,26 @@ export type DecryptedEnvelopeContent =
       timestamp: number;
     }
   | {
+      kind: 'path_probe_offer';
+      probeId: string;
+      sdp: string;
+      turnEnabled: boolean;
+      timestamp: number;
+    }
+  | {
+      kind: 'path_probe_answer';
+      probeId: string;
+      sdp: string;
+      turnEnabled: boolean;
+      timestamp: number;
+    }
+  | {
+      kind: 'path_probe_ice';
+      probeId: string;
+      candidate: RTCIceCandidateInit;
+      timestamp: number;
+    }
+  | {
       kind: 'profile_update';
       displayName: string;
       avatarDataUrl: string | null;
