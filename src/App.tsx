@@ -254,8 +254,8 @@ export function App() {
       onTypingChanged: (peerUserId, isTyping) => {
         setTypingPeers((prev) => ({ ...prev, [peerUserId]: isTyping }));
       },
-      onCallSignal: (sender, signal) => {
-        void callEngineRef.current?.handleIncomingSignal(sender, signal);
+      onCallSignal: (sender, signal, senderMailboxId) => {
+        void callEngineRef.current?.handleIncomingSignal(sender, signal, senderMailboxId);
       },
       onMediaSignal: (sender, signal) => {
         void mediaEngineRef.current?.handleSignal(sender, signal);
@@ -270,6 +270,7 @@ export function App() {
       localDevice,
       syncEngine,
       strictPqEnabled: settings.strictPqCalls,
+      localTurnEnabled: relayTurnEnabledRef.current,
       onStateChange: (nextCall) => setActiveCall(nextCall),
       onCallFinished: async (summary) => {
         const log: CallLogRecord = {
@@ -347,6 +348,7 @@ export function App() {
     const enabled = Boolean(relayCaps?.turnEnabled);
     relayTurnEnabledRef.current = enabled;
     pathProbeEngineRef.current?.setLocalTurnEnabled(enabled);
+    callEngineRef.current?.setLocalTurnEnabled(enabled);
   }, [relayCaps?.turnEnabled]);
 
   useEffect(() => {
@@ -443,12 +445,10 @@ export function App() {
 
   const handleStartCall = async (contact: ContactRecord, mode: 'audio' | 'video') => {
     if (!callEngineRef.current) return;
-    const readiness = callReadinessRef.current[contact.userId];
-    const preferredPath =
-      readiness?.bestPath ?? (relayCaps?.turnEnabled ? 'turn' : null);
+    const readiness = callReadinessRef.current[contact.userId] ?? null;
     try {
       setToastError(null);
-      await callEngineRef.current.startCall(contact, mode, preferredPath);
+      await callEngineRef.current.startCall(contact, mode, readiness);
     } catch (err) {
       setToastError(err instanceof Error ? err.message : 'Unable to place call.');
     }
@@ -1095,10 +1095,8 @@ export function App() {
         <CallOverlay
           call={activeCall}
           onAccept={() => {
-            const preferredPath =
-              callReadinessRef.current[activeCall.peer.userId]?.bestPath ??
-              (relayCaps?.turnEnabled ? 'turn' : null);
-            void callEngineRef.current?.acceptIncomingCall(preferredPath).catch((err) => {
+            const readiness = callReadinessRef.current[activeCall.peer.userId] ?? null;
+            void callEngineRef.current?.acceptIncomingCall(readiness).catch((err) => {
               setToastError(err instanceof Error ? err.message : 'Could not accept call.');
             });
           }}

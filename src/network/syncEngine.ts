@@ -68,8 +68,18 @@ export interface SyncEngineCallbacks {
     senderContact: ContactRecord,
     signal: Extract<
       DecryptedEnvelopeContent,
-      { kind: 'call_offer' | 'call_answer' | 'call_ice' | 'call_end' }
-    >
+      {
+        kind:
+          | 'call_ring'
+          | 'call_accept'
+          | 'call_offer'
+          | 'call_answer'
+          | 'call_ice'
+          | 'call_ice_batch'
+          | 'call_end';
+      }
+    >,
+    senderMailboxId: string
   ) => void;
   onMediaSignal: (senderContact: ContactRecord, signal: MediaSignal) => void;
   onPathProbeSignal?: (
@@ -595,21 +605,27 @@ export class FederatedSyncEngine {
       } else if (content.kind === 'typing') {
         this.callbacks.onTypingChanged(contact.userId, content.isTyping);
       } else if (
+        content.kind === 'call_ring' ||
+        content.kind === 'call_accept' ||
         content.kind === 'call_offer' ||
         content.kind === 'call_answer' ||
         content.kind === 'call_ice' ||
+        content.kind === 'call_ice_batch' ||
         content.kind === 'call_end'
       ) {
         // Strict contacts-only gate: never ring for unknown senders
-        if (!isExistingContact && content.kind === 'call_offer') {
+        if (!isExistingContact && (content.kind === 'call_ring' || content.kind === 'call_offer')) {
           return;
         }
         await saveContact(contact);
         // Relay already enforces 45s TTL on call rings; use a generous ±2m guard to tolerate device clock skew.
-        if (content.kind === 'call_offer' && Math.abs(Date.now() - content.timestamp) > 120_000) {
+        if (
+          (content.kind === 'call_ring' || content.kind === 'call_offer') &&
+          Math.abs(Date.now() - content.timestamp) > 120_000
+        ) {
           return;
         }
-        this.callbacks.onCallSignal(contact, content);
+        this.callbacks.onCallSignal(contact, content, inner.senderMailboxId);
       } else if (
         content.kind === 'media_request' ||
         content.kind === 'media_webrtc_offer' ||
@@ -765,11 +781,33 @@ export class FederatedSyncEngine {
     contact: ContactRecord,
     signal: Extract<
       DecryptedEnvelopeContent,
-      { kind: 'call_offer' | 'call_answer' | 'call_ice' | 'call_end' }
-    >
+      {
+        kind:
+          | 'call_ring'
+          | 'call_accept'
+          | 'call_offer'
+          | 'call_answer'
+          | 'call_ice'
+          | 'call_ice_batch'
+          | 'call_end';
+      }
+    >,
+    opts?: { targetMailboxId?: string }
   ): Promise<void> {
-    const priority = signal.kind === 'call_offer' ? 'call' : 'normal';
-    await this.deliverContentToContact(contact, signal, priority);
+    const wantsCallPriority = signal.kind === 'call_ring' || signal.kind === 'call_offer';
+    const priority: 'normal' | 'call' =
+      wantsCallPriority && contact.deliveryToken ? 'call' : 'normal';
+    try {
+      await this.deliverContentToContact(contact, signal, priority, opts?.targetMailboxId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      // If a discoverable contact's relay rejected priority=call without deliveryToken, retry at normal priority
+      if (priority === 'call' && msg.includes('delivery_unauthorized')) {
+        await this.deliverContentToContact(contact, signal, 'normal', opts?.targetMailboxId);
+        return;
+      }
+      throw err;
+    }
   }
 
   public async sendPathProbeSignal(
@@ -861,7 +899,8 @@ export class FederatedSyncEngine {
   private async deliverContentToContact(
     contact: ContactRecord,
     content: DecryptedEnvelopeContent,
-    priority: 'normal' | 'call'
+    priority: 'normal' | 'call',
+    preferredMailboxId?: string
   ): Promise<void> {
     let targetContact = contact;
     let bundleCache: RemoteUserBundle | null = null;
@@ -877,7 +916,14 @@ export class FederatedSyncEngine {
     }
 
     let deliveredAtLeastOne = false;
-    const devicesToTry = targetContact.devices.slice(0, 8);
+    const matchedTarget = preferredMailboxId
+      ? targetContact.devices.find((d) => d.mailboxId === preferredMailboxId)
+      : undefined;
+    const devicesToTry = matchedTarget
+      ? [matchedTarget]
+      : preferredMailboxId
+        ? [{ mailboxId: preferredMailboxId, deviceId: preferredMailboxId, updatedAt: Date.now() }]
+        : targetContact.devices.slice(0, 8);
 
     for (const devRef of devicesToTry) {
       try {

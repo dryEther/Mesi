@@ -9,6 +9,7 @@ export interface PeerCallReadiness {
   status: 'checking' | 'ready' | 'unavailable';
   bestPath: DetectedCallPath | null;
   rttMs?: number;
+  winningPair?: string;
   localTurnEnabled: boolean;
   remoteTurnEnabled: boolean;
   peerResponded: boolean;
@@ -28,6 +29,7 @@ interface ActiveProbe {
   probeId: string;
   peer: ContactRecord;
   role: 'initiator' | 'responder';
+  startedAt: number;
   pc: RTCPeerConnection;
   sentKeys: Set<string>;
   localLabels: Set<string>;
@@ -44,8 +46,9 @@ interface ActiveProbe {
 }
 
 const PROBE_CACHE_TTL_MS = 45_000;
-const PROBE_GATHER_WAIT_MS = 950;
-const PROBE_TIMEOUT_MS = 4_800;
+const PROBE_GATHER_WAIT_MS = 1_100;
+const PROBE_POST_PAIR_GRACE_MS = 250;
+const PROBE_TIMEOUT_MS = 7_000;
 
 function isMeshIp(ip?: string): boolean {
   if (!ip) return false;
@@ -132,12 +135,31 @@ function stripEndOfCandidates(sdp: string): string {
     .join(eol);
 }
 
+function formatEndpointLabel(type: string, ip: string): string {
+  const cleanType = type.toLowerCase();
+  const addr = ip.trim().toLowerCase();
+  if (cleanType === 'relay') return 'TURN';
+  if (cleanType === 'srflx' || cleanType === 'prflx') return 'STUN';
+  if (addr.endsWith('.local')) return '.local';
+  if (isMeshIp(addr)) {
+    const prefix = addr.includes(':') ? addr.split(':').slice(0, 3).join(':') + '::' : `${ipv4Slash24(addr)}.*`;
+    return `Mesh ${prefix}`;
+  }
+  if (isPrivateIpv4(addr)) {
+    return `LAN ${ipv4Slash24(addr)}.*`;
+  }
+  if (addr.includes(':')) return 'IPv6 host';
+  if (cleanType === 'host') return 'Host IP';
+  return cleanType || 'unknown';
+}
+
 function waitForProbeIce(pc: RTCPeerConnection, timeoutMs: number): Promise<void> {
   if (pc.iceGatheringState === 'complete') return Promise.resolve();
   return new Promise((resolve) => {
     let settled = false;
     let sawHost = false;
     let sawSrflx = false;
+    let graceTimer: number | null = null;
 
     const done = () => {
       if (settled) return;
@@ -145,6 +167,7 @@ function waitForProbeIce(pc: RTCPeerConnection, timeoutMs: number): Promise<void
       pc.removeEventListener('icegatheringstatechange', onState);
       pc.removeEventListener('icecandidate', onCand);
       window.clearTimeout(timer);
+      if (graceTimer !== null) window.clearTimeout(graceTimer);
       resolve();
     };
     const onState = () => {
@@ -158,8 +181,8 @@ function waitForProbeIce(pc: RTCPeerConnection, timeoutMs: number): Promise<void
       }
       if (/\btyp\s+host\b/i.test(c)) sawHost = true;
       if (/\btyp\s+srflx\b/i.test(c)) sawSrflx = true;
-      if (sawHost && sawSrflx) {
-        window.setTimeout(done, 120);
+      if (sawHost && sawSrflx && graceTimer === null) {
+        graceTimer = window.setTimeout(done, PROBE_POST_PAIR_GRACE_MS);
       }
     };
     pc.addEventListener('icegatheringstatechange', onState);
@@ -285,7 +308,7 @@ export class PeerPathProbeEngine {
 
   private async classifyWinningPair(
     pc: RTCPeerConnection
-  ): Promise<{ path: DetectedCallPath; rttMs?: number }> {
+  ): Promise<{ path: DetectedCallPath; rttMs?: number; winningPair?: string }> {
     try {
       const stats = await pc.getStats();
       const entries = new Map<string, Record<string, unknown>>();
@@ -311,9 +334,10 @@ export class PeerPathProbeEngine {
       const remoteIp = String(remoteCand?.address || remoteCand?.ip || '');
       const rawRtt = Number(activePair.currentRoundTripTime);
       const rttMs = Number.isFinite(rawRtt) && rawRtt > 0 ? Math.max(1, Math.round(rawRtt * 1000)) : undefined;
+      const winningPair = `${formatEndpointLabel(localType, localIp)} ↔ ${formatEndpointLabel(remoteType, remoteIp)}`;
 
       if (localType === 'relay' || remoteType === 'relay') {
-        return { path: 'turn', rttMs };
+        return { path: 'turn', rttMs, winningPair };
       }
       if (
         isMeshIp(localIp) ||
@@ -324,12 +348,12 @@ export class PeerPathProbeEngine {
           isPrivateIpv4(remoteIp) &&
           ipv4Slash24(localIp) !== ipv4Slash24(remoteIp))
       ) {
-        return { path: 'mesh', rttMs };
+        return { path: 'mesh', rttMs, winningPair };
       }
       if (localType === 'host' && remoteType === 'host') {
-        return { path: 'lan', rttMs };
+        return { path: 'lan', rttMs, winningPair };
       }
-      return { path: 'stun', rttMs };
+      return { path: 'stun', rttMs, winningPair };
     } catch {
       return { path: 'stun' };
     }
@@ -338,14 +362,38 @@ export class PeerPathProbeEngine {
   private async settleDirectSuccess(probe: ActiveProbe): Promise<void> {
     if (probe.settled) return;
     probe.settled = true;
-    const { path, rttMs } = await this.classifyWinningPair(probe.pc);
+    if (probe.timer !== null) {
+      window.clearTimeout(probe.timer);
+      probe.timer = null;
+    }
+    const { path, rttMs, winningPair } = await this.classifyWinningPair(probe.pc);
     const localSummary = Array.from(probe.localLabels).join(', ') || undefined;
     const remoteSummary = Array.from(probe.remoteLabels).join(', ') || undefined;
-    this.cleanupProbe(probe.probeId);
+
+    // Detach from active maps immediately, and cancel any older in-flight initiator probe
+    // for the same peer so its timeout cannot later clobber this verified ready state.
+    this.activeByProbeId.delete(probe.probeId);
+    const otherInitiatorId = this.activeInitiatorByPeer.get(probe.peer.userId);
+    if (otherInitiatorId === probe.probeId) {
+      this.activeInitiatorByPeer.delete(probe.peer.userId);
+    } else if (otherInitiatorId) {
+      this.cleanupProbe(otherInitiatorId);
+    }
+    this.earlyIceByProbeId.delete(probe.probeId);
+    const pcToClose = probe.pc;
+    window.setTimeout(() => {
+      try {
+        pcToClose.close();
+      } catch {
+        // Ignore
+      }
+    }, 1_200);
+
     this.emitReadiness(probe.peer.userId, {
       status: 'ready',
       bestPath: path,
       rttMs,
+      winningPair,
       localTurnEnabled: this.localTurnEnabled,
       remoteTurnEnabled: probe.remoteTurnEnabled,
       peerResponded: true,
@@ -360,8 +408,18 @@ export class PeerPathProbeEngine {
     probe.settled = true;
     const localSummary = Array.from(probe.localLabels).join(', ') || 'none';
     const remoteSummary = Array.from(probe.remoteLabels).join(', ') || 'none';
-    const { peer, remoteTurnEnabled, peerResponded, localMdnsOnly, remoteMdnsOnly } = probe;
+    const { peer, role, startedAt, remoteTurnEnabled, peerResponded, localMdnsOnly, remoteMdnsOnly } = probe;
     this.cleanupProbe(probe.probeId);
+
+    // A background responder probe can time out if the initiator closed immediately after succeeding;
+    // never let a responder timeout clobber peer readiness (only initiator probes mark unavailable).
+    if (role === 'responder') return;
+
+    // Never let an older initiator probe's timeout overwrite a newer verified ready path.
+    const existing = this.readinessByPeer.get(peer.userId);
+    if (existing?.status === 'ready' && existing.checkedAt >= startedAt) {
+      return;
+    }
 
     const turnAvailable = this.localTurnEnabled || remoteTurnEnabled;
     if (turnAvailable) {
@@ -505,6 +563,7 @@ export class PeerPathProbeEngine {
       probeId,
       peer,
       role: 'initiator',
+      startedAt: Date.now(),
       pc,
       sentKeys: new Set<string>(),
       localLabels: new Set<string>(),
@@ -524,6 +583,14 @@ export class PeerPathProbeEngine {
 
     const dc = pc.createDataChannel('mv-path-probe', { ordered: false });
     dc.onopen = () => {
+      try {
+        dc.send('mv-ok');
+      } catch {
+        // Ignore
+      }
+      void this.settleDirectSuccess(probe);
+    };
+    dc.onmessage = () => {
       void this.settleDirectSuccess(probe);
     };
 
@@ -540,11 +607,7 @@ export class PeerPathProbeEngine {
 
     const onIceTransition = () => {
       if (probe.settled) return;
-      if (
-        pc.connectionState === 'connected' ||
-        pc.iceConnectionState === 'connected' ||
-        pc.iceConnectionState === 'completed'
-      ) {
+      if (pc.connectionState === 'connected') {
         void this.settleDirectSuccess(probe);
       } else if (pc.connectionState === 'failed' || pc.iceConnectionState === 'failed') {
         void this.settleDirectFailure(probe);
@@ -609,6 +672,7 @@ export class PeerPathProbeEngine {
         probeId: signal.probeId,
         peer: sender,
         role: 'responder',
+        startedAt: Date.now(),
         pc,
         sentKeys: new Set<string>(),
         localLabels: new Set<string>(),
@@ -628,6 +692,14 @@ export class PeerPathProbeEngine {
 
       pc.ondatachannel = (ev) => {
         ev.channel.onopen = () => {
+          try {
+            ev.channel.send('mv-ok');
+          } catch {
+            // Ignore
+          }
+          void this.settleDirectSuccess(probe);
+        };
+        ev.channel.onmessage = () => {
           void this.settleDirectSuccess(probe);
         };
       };
@@ -645,11 +717,7 @@ export class PeerPathProbeEngine {
 
       const onIceTransition = () => {
         if (probe.settled) return;
-        if (
-          pc.connectionState === 'connected' ||
-          pc.iceConnectionState === 'connected' ||
-          pc.iceConnectionState === 'completed'
-        ) {
+        if (pc.connectionState === 'connected') {
           void this.settleDirectSuccess(probe);
         } else if (pc.connectionState === 'failed' || pc.iceConnectionState === 'failed') {
           void this.settleDirectFailure(probe);
@@ -717,11 +785,7 @@ export class PeerPathProbeEngine {
           this.recordCandidateMeta(probe, 'remote', cand.candidate);
           await probe.pc.addIceCandidate(cand).catch(() => {});
         }
-        if (
-          probe.pc.connectionState === 'connected' ||
-          probe.pc.iceConnectionState === 'connected' ||
-          probe.pc.iceConnectionState === 'completed'
-        ) {
+        if (probe.pc.connectionState === 'connected') {
           void this.settleDirectSuccess(probe);
         }
       } catch {

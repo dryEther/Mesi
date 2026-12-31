@@ -215,11 +215,25 @@ export type DecryptedEnvelopeContent =
       timestamp: number;
     }
   | {
+      kind: 'call_ring';
+      callId: string;
+      mode: 'audio' | 'video';
+      mediaKeyB64: string;
+      preferredPath?: 'mesh' | 'lan' | 'stun' | 'turn' | null;
+      timestamp: number;
+    }
+  | {
+      kind: 'call_accept';
+      callId: string;
+      timestamp: number;
+    }
+  | {
       kind: 'call_offer';
       callId: string;
       mode: 'audio' | 'video';
       sdp: string;
       mediaKeyB64: string;
+      isIceRestart?: boolean;
       timestamp: number;
     }
   | {
@@ -232,6 +246,12 @@ export type DecryptedEnvelopeContent =
       kind: 'call_ice';
       callId: string;
       candidate: RTCIceCandidateInit;
+      timestamp: number;
+    }
+  | {
+      kind: 'call_ice_batch';
+      callId: string;
+      candidates: RTCIceCandidateInit[];
       timestamp: number;
     }
   | {

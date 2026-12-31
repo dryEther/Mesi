@@ -188,12 +188,29 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
             {showDetails && call.diagnostics && (
               <div className="pt-2 border-t border-[#E85D5D]/25 text-[11px] font-mono text-[#F3F5F8]/80 space-y-1">
-                <div>Local: {formatCandidateSummary(call.diagnostics.local)}</div>
-                <div>Remote: {formatCandidateSummary(call.diagnostics.remote)}</div>
                 <div>
-                  ICE: {call.diagnostics.iceState} · TURN:{' '}
+                  Local:{' '}
+                  {call.diagnostics.localInterfaces !== 'none'
+                    ? call.diagnostics.localInterfaces
+                    : formatCandidateSummary(call.diagnostics.local)}
+                </div>
+                <div>
+                  Remote:{' '}
+                  {call.diagnostics.remoteInterfaces !== 'none'
+                    ? call.diagnostics.remoteInterfaces
+                    : formatCandidateSummary(call.diagnostics.remote)}
+                </div>
+                <div>
+                  Step: {call.diagnostics.phaseStep} · ICE: {call.diagnostics.iceState} · Conn:{' '}
+                  {call.diagnostics.connState} · TURN:{' '}
                   {call.turnActive ? 'enabled' : call.turnBlockedReason || 'off'}
                 </div>
+                {call.diagnostics.probeSummary && (
+                  <div>Probe: {call.diagnostics.probeSummary}</div>
+                )}
+                {call.diagnostics.iceAddErrors > 0 && (
+                  <div>ICE errors: {call.diagnostics.iceAddErrors}</div>
+                )}
               </div>
             )}
           </div>
@@ -233,7 +250,13 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             </button>
             <button
               type="button"
-              onClick={onAccept}
+              onClick={() => {
+                if (remoteAudioRef.current) {
+                  remoteAudioRef.current.muted = false;
+                  void remoteAudioRef.current.play().catch(() => {});
+                }
+                onAccept();
+              }}
               className="w-16 h-16 rounded-full bg-[#34C77B] hover:bg-[#2EB870] text-[#090B0E] flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer"
               aria-label="Accept call"
             >
