@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import {
   Copy,
   Edit3,
@@ -12,6 +12,8 @@ import {
   X,
 } from 'lucide-react';
 import type { MessageRecord } from '../types/protocol';
+import { parseExpressionToken } from '../data/stickers';
+import { hapticMenuOpen, hapticSelection } from '../utils/haptics';
 
 const QUICK_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏', '🔥', '✅'];
 
@@ -48,24 +50,47 @@ export const MessageActionSheet: React.FC<MessageActionSheetProps> = ({
   onDeleteForEveryone,
   onClose,
 }) => {
+  const isSticker = Boolean(parseExpressionToken(message.text));
   const canEdit =
-    isMe && message.kind === 'text' && !message.deleted && !message.viewOnce && Boolean(onEdit);
-  const canCopy = !message.deleted && !message.viewOnce && Boolean(message.text);
+    isMe &&
+    message.kind === 'text' &&
+    !isSticker &&
+    !message.deleted &&
+    !message.viewOnce &&
+    Boolean(onEdit);
+  const canCopy = !isSticker && !message.deleted && !message.viewOnce && Boolean(message.text);
+
+  useEffect(() => {
+    hapticMenuOpen();
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-50 bg-[var(--mv-scrim)] backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 mv-scrim-in"
       onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Message actions"
     >
       <div
-        className="w-full sm:max-w-sm rounded-t-3xl sm:rounded-3xl bg-[#11151B] border border-[#232A35] p-4 space-y-3"
+        className="w-full sm:max-w-sm rounded-t-3xl sm:rounded-3xl bg-[var(--mv-surface)] border border-[var(--mv-border)] text-[var(--mv-text)] p-4 pb-safe space-y-3 shadow-2xl mv-sheet-spring-in"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="w-10 h-1 rounded-full bg-[#232A35] mx-auto sm:hidden" />
+        <div className="w-10 h-1.5 rounded-full bg-[var(--mv-border)] mx-auto sm:hidden" />
 
         {!message.deleted && (
-          <div className="flex items-center justify-between gap-1 px-1 py-1.5 rounded-2xl bg-[#090B0E] border border-[#232A35]">
-            {QUICK_EMOJIS.map((emoji) => (
+          <div className="flex items-center justify-between gap-1 px-1 py-1.5 rounded-2xl bg-[var(--mv-bg)] border border-[var(--mv-border)]">
+            {QUICK_EMOJIS.map((emoji, idx) => (
               <button
                 key={emoji}
                 type="button"
@@ -73,7 +98,8 @@ export const MessageActionSheet: React.FC<MessageActionSheetProps> = ({
                   onReact(emoji);
                   onClose();
                 }}
-                className="w-9 h-9 rounded-xl hover:bg-[#171C24] text-lg flex items-center justify-center transition-transform active:scale-90 cursor-pointer"
+                style={{ animationDelay: `${idx * 18}ms` }}
+                className="min-w-[40px] min-h-[44px] flex-1 rounded-xl hover:bg-[var(--mv-surface-2)] text-lg flex items-center justify-center transition-transform duration-150 hover:scale-115 active:scale-90 cursor-pointer mv-emoji-spring-in"
                 aria-label={`React with ${emoji}`}
               >
                 {emoji}
@@ -82,17 +108,21 @@ export const MessageActionSheet: React.FC<MessageActionSheetProps> = ({
           </div>
         )}
 
-        <div className="divide-y divide-[#232A35]/70 rounded-2xl bg-[#090B0E] border border-[#232A35] overflow-hidden text-sm">
+        <div
+          style={{ animationDelay: '40ms' }}
+          className="divide-y divide-[var(--mv-border)] rounded-2xl bg-[var(--mv-bg)] border border-[var(--mv-border)] overflow-hidden text-sm mv-menu-row-in"
+        >
           {!message.deleted && (
             <button
               type="button"
               onClick={() => {
+                hapticSelection();
                 onReply();
                 onClose();
               }}
-              className="w-full min-h-[46px] px-4 flex items-center gap-3 text-left text-[#F3F5F8] hover:bg-[#171C24] cursor-pointer"
+              className="w-full min-h-[48px] px-4 flex items-center gap-3 text-left text-[var(--mv-text)] hover:bg-[var(--mv-surface-2)] active:bg-[var(--mv-surface-2)] transition-colors cursor-pointer"
             >
-              <Reply className="w-4 h-4 text-[#E2A43B]" />
+              <Reply className="w-4 h-4 text-[var(--mv-accent)]" />
               <span>Reply</span>
             </button>
           )}
@@ -101,12 +131,13 @@ export const MessageActionSheet: React.FC<MessageActionSheetProps> = ({
             <button
               type="button"
               onClick={() => {
+                hapticSelection();
                 onCopy();
                 onClose();
               }}
-              className="w-full min-h-[46px] px-4 flex items-center gap-3 text-left text-[#F3F5F8] hover:bg-[#171C24] cursor-pointer"
+              className="w-full min-h-[48px] px-4 flex items-center gap-3 text-left text-[var(--mv-text)] hover:bg-[var(--mv-surface-2)] active:bg-[var(--mv-surface-2)] transition-colors cursor-pointer"
             >
-              <Copy className="w-4 h-4 text-[#8C96A6]" />
+              <Copy className="w-4 h-4 text-[var(--mv-text-muted)]" />
               <span>Copy Text</span>
             </button>
           )}
@@ -115,12 +146,13 @@ export const MessageActionSheet: React.FC<MessageActionSheetProps> = ({
             <button
               type="button"
               onClick={() => {
+                hapticSelection();
                 onEdit?.();
                 onClose();
               }}
-              className="w-full min-h-[46px] px-4 flex items-center gap-3 text-left text-[#F3F5F8] hover:bg-[#171C24] cursor-pointer"
+              className="w-full min-h-[48px] px-4 flex items-center gap-3 text-left text-[var(--mv-text)] hover:bg-[var(--mv-surface-2)] active:bg-[var(--mv-surface-2)] transition-colors cursor-pointer"
             >
-              <Edit3 className="w-4 h-4 text-[#8C96A6]" />
+              <Edit3 className="w-4 h-4 text-[var(--mv-text-muted)]" />
               <span>Edit Message</span>
             </button>
           )}
@@ -132,12 +164,12 @@ export const MessageActionSheet: React.FC<MessageActionSheetProps> = ({
                 onTogglePin();
                 onClose();
               }}
-              className="w-full min-h-[46px] px-4 flex items-center gap-3 text-left text-[#F3F5F8] hover:bg-[#171C24] cursor-pointer"
+              className="w-full min-h-[48px] px-4 flex items-center gap-3 text-left text-[var(--mv-text)] hover:bg-[var(--mv-surface-2)] active:bg-[var(--mv-surface-2)] transition-colors cursor-pointer"
             >
               {message.pinned ? (
-                <PinOff className="w-4 h-4 text-[#E2A43B]" />
+                <PinOff className="w-4 h-4 text-[var(--mv-accent)]" />
               ) : (
-                <Pin className="w-4 h-4 text-[#8C96A6]" />
+                <Pin className="w-4 h-4 text-[var(--mv-text-muted)]" />
               )}
               <span>{message.pinned ? 'Unpin Message' : 'Pin to Chat'}</span>
             </button>
@@ -147,14 +179,17 @@ export const MessageActionSheet: React.FC<MessageActionSheetProps> = ({
             <button
               type="button"
               onClick={() => {
+                hapticSelection();
                 onToggleStar();
                 onClose();
               }}
-              className="w-full min-h-[46px] px-4 flex items-center gap-3 text-left text-[#F3F5F8] hover:bg-[#171C24] cursor-pointer"
+              className="w-full min-h-[48px] px-4 flex items-center gap-3 text-left text-[var(--mv-text)] hover:bg-[var(--mv-surface-2)] active:bg-[var(--mv-surface-2)] transition-colors cursor-pointer"
             >
               <Star
                 className={`w-4 h-4 ${
-                  message.starred ? 'text-[#E2A43B] fill-[#E2A43B]' : 'text-[#8C96A6]'
+                  message.starred
+                    ? 'text-[var(--mv-accent)] fill-[var(--mv-accent)]'
+                    : 'text-[var(--mv-text-muted)]'
                 }`}
               />
               <span>{message.starred ? 'Remove Star' : 'Star Message'}</span>
@@ -165,12 +200,13 @@ export const MessageActionSheet: React.FC<MessageActionSheetProps> = ({
             <button
               type="button"
               onClick={() => {
+                hapticSelection();
                 onForward();
                 onClose();
               }}
-              className="w-full min-h-[46px] px-4 flex items-center gap-3 text-left text-[#F3F5F8] hover:bg-[#171C24] cursor-pointer"
+              className="w-full min-h-[48px] px-4 flex items-center gap-3 text-left text-[var(--mv-text)] hover:bg-[var(--mv-surface-2)] active:bg-[var(--mv-surface-2)] transition-colors cursor-pointer"
             >
-              <Forward className="w-4 h-4 text-[#8C96A6]" />
+              <Forward className="w-4 h-4 text-[var(--mv-text-muted)]" />
               <span>Forward</span>
             </button>
           )}
@@ -178,24 +214,26 @@ export const MessageActionSheet: React.FC<MessageActionSheetProps> = ({
           <button
             type="button"
             onClick={() => {
+              hapticSelection();
               onInspectInfo();
               onClose();
             }}
-            className="w-full min-h-[46px] px-4 flex items-center gap-3 text-left text-[#F3F5F8] hover:bg-[#171C24] cursor-pointer"
+            className="w-full min-h-[48px] px-4 flex items-center gap-3 text-left text-[var(--mv-text)] hover:bg-[var(--mv-surface-2)] active:bg-[var(--mv-surface-2)] transition-colors cursor-pointer"
           >
-            <Info className="w-4 h-4 text-[#8C96A6]" />
-            <span>Cryptographic Info</span>
+            <Info className="w-4 h-4 text-[var(--mv-text-muted)]" />
+            <span>Message Details</span>
           </button>
 
           <button
             type="button"
             onClick={() => {
+              hapticSelection();
               onDeleteForMe();
               onClose();
             }}
-            className="w-full min-h-[46px] px-4 flex items-center gap-3 text-left text-[#F8A5A5] hover:bg-[#171C24] cursor-pointer"
+            className="w-full min-h-[48px] px-4 flex items-center gap-3 text-left text-[var(--mv-danger)] hover:bg-[var(--mv-surface-2)] active:bg-[var(--mv-surface-2)] transition-colors cursor-pointer"
           >
-            <Trash2 className="w-4 h-4 text-[#E85D5D]" />
+            <Trash2 className="w-4 h-4 text-[var(--mv-danger)]" />
             <span>Delete for Me</span>
           </button>
 
@@ -203,12 +241,13 @@ export const MessageActionSheet: React.FC<MessageActionSheetProps> = ({
             <button
               type="button"
               onClick={() => {
+                hapticSelection();
                 onDeleteForEveryone();
                 onClose();
               }}
-              className="w-full min-h-[46px] px-4 flex items-center gap-3 text-left text-[#E85D5D] font-medium hover:bg-[#E85D5D]/10 cursor-pointer"
+              className="w-full min-h-[48px] px-4 flex items-center gap-3 text-left text-[var(--mv-danger)] font-medium hover:bg-[var(--mv-danger-soft)] active:bg-[var(--mv-danger-soft)] transition-colors cursor-pointer"
             >
-              <Trash2 className="w-4 h-4 text-[#E85D5D]" />
+              <Trash2 className="w-4 h-4 text-[var(--mv-danger)]" />
               <span>Delete for Everyone</span>
             </button>
           )}
@@ -217,7 +256,7 @@ export const MessageActionSheet: React.FC<MessageActionSheetProps> = ({
         <button
           type="button"
           onClick={onClose}
-          className="w-full min-h-[44px] rounded-2xl bg-[#171C24] hover:bg-[#1E2530] text-xs font-semibold text-[#C8D0DC] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+          className="w-full min-h-[46px] rounded-2xl bg-[var(--mv-surface-2)] hover:bg-[var(--mv-surface-hover)] text-xs font-semibold text-[var(--mv-text-secondary)] inline-flex items-center justify-center gap-1.5 transition-transform active:scale-[0.98] cursor-pointer"
         >
           <X className="w-4 h-4" />
           <span>Cancel</span>

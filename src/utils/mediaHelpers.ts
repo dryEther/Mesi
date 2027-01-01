@@ -54,6 +54,12 @@ export function isImageMedia(mimeType?: string, fileName?: string): boolean {
   return IMAGE_EXTS.has(getFileExtension(fileName));
 }
 
+export function isGifMedia(mimeType?: string, fileName?: string): boolean {
+  const resolved = resolveMediaMimeType(mimeType, fileName);
+  if (resolved === 'image/gif') return true;
+  return getFileExtension(fileName) === 'gif';
+}
+
 export function isAudioMedia(mimeType?: string, fileName?: string): boolean {
   const resolved = resolveMediaMimeType(mimeType, fileName);
   if (resolved.startsWith('audio/')) return true;
@@ -70,6 +76,7 @@ export function isVideoMedia(mimeType?: string, fileName?: string): boolean {
 
 export function getMediaPreviewLabel(mimeType?: string, fileName?: string): string {
   const name = fileName || 'Attachment';
+  if (isGifMedia(mimeType, name)) return `GIF · ${name}`;
   if (isImageMedia(mimeType, name)) return `Photo · ${name}`;
   if (isAudioMedia(mimeType, name)) return `Audio · ${name}`;
   if (isVideoMedia(mimeType, name)) return `Video · ${name}`;

@@ -28,6 +28,7 @@ import {
   sealRatchetEnvelope,
   unsealEnvelope,
 } from '../crypto/pqxdh';
+import { formatStickerAwarePreview } from '../data/stickers';
 import {
   deleteGroup,
   deleteLocalMediaBlob,
@@ -689,7 +690,7 @@ export class FederatedSyncEngine {
               ? isVoice
                 ? 'Voice note'
                 : getMediaPreviewLabel(content.media.mimeType, content.media.fileName)
-              : content.text;
+              : formatStickerAwarePreview(content.text);
 
         if (isGroupMsg) {
           await saveContact(contact);
@@ -944,7 +945,7 @@ export class FederatedSyncEngine {
           senderUserId: contact.userId,
           direction: 'incoming',
           kind: 'system',
-          text: `${contact.displayName} created "${grp.name}" (Epoch ${grp.epoch} · E2EE)`,
+          text: `${contact.displayName} created "${grp.name}"`,
           status: 'read',
           timestamp: content.timestamp || now,
         });
@@ -982,7 +983,7 @@ export class FederatedSyncEngine {
           senderUserId: contact.userId,
           direction: 'incoming',
           kind: 'system',
-          text: `${content.actionText} · Epoch ${updated.epoch}`,
+          text: content.actionText,
           status: 'read',
           timestamp: content.timestamp || now,
         });
@@ -1102,7 +1103,7 @@ export class FederatedSyncEngine {
       ? 'View-once secret'
       : opts.unlockAt && opts.unlockAt > now
         ? 'Time-locked capsule'
-        : trimmed;
+        : formatStickerAwarePreview(trimmed);
 
     if (target.kind === 'contact') {
       await saveContact({
@@ -1692,7 +1693,7 @@ export class FederatedSyncEngine {
       senderUserId: this.identity.userId,
       direction: 'outgoing',
       kind: 'system',
-      text: `You created "${group.name}" with ${members.length} members (Epoch 1 · E2EE)`,
+      text: `You created "${group.name}" with ${members.length} members`,
       status: 'read',
       timestamp: now,
     });
@@ -1742,13 +1743,13 @@ export class FederatedSyncEngine {
         userPublicKeys: c.userPublicKeys,
         deliveryToken: c.deliveryToken,
       });
-      actionText = `${this.identity.displayName} added ${c.displayName} (keys rotated)`;
+      actionText = `${this.identity.displayName} added ${c.displayName}`;
     }
 
     if (updates.removeUserId) {
       const removed = nextMembers.find((m) => m.userId === updates.removeUserId);
       nextMembers = nextMembers.filter((m) => m.userId !== updates.removeUserId);
-      actionText = `${this.identity.displayName} removed ${removed?.displayName || 'a member'} (forward-secret epoch rotated)`;
+      actionText = `${this.identity.displayName} removed ${removed?.displayName || 'a member'}`;
     }
 
     const nextName = updates.name?.trim() || group.name;
@@ -1779,7 +1780,7 @@ export class FederatedSyncEngine {
       senderUserId: this.identity.userId,
       direction: 'outgoing',
       kind: 'system',
-      text: `${actionText} · Epoch ${nextEpoch}`,
+      text: actionText,
       status: 'read',
       timestamp: now,
     });

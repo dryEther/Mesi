@@ -541,14 +541,37 @@ export interface ScheduledMessageRecord {
   createdAt: number;
 }
 
+export interface WrappedDekBlob {
+  saltB64: string;
+  nonceB64: string;
+  ciphertextB64: string;
+  iterations: number;
+}
+
 export interface VaultLockConfig {
   enabled: boolean;
   saltB64: string;
   pinHashB64: string;
   duressSaltB64?: string;
   duressPinHashB64?: string;
+  /** AES-256-GCM wrapped local database encryption key (present when PIN-locked at rest) */
+  wrappedDek?: WrappedDekBlob;
+  /** Optional non-sensitive display name shown on lock screen so user knows whose vault it is */
+  displayNameHint?: string;
   autoLockMs: number; // 0 = immediate on hidden, 60000 = 1m, 300000 = 5m, 900000 = 15m, -1 = manual only
   updatedAt: number;
+}
+
+export type BackupSchedule = '6h' | '24h' | '7d';
+
+export interface FolderBackupConfig {
+  enabled: boolean;
+  folderName?: string;
+  schedule: BackupSchedule;
+  keepCount: 3 | 5 | 10;
+  encryptionMode: 'account-key' | 'custom-password';
+  lastAutoBackupAt?: number;
+  lastAutoBackupFile?: string;
 }
 
 export type MediaOutboxProvider = 'none' | 'r2' | 's3' | 'fs';
@@ -597,11 +620,28 @@ export interface VaultBackupSnapshot {
 export interface EncryptedVaultArchiveV1 {
   format: 'meshvault-archive';
   v: 1;
+  keyMode?: 'password' | 'recovery-phrase';
   exportedAt: number;
   saltB64: string;
   iterations: number;
   nonce: string;
   ciphertext: string;
+}
+
+export interface DeviceLinkEnvelopeV1 {
+  v: 1;
+  exp: number;
+  s: string; // PBKDF2 salt (base64)
+  n: string; // AES-GCM nonce (base64)
+  c: string; // AES-GCM ciphertext (base64)
+}
+
+export interface DeviceLinkPayloadV1 {
+  handle: string;
+  displayName: string;
+  homeRelayUrl: string;
+  seedPhrase: string;
+  createdAt: number;
 }
 
 export interface InvitePayloadV2 {

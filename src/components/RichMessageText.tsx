@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Check, Copy, Square, CheckSquare } from 'lucide-react';
+import { isJumboEmojiOnly } from '../data/stickers';
 
 interface RichMessageTextProps {
   text: string;
@@ -20,8 +21,8 @@ const SpoilerSpan: React.FC<{ text: string }> = ({ text }) => {
       title={revealed ? 'Tap to hide spoiler' : 'Tap to reveal spoiler'}
       className={`inline px-1.5 py-0.5 rounded-md transition-colors cursor-pointer align-baseline ${
         revealed
-          ? 'bg-[#171C24] text-[#F3F5F8] border border-[#232A35]'
-          : 'bg-[#232A35] text-transparent select-none hover:bg-[#2C3544]'
+          ? 'bg-[var(--mv-surface-2)] text-[var(--mv-text)] border border-[var(--mv-border)]'
+          : 'bg-[var(--mv-border)] text-transparent select-none hover:opacity-80'
       }`}
     >
       <span className={revealed ? '' : 'blur-[5px]'}>{text}</span>
@@ -39,18 +40,18 @@ const CodeBlock: React.FC<{ lang: string; code: string }> = ({ lang, code }) => 
   };
 
   return (
-    <div className="my-1.5 rounded-xl bg-[#090B0E] border border-[#232A35] overflow-hidden">
-      <div className="px-3 py-1.5 border-b border-[#232A35] flex items-center justify-between gap-2 text-[11px] text-[#8C96A6]">
+    <div className="my-1.5 rounded-xl bg-[var(--mv-code-bg)] border border-[var(--mv-border)] overflow-hidden">
+      <div className="px-3 py-1.5 border-b border-[var(--mv-border)] flex items-center justify-between gap-2 text-[11px] text-[var(--mv-text-muted)]">
         <span className="font-mono uppercase tracking-wider">{lang || 'code'}</span>
         <button
           type="button"
           onClick={(e) => void handleCopy(e)}
-          className="inline-flex items-center gap-1 text-[#C8D0DC] hover:text-[#E2A43B] cursor-pointer"
+          className="inline-flex items-center gap-1 text-[var(--mv-text-secondary)] hover:text-[var(--mv-accent)] cursor-pointer"
         >
           {copied ? (
             <>
-              <Check className="w-3 h-3 text-[#34C77B]" />
-              <span className="text-[#34C77B]">Copied</span>
+              <Check className="w-3 h-3 text-[var(--mv-success)]" />
+              <span className="text-[var(--mv-success)]">Copied</span>
             </>
           ) : (
             <>
@@ -60,7 +61,7 @@ const CodeBlock: React.FC<{ lang: string; code: string }> = ({ lang, code }) => 
           )}
         </button>
       </div>
-      <pre className="p-3 text-xs font-mono text-[#E6ECF5] overflow-x-auto leading-relaxed">
+      <pre className="p-3 text-xs font-mono text-[var(--mv-text)] overflow-x-auto leading-relaxed">
         <code>{code}</code>
       </pre>
     </div>
@@ -79,7 +80,7 @@ function highlightText(text: string, query?: string): React.ReactNode {
   while (idx !== -1) {
     if (idx > cursor) parts.push(text.slice(cursor, idx));
     parts.push(
-      <mark key={key++} className="bg-[#E2A43B]/35 text-[#F3F5F8] rounded px-0.5">
+      <mark key={key++} className="bg-[var(--mv-accent-soft)] text-[var(--mv-text)] rounded px-0.5">
         {text.slice(idx, idx + q.length)}
       </mark>
     );
@@ -118,20 +119,20 @@ function renderInlineTokens(line: string, highlightQuery?: string): React.ReactN
       out.push(
         <code
           key={`ic_${k++}`}
-          className="px-1.5 py-0.5 rounded-md bg-[#090B0E]/90 border border-[#232A35] font-mono text-[13px] text-[#E2A43B]"
+          className="px-1.5 py-0.5 rounded-md bg-[var(--mv-code-bg)] border border-[var(--mv-border)] font-mono text-[13px] text-[var(--mv-accent)]"
         >
           {token.slice(1, -1)}
         </code>
       );
     } else if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
       out.push(
-        <strong key={`b_${k++}`} className="font-semibold text-[#F3F5F8]">
+        <strong key={`b_${k++}`} className="font-semibold text-[var(--mv-text)]">
           {highlightText(token.slice(2, -2), highlightQuery)}
         </strong>
       );
     } else if (token.startsWith('~~') && token.endsWith('~~') && token.length > 4) {
       out.push(
-        <del key={`s_${k++}`} className="line-through text-[#8C96A6]">
+        <del key={`s_${k++}`} className="line-through text-[var(--mv-text-muted)]">
           {highlightText(token.slice(2, -2), highlightQuery)}
         </del>
       );
@@ -141,7 +142,11 @@ function renderInlineTokens(line: string, highlightQuery?: string): React.ReactN
           {highlightText(token.slice(1, -1), highlightQuery)}
         </em>
       );
-    } else if (token.startsWith('http://') || token.startsWith('https://') || token.startsWith('mailto:')) {
+    } else if (
+      token.startsWith('http://') ||
+      token.startsWith('https://') ||
+      token.startsWith('mailto:')
+    ) {
       out.push(
         <a
           key={`a_${k++}`}
@@ -149,14 +154,14 @@ function renderInlineTokens(line: string, highlightQuery?: string): React.ReactN
           target="_blank"
           rel="noopener noreferrer"
           onClick={(e) => e.stopPropagation()}
-          className="text-[#E2A43B] underline decoration-[#E2A43B]/50 hover:decoration-[#E2A43B] break-all"
+          className="text-[var(--mv-accent)] underline decoration-[var(--mv-accent)]/50 hover:decoration-[var(--mv-accent)] break-all"
         >
           {token}
         </a>
       );
     } else if (token.startsWith('@')) {
       out.push(
-        <span key={`m_${k++}`} className="text-[#E2A43B] font-medium">
+        <span key={`m_${k++}`} className="text-[var(--mv-accent)] font-medium">
           {token}
         </span>
       );
@@ -187,6 +192,14 @@ export const RichMessageText: React.FC<RichMessageTextProps> = ({
   onToggleChecklist,
   highlightQuery,
 }) => {
+  if (!highlightQuery && isJumboEmojiOnly(text)) {
+    return (
+      <div className="text-4xl leading-tight tracking-wide py-0.5 select-text mv-reaction-pop">
+        {text.trim()}
+      </div>
+    );
+  }
+
   const blocks: React.ReactNode[] = [];
   const lines = text.split('\n');
   let i = 0;
@@ -204,7 +217,7 @@ export const RichMessageText: React.FC<RichMessageTextProps> = ({
         codeLines.push(lines[i]);
         i += 1;
       }
-      if (i < lines.length) i += 1; // Skip closing fence
+      if (i < lines.length) i += 1;
       blocks.push(<CodeBlock key={`cb_${i}`} lang={lang} code={codeLines.join('\n')} />);
       continue;
     }
@@ -230,13 +243,13 @@ export const RichMessageText: React.FC<RichMessageTextProps> = ({
           className="w-full flex items-start gap-2.5 py-1 text-left group cursor-pointer"
         >
           {isChecked ? (
-            <CheckSquare className="w-4 h-4 text-[#E2A43B] shrink-0 mt-0.5" />
+            <CheckSquare className="w-4 h-4 text-[var(--mv-accent)] shrink-0 mt-0.5" />
           ) : (
-            <Square className="w-4 h-4 text-[#8C96A6] group-hover:text-[#F3F5F8] shrink-0 mt-0.5" />
+            <Square className="w-4 h-4 text-[var(--mv-text-muted)] group-hover:text-[var(--mv-text)] shrink-0 mt-0.5" />
           )}
           <span
             className={`text-[15px] leading-relaxed break-words ${
-              isChecked ? 'line-through text-[#8C96A6]' : 'text-[#F3F5F8]'
+              isChecked ? 'line-through text-[var(--mv-text-muted)]' : 'text-[var(--mv-text)]'
             }`}
           >
             {renderInlineTokens(itemText, highlightQuery)}
@@ -257,7 +270,7 @@ export const RichMessageText: React.FC<RichMessageTextProps> = ({
       blocks.push(
         <blockquote
           key={`qt_${i}`}
-          className="my-1 px-3 py-1.5 rounded-lg bg-[#090B0E]/60 border border-[#232A35] text-sm text-[#C8D0DC] italic space-y-0.5"
+          className="my-1 px-3 py-1.5 rounded-lg bg-[var(--mv-bg)]/70 border border-[var(--mv-border)] text-sm text-[var(--mv-text-secondary)] italic space-y-0.5"
         >
           {quoteLines.map((ql, idx) => (
             <div key={idx}>{renderInlineTokens(ql, highlightQuery)}</div>

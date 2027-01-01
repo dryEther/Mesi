@@ -40,16 +40,18 @@ export const PollCard: React.FC<PollCardProps> = ({
   };
 
   return (
-    <div className="min-w-[240px] sm:min-w-[290px] space-y-2.5">
+    <div className="min-w-[235px] sm:min-w-[290px] space-y-2.5">
       <div className="space-y-1">
-        <div className="flex items-center gap-1.5 text-[11px] text-[#8C96A6]">
-          <BarChart3 className="w-3.5 h-3.5 text-[#E2A43B]" />
+        <div className="flex items-center gap-1.5 text-[11px] text-[var(--mv-text-muted)]">
+          <BarChart3 className="w-3.5 h-3.5 text-[var(--mv-accent)]" />
           <span>
-            {poll.closed ? 'Poll closed' : poll.multiSelect ? 'Multi-select poll' : 'Encrypted poll'}
+            {poll.closed ? 'Poll closed' : poll.multiSelect ? 'Multi-choice poll' : 'Poll'}
             {poll.anonymous ? ' · Anonymous' : ''}
           </span>
         </div>
-        <div className="text-[15px] font-semibold text-[#F3F5F8] leading-snug">{poll.question}</div>
+        <div className="text-[15px] font-semibold text-[var(--mv-text)] leading-snug">
+          {poll.question}
+        </div>
       </div>
 
       <div className="space-y-1.5">
@@ -66,15 +68,15 @@ export const PollCard: React.FC<PollCardProps> = ({
                 e.stopPropagation();
                 handleToggleOption(opt.id);
               }}
-              className={`relative w-full min-h-[42px] px-3 py-2 rounded-xl border text-left overflow-hidden transition-colors ${
+              className={`relative w-full min-h-[44px] px-3 py-2 rounded-xl border text-left overflow-hidden transition-colors ${
                 selected
-                  ? 'border-[#E2A43B]/60 bg-[#090B0E]/85'
-                  : 'border-[#232A35] bg-[#090B0E]/55 hover:border-[#344052]'
+                  ? 'border-[var(--mv-accent)]/60 bg-[var(--mv-bg)]/90'
+                  : 'border-[var(--mv-border)] bg-[var(--mv-bg)]/60 hover:border-[var(--mv-accent)]/40'
               } ${poll.closed ? 'cursor-default' : 'cursor-pointer'}`}
             >
               <div
                 className={`absolute inset-y-0 left-0 transition-all duration-200 ${
-                  selected ? 'bg-[#E2A43B]/20' : 'bg-[#232A35]/45'
+                  selected ? 'bg-[var(--mv-accent-soft)]' : 'bg-[var(--mv-surface-2)]/70'
                 }`}
                 style={{ width: `${pct}%` }}
               />
@@ -83,15 +85,15 @@ export const PollCard: React.FC<PollCardProps> = ({
                   <span
                     className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
                       selected
-                        ? 'border-[#E2A43B] bg-[#E2A43B] text-[#090B0E]'
-                        : 'border-[#5B6575]'
+                        ? 'border-[var(--mv-accent)] bg-[var(--mv-accent)] text-[var(--mv-accent-text)]'
+                        : 'border-[var(--mv-text-subtle)]'
                     }`}
                   >
                     {selected && <Check className="w-2.5 h-2.5 stroke-[3]" />}
                   </span>
-                  <span className="text-[#F3F5F8] font-medium truncate">{opt.text}</span>
+                  <span className="text-[var(--mv-text)] font-medium truncate">{opt.text}</span>
                 </span>
-                <span className="font-mono tabular-nums text-[11px] text-[#8C96A6] shrink-0">
+                <span className="font-mono tabular-nums text-[11px] text-[var(--mv-text-muted)] shrink-0">
                   {pct}% · {optVotes}
                 </span>
               </div>
@@ -100,7 +102,7 @@ export const PollCard: React.FC<PollCardProps> = ({
         })}
       </div>
 
-      <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-[#8C96A6]">
+      <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-[var(--mv-text-muted)]">
         <span className="font-mono tabular-nums">
           {totalVoters} {totalVoters === 1 ? 'vote' : 'votes'}
         </span>
@@ -111,7 +113,7 @@ export const PollCard: React.FC<PollCardProps> = ({
               e.stopPropagation();
               onClosePoll();
             }}
-            className="text-[#E2A43B] hover:underline inline-flex items-center gap-1 cursor-pointer"
+            className="text-[var(--mv-accent)] hover:underline inline-flex items-center gap-1 cursor-pointer"
           >
             <Lock className="w-3 h-3" />
             <span>Close poll</span>

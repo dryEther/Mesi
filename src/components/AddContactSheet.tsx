@@ -87,7 +87,7 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
       const dataUrl = await QRCode.toDataURL(link, {
         width: 220,
         margin: 2,
-        color: { dark: '#090B0E', light: '#F3F5F8' },
+        color: { dark: '#090B0E', light: '#FFFFFF' },
       });
       if (active) {
         setMyInviteUrl(link);
@@ -284,9 +284,18 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-      <div className="w-full max-w-md max-h-[92dvh] overflow-y-auto rounded-t-3xl sm:rounded-3xl bg-[#11151B] border border-[#232A35] p-6 space-y-5">
-        <div className="w-10 h-1.5 rounded-full bg-[#232A35] mx-auto sm:hidden" />
+    <div
+      className="fixed inset-0 z-50 bg-[var(--mv-scrim)] backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+      onClick={() => {
+        void stopScanner();
+        onClose();
+      }}
+    >
+      <div
+        className="w-full max-w-md max-h-[92dvh] overflow-y-auto rounded-t-3xl sm:rounded-3xl bg-[var(--mv-surface)] border border-[var(--mv-border)] text-[var(--mv-text)] p-5 sm:p-6 pb-safe space-y-5 shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="w-10 h-1.5 rounded-full bg-[var(--mv-border)] mx-auto sm:hidden" />
 
         <div className="flex items-center justify-between">
           <h2 className="text-lg font-semibold">New Chat</h2>
@@ -296,25 +305,25 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
               void stopScanner();
               onClose();
             }}
-            className="min-h-[44px] min-w-[44px] -mr-2 rounded-xl hover:bg-[#171C24] flex items-center justify-center text-[#8C96A6] cursor-pointer"
+            className="min-h-[44px] min-w-[44px] -mr-2 rounded-xl hover:bg-[var(--mv-surface-2)] flex items-center justify-center text-[var(--mv-text-muted)] cursor-pointer"
             aria-label="Close"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#090B0E] border border-[#232A35]">
+        <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[var(--mv-bg)] border border-[var(--mv-border)]">
           <button
             type="button"
             onClick={() => setTab('qr')}
             className={`min-h-[44px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
               tab === 'qr'
-                ? 'bg-[#171C24] text-[#F3F5F8]'
-                : 'text-[#8C96A6] hover:text-[#F3F5F8]'
+                ? 'bg-[var(--mv-surface)] text-[var(--mv-text)] shadow-sm'
+                : 'text-[var(--mv-text-muted)] hover:text-[var(--mv-text)]'
             }`}
           >
             <QrCode className="w-4 h-4" />
-            <span>QR & Invite Link</span>
+            <span>QR &amp; Invite Link</span>
           </button>
           <button
             type="button"
@@ -324,8 +333,8 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
             }}
             className={`min-h-[44px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
               tab === 'find'
-                ? 'bg-[#171C24] text-[#F3F5F8]'
-                : 'text-[#8C96A6] hover:text-[#F3F5F8]'
+                ? 'bg-[var(--mv-surface)] text-[var(--mv-text)] shadow-sm'
+                : 'text-[var(--mv-text-muted)] hover:text-[var(--mv-text)]'
             }`}
           >
             <Search className="w-4 h-4" />
@@ -346,46 +355,46 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder="Paste invite link or @username"
-                  className="flex-1 min-h-[48px] px-3.5 rounded-xl bg-[#090B0E] border border-[#232A35] focus:border-[#E2A43B] outline-none text-sm"
+                  className="flex-1 min-h-[48px] px-3.5 rounded-xl bg-[var(--mv-bg)] border border-[var(--mv-border)] focus:border-[var(--mv-accent)] outline-none text-sm text-[var(--mv-text)] placeholder:text-[var(--mv-text-subtle)]"
                 />
                 <button
                   type="submit"
                   disabled={searching || !query.trim()}
-                  className="min-h-[48px] px-5 rounded-xl bg-[#E2A43B] hover:bg-[#EDA93E] text-[#090B0E] font-semibold text-sm transition-colors cursor-pointer disabled:opacity-50"
+                  className="min-h-[48px] px-5 rounded-xl bg-[var(--mv-accent)] hover:bg-[var(--mv-accent-hover)] text-[var(--mv-accent-text)] font-semibold text-sm transition-colors cursor-pointer disabled:opacity-50"
                 >
                   {searching ? '...' : 'Find'}
                 </button>
               </div>
-              <p className="text-xs text-[#8C96A6]">
-                Accounts are private by default to block spam. Paste a friend&apos;s invite link, or search by <span className="font-mono">@username</span> if they enabled Username Search.
+              <p className="text-xs text-[var(--mv-text-muted)]">
+                Accounts stay private by default to block spam. Paste a friend&apos;s invite link, or search by <span className="font-mono">@username</span> if they enabled Username Search.
               </p>
             </form>
 
             {error && (
-              <div className="p-3 rounded-xl bg-[#E85D5D]/10 border border-[#E85D5D]/30 text-xs text-[#F8A5A5] flex items-start gap-2">
+              <div className="p-3 rounded-xl bg-[var(--mv-danger-soft)] border border-[var(--mv-danger)]/30 text-xs text-[var(--mv-danger)] flex items-start gap-2">
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{error}</span>
               </div>
             )}
 
             {foundBundle && (
-              <div className="p-4 rounded-2xl bg-[#090B0E] border border-[#232A35] space-y-4">
+              <div className="p-4 rounded-2xl bg-[var(--mv-bg)] border border-[var(--mv-border)] space-y-4">
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-11 h-11 rounded-full bg-[#171C24] border border-[#232A35] flex items-center justify-center text-base font-bold text-[#E2A43B] shrink-0">
+                    <div className="w-11 h-11 rounded-full bg-[var(--mv-surface-2)] border border-[var(--mv-border)] flex items-center justify-center text-base font-bold text-[var(--mv-accent)] shrink-0">
                       {foundBundle.bundle.displayName.slice(0, 1).toUpperCase()}
                     </div>
                     <div className="min-w-0">
-                      <div className="text-base font-semibold text-[#F3F5F8] truncate">
+                      <div className="text-base font-semibold text-[var(--mv-text)] truncate">
                         {foundBundle.bundle.displayName}
                       </div>
-                      <div className="text-xs font-mono text-[#8C96A6] truncate">
+                      <div className="text-xs font-mono text-[var(--mv-text-muted)] truncate">
                         @{foundBundle.bundle.handle}
                       </div>
                     </div>
                   </div>
                   {foundBundle.verifiedOutOfBand && (
-                    <div className="flex items-center gap-1 text-xs font-semibold text-[#34C77B] shrink-0">
+                    <div className="flex items-center gap-1 text-xs font-semibold text-[var(--mv-success)] shrink-0">
                       <ShieldCheck className="w-4 h-4" />
                       <span>Verified</span>
                     </div>
@@ -396,7 +405,7 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
                   type="button"
                   onClick={confirmAdd}
                   disabled={adding}
-                  className="w-full min-h-[48px] rounded-xl bg-[#E2A43B] hover:bg-[#EDA93E] text-[#090B0E] font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  className="w-full min-h-[48px] rounded-xl bg-[var(--mv-accent)] hover:bg-[var(--mv-accent-hover)] text-[var(--mv-accent-text)] font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
                 >
                   <UserPlus className="w-4 h-4" />
                   <span>{adding ? 'Starting...' : 'Message'}</span>
@@ -408,13 +417,15 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
 
         {tab === 'qr' && (
           <div className="space-y-4">
-            <div className="p-4 rounded-2xl bg-[#090B0E] border border-[#232A35] flex flex-col items-center gap-3">
+            <div className="p-4 rounded-2xl bg-[var(--mv-bg)] border border-[var(--mv-border)] flex flex-col items-center gap-3">
               {myQrDataUrl && (
-                <img
-                  src={myQrDataUrl}
-                  alt="Your MeshVault QR code"
-                  className="w-44 h-44 rounded-xl bg-[#F3F5F8] p-2"
-                />
+                <div className="p-2.5 rounded-2xl bg-white border border-[var(--mv-border)]">
+                  <img
+                    src={myQrDataUrl}
+                    alt="Your MeshVault QR code"
+                    className="w-44 h-44 rounded-lg"
+                  />
+                </div>
               )}
               <div className="flex items-center gap-2.5">
                 <Avatar
@@ -424,7 +435,9 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
                 />
                 <div className="text-left">
                   <div className="text-sm font-semibold">{identity.displayName}</div>
-                  <div className="text-xs font-mono text-[#8C96A6]">@{identity.handle}</div>
+                  <div className="text-xs font-mono text-[var(--mv-text-muted)]">
+                    @{identity.handle}
+                  </div>
                 </div>
               </div>
               <div className="w-full grid grid-cols-2 gap-2 pt-1">
@@ -435,12 +448,12 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
                     setCopiedHandle(true);
                     window.setTimeout(() => setCopiedHandle(false), 2000);
                   }}
-                  className="min-h-[44px] px-3 rounded-xl bg-[#171C24] hover:bg-[#1E2530] border border-[#232A35] text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="min-h-[44px] px-3 rounded-xl bg-[var(--mv-surface)] hover:bg-[var(--mv-surface-hover)] border border-[var(--mv-border)] text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   {copiedHandle ? (
-                    <Check className="w-3.5 h-3.5 text-[#34C77B]" />
+                    <Check className="w-3.5 h-3.5 text-[var(--mv-success)]" />
                   ) : (
-                    <Copy className="w-3.5 h-3.5 text-[#8C96A6]" />
+                    <Copy className="w-3.5 h-3.5 text-[var(--mv-text-muted)]" />
                   )}
                   <span>{copiedHandle ? 'Copied' : 'Copy Username'}</span>
                 </button>
@@ -451,12 +464,12 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
                     setCopiedLink(true);
                     window.setTimeout(() => setCopiedLink(false), 2000);
                   }}
-                  className="min-h-[44px] px-3 rounded-xl bg-[#171C24] hover:bg-[#1E2530] border border-[#232A35] text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="min-h-[44px] px-3 rounded-xl bg-[var(--mv-surface)] hover:bg-[var(--mv-surface-hover)] border border-[var(--mv-border)] text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   {copiedLink ? (
-                    <Check className="w-3.5 h-3.5 text-[#34C77B]" />
+                    <Check className="w-3.5 h-3.5 text-[var(--mv-success)]" />
                   ) : (
-                    <Link2 className="w-3.5 h-3.5 text-[#E2A43B]" />
+                    <Link2 className="w-3.5 h-3.5 text-[var(--mv-accent)]" />
                   )}
                   <span>{copiedLink ? 'Copied' : 'Share Link'}</span>
                 </button>
@@ -467,21 +480,21 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
               <button
                 type="button"
                 onClick={startQrScan}
-                className="w-full min-h-[48px] rounded-xl bg-[#171C24] hover:bg-[#1E2530] border border-[#232A35] text-sm font-medium flex items-center justify-center gap-2 cursor-pointer"
+                className="w-full min-h-[48px] rounded-xl bg-[var(--mv-surface-2)] hover:bg-[var(--mv-surface-hover)] border border-[var(--mv-border)] text-sm font-medium flex items-center justify-center gap-2 cursor-pointer"
               >
-                <Camera className="w-4 h-4 text-[#E2A43B]" />
+                <Camera className="w-4 h-4 text-[var(--mv-accent)]" />
                 <span>Scan Friend&apos;s QR Code</span>
               </button>
             ) : (
               <div className="space-y-2">
                 <div
                   id="mv-qr-scanner"
-                  className="w-full rounded-2xl overflow-hidden border border-[#232A35]"
+                  className="w-full rounded-2xl overflow-hidden border border-[var(--mv-border)]"
                 />
                 <button
                   type="button"
                   onClick={() => void stopScanner()}
-                  className="w-full min-h-[44px] rounded-xl bg-[#171C24] text-xs text-[#8C96A6] cursor-pointer"
+                  className="w-full min-h-[44px] rounded-xl bg-[var(--mv-surface-2)] text-xs text-[var(--mv-text-muted)] cursor-pointer"
                 >
                   Cancel Scan
                 </button>

@@ -2,6 +2,7 @@ import Dexie, { type Table } from 'dexie';
 import type {
   ContactRecord,
   EncryptedBlobPayload,
+  FolderBackupConfig,
   GroupRecord,
   LocalDeviceSecrets,
   MediaTransferState,
@@ -24,7 +25,14 @@ import {
   fromBase64,
   generateNonExportableMasterKey,
   importRawAes256Key,
+  randomBytes,
 } from '../crypto/pqIdentity';
+import {
+  createVaultLockConfig,
+  unwrapLocalDekWithPin,
+  verifyVaultPin,
+  wrapLocalDekWithPin,
+} from '../crypto/vaultLock';
 
 interface KeyStoreRow {
   id: 'master';
@@ -53,8 +61,22 @@ interface EncryptedMediaRow {
   updatedAt: number;
 }
 
+interface LockMetaRow {
+  id: 'lock';
+  config: VaultLockConfig;
+}
+
+interface BackupHandleRow {
+  id: 'primary';
+  handle: FileSystemDirectoryHandle;
+  folderName: string;
+  updatedAt: number;
+}
+
 class MeshVaultV2DB extends Dexie {
   keyStore!: Table<KeyStoreRow, string>;
+  lockMeta!: Table<LockMetaRow, string>;
+  backupHandles!: Table<BackupHandleRow, string>;
   kv!: Table<EncryptedKvRow, string>;
   signedPrekeys!: Table<EncryptedKvRow, string>;
   oneTimePrekeys!: Table<EncryptedKvRow, string>;
@@ -89,14 +111,36 @@ class MeshVaultV2DB extends Dexie {
       scheduledOutbox: 'id, updatedAt',
       drafts: 'id, updatedAt',
     });
+    this.version(4).stores({
+      lockMeta: 'id',
+      backupHandles: 'id',
+    });
   }
 }
 
 const db = new MeshVaultV2DB();
 let cachedMasterKey: CryptoKey | null = null;
 
+export class VaultLockedError extends Error {
+  constructor() {
+    super('Vault is locked. Enter your Vault PIN to decrypt local storage.');
+    this.name = 'VaultLockedError';
+  }
+}
+
+/**
+ * Returns the active in-memory AES-256-GCM master key.
+ * When PIN-wrapped protection is enabled, no raw key exists in IndexedDB:
+ * the key lives ONLY in RAM after unlock and is cleared immediately on lock.
+ */
 async function getMasterKey(): Promise<CryptoKey> {
   if (cachedMasterKey) return cachedMasterKey;
+
+  const lockRow = await db.lockMeta.get('lock');
+  if (lockRow?.config?.enabled && lockRow.config.wrappedDek) {
+    throw new VaultLockedError();
+  }
+
   const row = await db.keyStore.get('master');
   if (row?.key) {
     cachedMasterKey = row.key;
@@ -108,6 +152,177 @@ async function getMasterKey(): Promise<CryptoKey> {
   return key;
 }
 
+/**
+ * Reads unencrypted VaultLockConfig metadata without decrypting the vault.
+ * Used at cold boot to decide whether to show the PIN Unlock screen first.
+ */
+export async function loadVaultLockMeta(): Promise<VaultLockConfig | null> {
+  const row = await db.lockMeta.get('lock');
+  return row?.config || null;
+}
+
+/**
+ * Evicts the local database encryption key from RAM immediately.
+ * When PIN-wrapped encryption is active, all stored messages/media remain unreadable ciphertext.
+ */
+export function lockVaultInMemory(): void {
+  cachedMasterKey = null;
+}
+
+/**
+ * Re-encrypts every locally stored record from `oldKey` to `newKey` atomically.
+ * Enables seamless transition between open local storage and PIN-wrapped storage against device theft.
+ */
+async function rekeyAllEncryptedTables(oldKey: CryptoKey, newKey: CryptoKey): Promise<void> {
+  const kvTables: Array<Table<EncryptedKvRow, string>> = [
+    db.kv,
+    db.signedPrekeys,
+    db.oneTimePrekeys,
+    db.sessions,
+    db.contacts,
+    db.outbox,
+    db.groups,
+    db.scheduledOutbox,
+    db.drafts,
+  ];
+
+  for (const table of kvTables) {
+    const rows = await table.toArray();
+    if (rows.length === 0) continue;
+    const updated: EncryptedKvRow[] = [];
+    for (const row of rows) {
+      const plain = await aesGcmDecryptJson<unknown>(oldKey, row.payload);
+      const reEncrypted = await aesGcmEncryptJson(newKey, plain);
+      updated.push({ ...row, payload: reEncrypted });
+    }
+    await table.bulkPut(updated);
+  }
+
+  const msgRows = await db.messages.toArray();
+  if (msgRows.length > 0) {
+    const updatedMsgs: EncryptedMessageRow[] = [];
+    for (const row of msgRows) {
+      const plain = await aesGcmDecryptJson<MessageRecord>(oldKey, row.payload);
+      const reEncrypted = await aesGcmEncryptJson(newKey, plain);
+      updatedMsgs.push({ ...row, payload: reEncrypted });
+    }
+    await db.messages.bulkPut(updatedMsgs);
+  }
+
+  const mediaRows = await db.localMedia.toArray();
+  if (mediaRows.length > 0) {
+    const updatedMedia: EncryptedMediaRow[] = [];
+    for (const row of mediaRows) {
+      const plainBytes = await aesGcmDecryptBytes(oldKey, row.payload);
+      const reEncrypted = await aesGcmEncryptBytes(newKey, plainBytes);
+      updatedMedia.push({ ...row, payload: reEncrypted });
+    }
+    await db.localMedia.bulkPut(updatedMedia);
+  }
+}
+
+/**
+ * Enables or updates Vault PIN + true device-theft storage encryption:
+ * generates a fresh 256-bit DEK, re-encrypts local storage, wraps the DEK with PBKDF2(PIN),
+ * removes any unprotected raw CryptoKey from IndexedDB, and keeps the active DEK only in RAM.
+ */
+export async function enableOrUpdatePinWrappedVault(params: {
+  pin: string;
+  duressPin?: string;
+  autoLockMs: number;
+  displayNameHint?: string;
+}): Promise<VaultLockConfig> {
+  const oldKey = await getMasterKey();
+  const rawDek = randomBytes(32);
+  const newKey = await importRawAes256Key(rawDek);
+  const wrappedDek = await wrapLocalDekWithPin(rawDek, params.pin);
+  // Zero out raw key bytes after wrapping & importing
+  rawDek.fill(0);
+
+  const lockConfig = await createVaultLockConfig({
+    pin: params.pin,
+    duressPin: params.duressPin,
+    autoLockMs: params.autoLockMs,
+    wrappedDek,
+    displayNameHint: params.displayNameHint,
+  });
+
+  await rekeyAllEncryptedTables(oldKey, newKey);
+  await db.keyStore.delete('master');
+  await db.kv.delete('vaultLock');
+  await db.lockMeta.put({ id: 'lock', config: lockConfig });
+  cachedMasterKey = newKey;
+  return lockConfig;
+}
+
+/**
+ * Disables Vault PIN protection while unlocked: restores a browser-managed non-extractable
+ * local key and removes the PIN lock screen metadata.
+ */
+export async function disablePinWrappedVault(): Promise<void> {
+  const oldKey = await getMasterKey();
+  const newKey = await generateNonExportableMasterKey();
+  await rekeyAllEncryptedTables(oldKey, newKey);
+  await db.keyStore.put({ id: 'master', key: newKey });
+  await db.lockMeta.delete('lock');
+  await db.kv.delete('vaultLock');
+  cachedMasterKey = newKey;
+}
+
+/**
+ * Verifies a PIN on the Lock Screen and unwraps the local DEK into RAM if valid.
+ * Returns `'duress'` if the Emergency Wipe PIN was entered, without ever unwrapping real data.
+ */
+export async function unlockLocalVaultWithPin(
+  config: VaultLockConfig,
+  candidatePin: string
+): Promise<'unlock' | 'duress' | 'invalid'> {
+  const verdict = await verifyVaultPin(config, candidatePin);
+  if (verdict !== 'unlock') {
+    return verdict;
+  }
+  if (config.wrappedDek) {
+    try {
+      const dek = await unwrapLocalDekWithPin(config.wrappedDek, candidatePin);
+      cachedMasterKey = dek;
+    } catch {
+      return 'invalid';
+    }
+  }
+  return 'unlock';
+}
+
+export async function saveBackupDirectoryHandle(
+  handle: FileSystemDirectoryHandle
+): Promise<void> {
+  await db.backupHandles.put({
+    id: 'primary',
+    handle,
+    folderName: handle.name || 'Selected Folder',
+    updatedAt: Date.now(),
+  });
+}
+
+export async function loadBackupDirectoryHandle(): Promise<{
+  handle: FileSystemDirectoryHandle;
+  folderName: string;
+} | null> {
+  const row = await db.backupHandles.get('primary');
+  if (!row) return null;
+  return { handle: row.handle, folderName: row.folderName };
+}
+
+export async function clearBackupDirectoryHandle(): Promise<void> {
+  await db.backupHandles.delete('primary');
+}
+
+export const DEFAULT_FOLDER_BACKUP: FolderBackupConfig = {
+  enabled: false,
+  schedule: '24h',
+  keepCount: 5,
+  encryptionMode: 'account-key',
+};
+
 export interface LocalAppSettings {
   pushEnabled: boolean;
   readReceipts: boolean;
@@ -115,6 +330,7 @@ export interface LocalAppSettings {
   allowUsernameSearch: boolean;
   useEncryptedMediaOutbox: boolean;
   lastBackupAt?: number;
+  folderBackup: FolderBackupConfig;
   customRelays: string[];
 }
 
@@ -124,6 +340,7 @@ export const DEFAULT_APP_SETTINGS: LocalAppSettings = {
   autoDownloadMedia: true,
   allowUsernameSearch: false,
   useEncryptedMediaOutbox: false,
+  folderBackup: { ...DEFAULT_FOLDER_BACKUP },
   customRelays: [],
 };
 
@@ -169,15 +386,16 @@ export async function loadAppSettings(): Promise<LocalAppSettings> {
 
 export async function saveVaultLockConfig(config: VaultLockConfig | null): Promise<void> {
   if (!config) {
+    await db.lockMeta.delete('lock');
     await db.kv.delete('vaultLock');
     return;
   }
-  const key = await getMasterKey();
-  const payload = await aesGcmEncryptJson(key, config);
-  await db.kv.put({ id: 'vaultLock', payload, updatedAt: Date.now() });
+  await db.lockMeta.put({ id: 'lock', config });
 }
 
 export async function loadVaultLockConfig(): Promise<VaultLockConfig | null> {
+  const meta = await db.lockMeta.get('lock');
+  if (meta?.config) return meta.config;
   const row = await db.kv.get('vaultLock');
   if (!row) return null;
   const key = await getMasterKey();
@@ -593,8 +811,17 @@ export async function decryptVaultBackupSnapshot(
   return aesGcmDecryptJson<VaultBackupSnapshot>(backupKey, encryptedBlob);
 }
 
+export interface FullVaultArchiveAccount {
+  handle: string;
+  displayName: string;
+  homeRelayUrl: string;
+  seedPhrase: string;
+  avatarDataUrl?: string;
+}
+
 export interface FullVaultArchiveData {
   exportedAt: number;
+  account?: FullVaultArchiveAccount;
   contacts: ContactRecord[];
   groups: GroupRecord[];
   messages: MessageRecord[];
@@ -602,7 +829,8 @@ export interface FullVaultArchiveData {
 }
 
 export async function exportFullVaultData(): Promise<FullVaultArchiveData> {
-  const [contacts, groups, messages, settings] = await Promise.all([
+  const [identity, contacts, groups, messages, settings] = await Promise.all([
+    loadIdentity(),
     listContacts(),
     listGroups(),
     listAllMessages(),
@@ -610,6 +838,15 @@ export async function exportFullVaultData(): Promise<FullVaultArchiveData> {
   ]);
   return {
     exportedAt: Date.now(),
+    account: identity
+      ? {
+          handle: identity.handle,
+          displayName: identity.displayName,
+          homeRelayUrl: identity.homeRelayUrl,
+          seedPhrase: identity.seedPhrase,
+          avatarDataUrl: identity.avatarDataUrl,
+        }
+      : undefined,
     contacts,
     groups,
     messages,

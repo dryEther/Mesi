@@ -35,7 +35,7 @@ export const Avatar: React.FC<AvatarProps> = ({
 
   return (
     <div
-      className={`${SIZE_CLASSES[size]} rounded-full bg-[#171C24] border border-[#232A35] overflow-hidden flex items-center justify-center font-bold text-[#E2A43B] shrink-0 select-none ${className}`}
+      className={`${SIZE_CLASSES[size]} rounded-full bg-[var(--mv-surface-2)] border border-[var(--mv-border)] overflow-hidden flex items-center justify-center font-bold text-[var(--mv-accent)] shrink-0 select-none ${className}`}
     >
       {showImage ? (
         <img

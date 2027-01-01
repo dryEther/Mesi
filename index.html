@@ -1,24 +1,25 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <title>MeshVault — Federated Post-Quantum Messenger</title>
+    <title>MeshVault — Private Encrypted Messenger</title>
     <meta
       name="description"
-      content="Zero-knowledge post-quantum federated messenger with voice notes, disappearing timers, encrypted groups, polls, and locked-phone Web Push."
+      content="Private end-to-end encrypted messenger with voice notes, disappearing messages, private groups, encrypted local storage, and automatic folder backups."
     />
-    <meta property="og:title" content="MeshVault — Federated Post-Quantum Messenger" />
+    <meta property="og:title" content="MeshVault — Private Encrypted Messenger" />
     <meta
       property="og:description"
-      content="Asynchronous post-quantum messaging, encrypted groups, voice notes, and local vault security across public and self-hosted federated relays."
+      content="Private end-to-end encrypted messaging, voice notes, groups, and theft-protected local storage across your devices."
     />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="theme-color" content="#090B0E" />
+    <meta name="theme-color" content="#F7F8FA" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#090B0E" media="(prefers-color-scheme: dark)" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="MeshVault" />
     <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
     <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
@@ -29,6 +30,15 @@
       rel="stylesheet"
     />
     <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem('mv_theme_pref') || 'system';
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var isDark = pref === 'dark' || (pref === 'system' && prefersDark);
+          document.documentElement.classList.toggle('dark', isDark);
+          document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
+        } catch (e) {}
+      })();
       window.__mvDeferredPrompt = null;
       window.addEventListener('beforeinstallprompt', function (e) {
         e.preventDefault();
@@ -36,7 +46,7 @@
       });
     </script>
   </head>
-  <body class="bg-[#090B0E] text-[#F3F5F8] antialiased selection:bg-[#E2A43B]/30 selection:text-[#F3F5F8]">
+  <body class="bg-[var(--mv-bg)] text-[var(--mv-text)] antialiased selection:bg-[var(--mv-accent)]/25 selection:text-[var(--mv-text)]">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

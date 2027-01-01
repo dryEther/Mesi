@@ -1,5 +1,5 @@
-import React from 'react';
-import { Flame, Lock, ShieldCheck, X } from 'lucide-react';
+import React, { useState } from 'react';
+import { ChevronDown, ChevronUp, Flame, Lock, ShieldCheck, X } from 'lucide-react';
 import type { MessageRecord } from '../types/protocol';
 import { formatBurnDurationLabel } from '../network/syncEngine';
 
@@ -19,104 +19,157 @@ function formatFullTs(ts?: number): string {
   });
 }
 
+function friendlyStatus(status: MessageRecord['status']): string {
+  switch (status) {
+    case 'queued':
+      return 'Waiting to send';
+    case 'stored':
+      return 'Sent';
+    case 'delivered':
+      return 'Delivered';
+    case 'read':
+      return 'Read';
+    case 'failed':
+      return 'Could not send';
+    default:
+      return status;
+  }
+}
+
 export const MessageInfoModal: React.FC<MessageInfoModalProps> = ({ message, onClose }) => {
+  const [showTech, setShowTech] = useState(false);
+
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-50 bg-[var(--mv-scrim)] backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
       onClick={onClose}
     >
       <div
-        className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-[#11151B] border border-[#232A35] p-5 space-y-4"
+        className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-[var(--mv-surface)] border border-[var(--mv-border)] text-[var(--mv-text)] p-5 pb-safe space-y-4 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
+        <div className="w-10 h-1.5 rounded-full bg-[var(--mv-border)] mx-auto sm:hidden" />
+
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <ShieldCheck className="w-5 h-5 text-[#34C77B]" />
-            <h2 className="text-base font-semibold text-[#F3F5F8]">Message Security Info</h2>
+            <ShieldCheck className="w-5 h-5 text-[var(--mv-success)]" />
+            <h2 className="text-base font-semibold">Message Details</h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="min-h-[40px] min-w-[40px] rounded-xl hover:bg-[#171C24] flex items-center justify-center text-[#8C96A6] cursor-pointer"
+            className="min-h-[44px] min-w-[44px] -mr-2 rounded-xl hover:bg-[var(--mv-surface-2)] flex items-center justify-center text-[var(--mv-text-muted)] cursor-pointer"
             aria-label="Close"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="rounded-2xl bg-[#090B0E] border border-[#232A35] p-3.5 space-y-2.5 text-xs">
+        <div className="rounded-2xl bg-[var(--mv-bg)] border border-[var(--mv-border)] p-4 space-y-3 text-xs">
           <div className="flex items-start gap-2.5">
-            <Lock className="w-4 h-4 text-[#E2A43B] shrink-0 mt-0.5" />
+            <Lock className="w-4 h-4 text-[var(--mv-accent)] shrink-0 mt-0.5" />
             <div>
-              <div className="text-[#8C96A6]">Cipher Suite</div>
-              <div className="font-mono text-[#F3F5F8] mt-0.5">
-                {message.cryptoMeta?.cipher || 'PQXDH + Double Ratchet (ML-KEM-768 / AES-256-GCM)'}
+              <div className="font-semibold text-[var(--mv-text)]">
+                Protected with end-to-end encryption
+              </div>
+              <div className="text-[var(--mv-text-muted)] mt-0.5 leading-relaxed">
+                Only you and the people in this chat can read this message. Delivery servers cannot read it and delete it right after pickup.
               </div>
             </div>
           </div>
 
-          <div className="pt-2.5 border-t border-[#232A35] grid grid-cols-2 gap-3 font-mono tabular-nums">
+          <div className="pt-3 border-t border-[var(--mv-border)] grid grid-cols-2 gap-3 font-mono tabular-nums">
             <div>
-              <div className="font-sans text-[#8C96A6]">Sent</div>
-              <div className="text-[#F3F5F8] mt-0.5">{formatFullTs(message.timestamp)}</div>
+              <div className="font-sans text-[var(--mv-text-muted)]">Sent</div>
+              <div className="text-[var(--mv-text)] mt-0.5">{formatFullTs(message.timestamp)}</div>
             </div>
             <div>
-              <div className="font-sans text-[#8C96A6]">Relay Dropbox</div>
-              <div className="text-[#F3F5F8] mt-0.5">{formatFullTs(message.cryptoMeta?.storedAt)}</div>
-            </div>
-            <div>
-              <div className="font-sans text-[#8C96A6]">Delivered</div>
-              <div className="text-[#F3F5F8] mt-0.5">
+              <div className="font-sans text-[var(--mv-text-muted)]">Delivered</div>
+              <div className="text-[var(--mv-text)] mt-0.5">
                 {formatFullTs(message.cryptoMeta?.deliveredAt)}
               </div>
             </div>
             <div>
-              <div className="font-sans text-[#8C96A6]">Read</div>
-              <div className="text-[#F3F5F8] mt-0.5">{formatFullTs(message.cryptoMeta?.readAt)}</div>
+              <div className="font-sans text-[var(--mv-text-muted)]">Read</div>
+              <div className="text-[var(--mv-text)] mt-0.5">
+                {formatFullTs(message.cryptoMeta?.readAt)}
+              </div>
+            </div>
+            <div>
+              <div className="font-sans text-[var(--mv-text-muted)]">Status</div>
+              <div className="font-sans text-[var(--mv-text)] mt-0.5">
+                {friendlyStatus(message.status)}
+              </div>
             </div>
           </div>
 
-          <div className="pt-2.5 border-t border-[#232A35] space-y-1.5">
-            <div className="flex items-center justify-between">
-              <span className="text-[#8C96A6]">Delivery Status</span>
-              <span className="font-mono text-[#F3F5F8] capitalize">{message.status}</span>
+          {(Boolean(message.burnAfterSec && message.burnAfterSec > 0) || message.silent) && (
+            <div className="pt-3 border-t border-[var(--mv-border)] space-y-1.5">
+              {message.burnAfterSec && message.burnAfterSec > 0 && (
+                <div className="flex items-center justify-between text-[var(--mv-accent)]">
+                  <span className="inline-flex items-center gap-1">
+                    <Flame className="w-3.5 h-3.5" />
+                    <span>Disappearing Timer</span>
+                  </span>
+                  <span className="font-mono">
+                    {formatBurnDurationLabel(message.burnAfterSec)}
+                    {message.expiresAt
+                      ? ` · ends ${formatFullTs(message.expiresAt)}`
+                      : ' · starts on read'}
+                  </span>
+                </div>
+              )}
+              {message.silent && (
+                <div className="flex items-center justify-between">
+                  <span className="text-[var(--mv-text-muted)]">Delivery Mode</span>
+                  <span className="text-[var(--mv-text-secondary)]">Sent silently</span>
+                </div>
+              )}
             </div>
-            <div className="flex items-center justify-between">
-              <span className="text-[#8C96A6]">Message ID</span>
-              <span className="font-mono text-[#C8D0DC] truncate max-w-[200px]">{message.id}</span>
-            </div>
-            {message.cryptoMeta?.senderDeviceId && (
-              <div className="flex items-center justify-between">
-                <span className="text-[#8C96A6]">Device ID</span>
-                <span className="font-mono text-[#C8D0DC] truncate max-w-[200px]">
-                  {message.cryptoMeta.senderDeviceId}
-                </span>
-              </div>
-            )}
-            {message.burnAfterSec && message.burnAfterSec > 0 && (
-              <div className="flex items-center justify-between text-[#E2A43B]">
-                <span className="inline-flex items-center gap-1">
-                  <Flame className="w-3.5 h-3.5" />
-                  <span>Disappearing Timer</span>
-                </span>
-                <span className="font-mono">
-                  {formatBurnDurationLabel(message.burnAfterSec)}
-                  {message.expiresAt ? ` · expires ${formatFullTs(message.expiresAt)}` : ' · starts on read'}
-                </span>
-              </div>
-            )}
-            {message.silent && (
-              <div className="flex items-center justify-between">
-                <span className="text-[#8C96A6]">Delivery Mode</span>
-                <span className="text-[#C8D0DC]">Silent Whisper</span>
+          )}
+
+          {/* Optional Collapsible Technical Details */}
+          <div className="pt-3 border-t border-[var(--mv-border)]">
+            <button
+              type="button"
+              onClick={() => setShowTech((v) => !v)}
+              className="w-full flex items-center justify-between text-[11px] font-medium text-[var(--mv-text-muted)] hover:text-[var(--mv-text)] cursor-pointer"
+            >
+              <span>Technical details</span>
+              {showTech ? (
+                <ChevronUp className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </button>
+
+            {showTech && (
+              <div className="mt-2.5 space-y-1.5 text-[11px] text-[var(--mv-text-muted)]">
+                <div>
+                  <div>Encryption protocol</div>
+                  <div className="font-mono text-[var(--mv-text)] mt-0.5 break-words">
+                    {message.cryptoMeta?.cipher ||
+                      'PQXDH + Double Ratchet (ML-KEM-768 / AES-256-GCM)'}
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span>Message ID</span>
+                  <span className="font-mono text-[var(--mv-text-secondary)] truncate max-w-[200px]">
+                    {message.id}
+                  </span>
+                </div>
+                {message.cryptoMeta?.senderDeviceId && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span>Sender device</span>
+                    <span className="font-mono text-[var(--mv-text-secondary)] truncate max-w-[200px]">
+                      {message.cryptoMeta.senderDeviceId}
+                    </span>
+                  </div>
+                )}
               </div>
             )}
           </div>
         </div>
-
-        <p className="text-[11px] text-[#8C96A6] leading-relaxed">
-          Sealed end-to-end before leaving the sender&apos;s device. Federated relays only forward opaque ciphertext and delete envelopes immediately after delivery acknowledgement.
-        </p>
       </div>
     </div>
   );

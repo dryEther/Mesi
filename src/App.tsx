@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
+  BookOpen,
   Flame,
+  FolderSync,
   Lock,
   MessageSquare,
   Plus,
@@ -28,6 +30,7 @@ import {
 } from './types/protocol';
 import {
   DEFAULT_APP_SETTINGS,
+  DEFAULT_FOLDER_BACKUP,
   deleteScheduledMessage,
   listContacts,
   listGroups,
@@ -40,6 +43,8 @@ import {
   loadLocalDevice,
   loadLocalMediaBlob,
   loadVaultLockConfig,
+  loadVaultLockMeta,
+  lockVaultInMemory,
   purgeExpiredMessages,
   saveAppSettings,
   saveContact,
@@ -49,9 +54,18 @@ import {
   saveScheduledMessage,
   saveVaultLockConfig,
   searchAllMessagesLocal,
+  VaultLockedError,
   wipeEntireVault,
   type LocalAppSettings,
 } from './storage/db';
+import {
+  downloadEncryptedBackupFile,
+  getBackupFolderStatus,
+  isBackupOverdue,
+  isFolderPickerSupported,
+  requestSavedFolderPermission,
+  writeEncryptedBackupToFolder,
+} from './storage/folderBackup';
 import { deriveRootMaterialFromPhrase } from './crypto/seedPhrase';
 import { randomBytes, toHex } from './crypto/pqIdentity';
 import { fetchRelayCapabilities, updateRelayPrivacySettings } from './network/relayClient';
@@ -66,6 +80,7 @@ import {
 import { SenderHostedMediaEngine } from './network/mediaTransferEngine';
 import { hasDevBypass, usePWAInstall } from './hooks/usePWAInstall';
 import { usePWAUpdate } from './hooks/usePWAUpdate';
+import { useTheme } from './hooks/useTheme';
 import {
   clearInviteFromUrl,
   formatFullHandle,
@@ -81,7 +96,10 @@ import { GroupModal } from './components/GroupModal';
 import { GroupInfoDrawer } from './components/GroupInfoDrawer';
 import { ForwardModal } from './components/ForwardModal';
 import { VaultLockScreen } from './components/VaultLockScreen';
+import { LinkDeviceModal } from './components/LinkDeviceModal';
+import { HelpGuideModal, type HelpQuickAction } from './components/HelpGuideModal';
 import { Avatar } from './components/Avatar';
+import { formatStickerAwarePreview } from './data/stickers';
 
 type NavTab = 'chats' | 'contacts' | 'starred' | 'settings';
 type ChatFilter = 'all' | 'groups' | 'unread' | 'starred';
@@ -98,6 +116,7 @@ function formatShortTime(ts?: number): string {
 
 export function App() {
   const { isInstalled } = usePWAInstall();
+  const { preference: themePreference, setPreference: setThemePreference } = useTheme();
   const {
     showBanner: showUpdateBanner,
     updating,
@@ -136,12 +155,23 @@ export function App() {
 
   const [showAddContact, setShowAddContact] = useState(false);
   const [showCreateGroup, setShowCreateGroup] = useState(false);
+  const [showLinkDevice, setShowLinkDevice] = useState(false);
+  const [showHelpGuide, setShowHelpGuide] = useState(false);
+  const [settingsFocusSection, setSettingsFocusSection] = useState<'vault-pin' | 'backups' | null>(
+    null
+  );
   const [pendingInvite, setPendingInvite] = useState<InvitePayloadV2 | null>(() =>
     getInviteFromCurrentUrl()
   );
   const [safetyContact, setSafetyContact] = useState<ContactRecord | null>(null);
   const [inspectGroupId, setInspectGroupId] = useState<string | null>(null);
   const [forwardingMessage, setForwardingMessage] = useState<MessageRecord | null>(null);
+
+  const [backupBanner, setBackupBanner] = useState<{
+    kind: 'needs-permission' | 'overdue-download';
+    folderName?: string;
+  } | null>(null);
+  const [backupBannerDismissed, setBackupBannerDismissed] = useState(false);
 
   const [mediaProgress, setMediaProgress] = useState<Record<string, number>>({});
   const [mediaErrors, setMediaErrors] = useState<Record<string, string>>({});
@@ -155,6 +185,10 @@ export function App() {
   const lastActivityRef = useRef<number>(Date.now());
   const contactsRef = useRef<ContactRecord[]>([]);
   const groupsRef = useRef<GroupRecord[]>([]);
+  const settingsRef = useRef<LocalAppSettings>(DEFAULT_APP_SETTINGS);
+  const identityRef = useRef<UserIdentitySecrets | null>(null);
+  const backupDirtyRef = useRef<boolean>(false);
+  const lastKeyChangeBackupRef = useRef<number>(0);
 
   useEffect(() => {
     contactsRef.current = contacts;
@@ -163,6 +197,14 @@ export function App() {
   useEffect(() => {
     groupsRef.current = groups;
   }, [groups]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  useEffect(() => {
+    identityRef.current = identity;
+  }, [identity]);
 
   useEffect(() => {
     activeThreadRef.current = activeThreadId;
@@ -201,14 +243,14 @@ export function App() {
       return;
     }
     const preview = last.deleted
-      ? 'Message deleted'
+      ? 'This message was deleted'
       : last.kind === 'poll' && last.poll
         ? `Poll: ${last.poll.question}`
         : last.kind === 'voice'
           ? 'Voice note'
           : last.kind === 'media'
-            ? last.media?.fileName || 'Encrypted attachment'
-            : last.text || '';
+            ? last.media?.fileName || 'Attachment'
+            : formatStickerAwarePreview(last.text) || '';
     setSavedVaultMeta({ preview: preview.slice(0, 64), lastAt: last.timestamp });
   }, []);
 
@@ -230,68 +272,100 @@ export function App() {
     [reloadSavedVaultMeta]
   );
 
-  // Boot local encrypted vault
+  // Hydrate all decrypted local data once vault is unlocked (or open without PIN)
+  const hydrateUnlockedVault = useCallback(async () => {
+    const [
+      savedId,
+      savedDev,
+      savedSettings,
+      savedLock,
+      savedContacts,
+      savedGroups,
+      savedDrafts,
+      savedScheduled,
+      savedStarred,
+    ] = await Promise.all([
+      loadIdentity(),
+      loadLocalDevice(),
+      loadAppSettings(),
+      loadVaultLockConfig(),
+      listContacts(),
+      listGroups(),
+      loadAllDrafts(),
+      listScheduledMessages(),
+      listStarredMessages(),
+    ]);
+
+    let resolvedId = savedId;
+    if (resolvedId && !resolvedId.accessKey && resolvedId.seedPhrase) {
+      try {
+        const mat = await deriveRootMaterialFromPhrase(resolvedId.seedPhrase);
+        resolvedId = {
+          ...resolvedId,
+          accessKey: toHex(mat.accessKeyBytes.slice(0, 16)),
+        };
+        await saveIdentity(resolvedId);
+        void updateRelayPrivacySettings({
+          identity: resolvedId,
+          discoverable: Boolean(savedSettings.allowUsernameSearch),
+        }).catch(() => {});
+      } catch {
+        // Keep existing identity if seed derivation unavailable
+      }
+    }
+
+    const mergedSettings: LocalAppSettings = {
+      ...DEFAULT_APP_SETTINGS,
+      ...savedSettings,
+      folderBackup: {
+        ...DEFAULT_FOLDER_BACKUP,
+        ...(savedSettings.folderBackup || {}),
+      },
+    };
+
+    setIdentity(resolvedId);
+    setLocalDevice(savedDev);
+    setSettings(mergedSettings);
+    setVaultLockConfig(savedLock);
+    setContacts(savedContacts);
+    setGroups(savedGroups);
+    setDrafts(savedDrafts);
+    setScheduledOutbox(savedScheduled);
+    setStarredMessages(savedStarred);
+    await reloadSavedVaultMeta();
+  }, [reloadSavedVaultMeta]);
+
+  // Cold boot: inspect unencrypted lockMeta BEFORE attempting to decrypt local storage
   useEffect(() => {
     let active = true;
     void (async () => {
       try {
-        const [
-          savedId,
-          savedDev,
-          savedSettings,
-          savedLock,
-          savedContacts,
-          savedGroups,
-          savedDrafts,
-          savedScheduled,
-          savedStarred,
-        ] = await Promise.all([
-          loadIdentity(),
-          loadLocalDevice(),
-          loadAppSettings(),
-          loadVaultLockConfig(),
-          listContacts(),
-          listGroups(),
-          loadAllDrafts(),
-          listScheduledMessages(),
-          listStarredMessages(),
-        ]);
+        const lockMeta = await loadVaultLockMeta();
         if (!active) return;
 
-        let resolvedId = savedId;
-        if (resolvedId && !resolvedId.accessKey && resolvedId.seedPhrase) {
-          try {
-            const mat = await deriveRootMaterialFromPhrase(resolvedId.seedPhrase);
-            resolvedId = {
-              ...resolvedId,
-              accessKey: toHex(mat.accessKeyBytes.slice(0, 16)),
-            };
-            await saveIdentity(resolvedId);
-            void updateRelayPrivacySettings({
-              identity: resolvedId,
-              discoverable: Boolean(savedSettings.allowUsernameSearch),
-            }).catch(() => {});
-          } catch {
-            // Keep existing identity if seed derivation unavailable
-          }
+        if (lockMeta?.enabled && lockMeta.wrappedDek) {
+          // Local storage is cryptographically locked with Vault PIN against device theft.
+          // Do not touch encrypted tables until user enters their PIN to unwrap the DEK in RAM.
+          setVaultLockConfig(lockMeta);
+          setVaultLocked(true);
+          return;
         }
 
-        setIdentity(resolvedId);
-        setLocalDevice(savedDev);
-        setSettings({
-          ...DEFAULT_APP_SETTINGS,
-          ...savedSettings,
-        });
-        setVaultLockConfig(savedLock);
-        if (resolvedId && savedLock?.enabled) {
+        await hydrateUnlockedVault();
+        if (!active) return;
+
+        // Legacy compatibility: if an older non-wrapped lock existed, still present lock screen
+        if (lockMeta?.enabled) {
           setVaultLocked(true);
         }
-        setContacts(savedContacts);
-        setGroups(savedGroups);
-        setDrafts(savedDrafts);
-        setScheduledOutbox(savedScheduled);
-        setStarredMessages(savedStarred);
-        await reloadSavedVaultMeta();
+      } catch (err) {
+        if (err instanceof VaultLockedError) {
+          const lockMeta = await loadVaultLockMeta();
+          if (active && lockMeta) {
+            setVaultLockConfig(lockMeta);
+            setVaultLocked(true);
+          }
+        }
       } finally {
         if (active) setBooting(false);
       }
@@ -299,7 +373,22 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [reloadSavedVaultMeta]);
+  }, [hydrateUnlockedVault]);
+
+  // Evict decrypted keys & state from memory immediately on lock
+  const lockVaultImmediately = useCallback(() => {
+    mediaEngineRef.current?.stopAll();
+    syncEngineRef.current?.stop();
+    lockVaultInMemory();
+    setIdentity(null);
+    setLocalDevice(null);
+    setContacts([]);
+    setGroups([]);
+    setActiveMessages([]);
+    setStarredMessages([]);
+    setDrafts({});
+    setVaultLocked(true);
+  }, []);
 
   const refreshRelayCaps = useCallback(
     async (url?: string) => {
@@ -311,7 +400,7 @@ export function App() {
     [identity?.homeRelayUrl]
   );
 
-  // Auto-lock listener when Vault PIN Lock is enabled
+  // Auto-lock listener when Vault PIN protection is enabled
   useEffect(() => {
     if (!identity || !vaultLockConfig?.enabled || vaultLocked) return;
 
@@ -320,13 +409,13 @@ export function App() {
     };
     const onVisibility = () => {
       if (document.visibilityState === 'hidden' && vaultLockConfig.autoLockMs === 0) {
-        setVaultLocked(true);
+        lockVaultImmediately();
       } else if (document.visibilityState === 'visible') {
         if (
           vaultLockConfig.autoLockMs > 0 &&
           Date.now() - lastActivityRef.current >= vaultLockConfig.autoLockMs
         ) {
-          setVaultLocked(true);
+          lockVaultImmediately();
         }
       }
     };
@@ -340,7 +429,7 @@ export function App() {
         vaultLockConfig.autoLockMs > 0 &&
         Date.now() - lastActivityRef.current >= vaultLockConfig.autoLockMs
       ) {
-        setVaultLocked(true);
+        lockVaultImmediately();
       }
     }, 5_000);
 
@@ -350,23 +439,93 @@ export function App() {
       document.removeEventListener('visibilitychange', onVisibility);
       window.clearInterval(idleTimer);
     };
-  }, [identity, vaultLockConfig, vaultLocked]);
+  }, [identity, lockVaultImmediately, vaultLockConfig, vaultLocked]);
 
-  // Start FederatedSyncEngine + SenderHostedMediaEngine once identity & device exist
+  // Automatic Folder Backup Scheduler (schedule + key changes)
+  const runAutoBackupCheck = useCallback(async () => {
+    const id = identityRef.current;
+    const curSettings = settingsRef.current;
+    if (!id || vaultLocked) return;
+    const fb = curSettings.folderBackup;
+    if (!fb?.enabled) {
+      setBackupBanner(null);
+      return;
+    }
+
+    const overdue = isBackupOverdue(fb);
+    const dirtyDue =
+      backupDirtyRef.current && Date.now() - lastKeyChangeBackupRef.current >= 5 * 60 * 1000;
+
+    if (!isFolderPickerSupported()) {
+      if (overdue && !backupBannerDismissed) {
+        setBackupBanner({ kind: 'overdue-download' });
+      }
+      return;
+    }
+
+    const status = await getBackupFolderStatus();
+    if (status.status === 'needs-permission') {
+      if (!backupBannerDismissed) {
+        setBackupBanner({ kind: 'needs-permission', folderName: status.folderName || fb.folderName });
+      }
+      return;
+    }
+
+    setBackupBanner(null);
+    if (status.status !== 'granted') return;
+    if (fb.encryptionMode !== 'account-key') return;
+    if (!overdue && !dirtyDue) return;
+
+    try {
+      const written = await writeEncryptedBackupToFolder({
+        identity: id,
+        config: fb,
+        requestPermissionIfNeeded: false,
+      });
+      backupDirtyRef.current = false;
+      lastKeyChangeBackupRef.current = written.writtenAt;
+      const updated: LocalAppSettings = {
+        ...curSettings,
+        folderBackup: {
+          ...fb,
+          lastAutoBackupAt: written.writtenAt,
+          lastAutoBackupFile: written.fileName,
+        },
+      };
+      setSettings(updated);
+      await saveAppSettings(updated);
+    } catch {
+      // Quietly retry on next check
+    }
+  }, [backupBannerDismissed, vaultLocked]);
+
   useEffect(() => {
-    if (!identity || !localDevice) return;
+    if (!identity || vaultLocked) return;
+    void runAutoBackupCheck();
+    const timer = window.setInterval(() => {
+      void runAutoBackupCheck();
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [identity, runAutoBackupCheck, vaultLocked]);
+
+  // Start FederatedSyncEngine + SenderHostedMediaEngine once unlocked
+  useEffect(() => {
+    if (!identity || !localDevice || vaultLocked) return;
 
     void refreshRelayCaps(identity.homeRelayUrl);
 
     const syncEngine = new FederatedSyncEngine(identity, localDevice, {
       onConnectionChange: (phase) => setConnectionPhase(phase),
       onContactsChanged: () => {
+        backupDirtyRef.current = true;
         void reloadContacts();
       },
       onGroupsChanged: () => {
+        backupDirtyRef.current = true;
         void reloadGroups();
       },
       onMessageReceived: (msg, senderContact, meta) => {
+        backupDirtyRef.current = true;
         if (activeThreadRef.current === msg.peerUserId) {
           void reloadActiveMessages(msg.peerUserId);
           void syncEngine.activateBurnTimersOnRead(msg.peerUserId);
@@ -466,38 +625,50 @@ export function App() {
       mediaEngineRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [identity?.userId, localDevice?.deviceId]);
+  }, [identity?.userId, localDevice?.deviceId, vaultLocked]);
 
   useEffect(() => {
     syncEngineRef.current?.setReadReceiptsEnabled(settings.readReceipts);
   }, [settings.readReceipts]);
 
-  // Background Disappearing Burn Timer Sweeper (every 2 seconds)
+  // Disappearing Burn Timer Sweeper (every 2 seconds)
   useEffect(() => {
-    if (!identity) return;
+    if (!identity || vaultLocked) return;
     const sweep = async () => {
-      const affected = await purgeExpiredMessages();
-      if (affected.length === 0) return;
-      if (activeThreadRef.current && affected.includes(activeThreadRef.current)) {
-        void reloadActiveMessages(activeThreadRef.current);
+      try {
+        const affected = await purgeExpiredMessages();
+        if (affected.length === 0) return;
+        if (activeThreadRef.current && affected.includes(activeThreadRef.current)) {
+          void reloadActiveMessages(activeThreadRef.current);
+        }
+        if (affected.includes(SAVED_VAULT_PEER_ID)) {
+          void reloadSavedVaultMeta();
+        }
+        void reloadContacts();
+        void reloadGroups();
+        void reloadStarred();
+      } catch {
+        // Ignore if vault locked mid-tick
       }
-      if (affected.includes(SAVED_VAULT_PEER_ID)) {
-        void reloadSavedVaultMeta();
-      }
-      void reloadContacts();
-      void reloadGroups();
-      void reloadStarred();
     };
     void sweep();
     const timer = window.setInterval(() => {
       void sweep();
     }, 2_000);
     return () => window.clearInterval(timer);
-  }, [identity, reloadActiveMessages, reloadContacts, reloadGroups, reloadSavedVaultMeta, reloadStarred]);
+  }, [
+    identity,
+    reloadActiveMessages,
+    reloadContacts,
+    reloadGroups,
+    reloadSavedVaultMeta,
+    reloadStarred,
+    vaultLocked,
+  ]);
 
-  // Background Scheduled Messages Dispatcher (every 3 seconds)
+  // Scheduled Messages Dispatcher (every 3 seconds)
   useEffect(() => {
-    if (!identity) return;
+    if (!identity || vaultLocked) return;
     let running = false;
 
     const dispatchDue = async () => {
@@ -531,7 +702,6 @@ export function App() {
                 viewOnce: item.viewOnce,
               });
             } catch {
-              // Keep queued for next tick if transient send error
               continue;
             }
           }
@@ -541,6 +711,8 @@ export function App() {
         if (activeThreadRef.current) {
           await reloadActiveMessages(activeThreadRef.current);
         }
+      } catch {
+        // Ignore if locked mid-tick
       } finally {
         running = false;
       }
@@ -550,28 +722,29 @@ export function App() {
       void dispatchDue();
     }, 3_000);
     return () => window.clearInterval(timer);
-  }, [identity, reloadActiveMessages, reloadScheduled]);
+  }, [identity, reloadActiveMessages, reloadScheduled, vaultLocked]);
 
-  // Instant Local Full-Text Search across decrypted messages when searchTerm >= 2 chars
+  // Instant Local Full-Text Search across decrypted messages
   useEffect(() => {
     const q = searchTerm.trim();
-    if (!identity || q.length < 2) {
+    if (!identity || vaultLocked || q.length < 2) {
       setGlobalMessageHits([]);
       return;
     }
     let cancelled = false;
     const handle = window.setTimeout(() => {
-      void searchAllMessagesLocal(q).then((hits) => {
-        if (!cancelled) setGlobalMessageHits(hits.slice(0, 20));
-      });
+      void searchAllMessagesLocal(q)
+        .then((hits) => {
+          if (!cancelled) setGlobalMessageHits(hits.slice(0, 20));
+        })
+        .catch(() => {});
     }, 120);
     return () => {
       cancelled = true;
       window.clearTimeout(handle);
     };
-  }, [identity, searchTerm]);
+  }, [identity, searchTerm, vaultLocked]);
 
-  // Auto-open AddContactSheet if user arrived via a meshvault invite URL
   useEffect(() => {
     if (identity && pendingInvite) {
       setShowAddContact(true);
@@ -598,7 +771,7 @@ export function App() {
 
   // Load messages + mark read + trigger read-based burn timers when opening a thread
   useEffect(() => {
-    if (!activeThreadId) {
+    if (!activeThreadId || !identity || vaultLocked) {
       setActiveMessages([]);
       return;
     }
@@ -637,7 +810,15 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeThreadId, reloadActiveMessages, reloadContacts, reloadGroups, settings.readReceipts]);
+  }, [
+    activeThreadId,
+    identity,
+    reloadActiveMessages,
+    reloadContacts,
+    reloadGroups,
+    settings.readReceipts,
+    vaultLocked,
+  ]);
 
   const showError = useCallback((err: unknown) => {
     const msg = err instanceof Error ? err.message : String(err);
@@ -648,7 +829,12 @@ export function App() {
   }, []);
 
   const getActiveOutboxStore = useCallback(() => {
-    if (!identity || !localDevice || !settings.useEncryptedMediaOutbox || !relayCaps?.mediaOutboxEnabled) {
+    if (
+      !identity ||
+      !localDevice ||
+      !settings.useEncryptedMediaOutbox ||
+      !relayCaps?.mediaOutboxEnabled
+    ) {
       return undefined;
     }
     return createEncryptedBlobStore({
@@ -674,12 +860,14 @@ export function App() {
 
   const handleAddContact = async (contact: ContactRecord) => {
     await saveContact(contact);
+    backupDirtyRef.current = true;
     await reloadContacts();
     setShowAddContact(false);
     setPendingInvite(null);
     clearInviteFromUrl();
     setNavTab('chats');
     setActiveThreadId(contact.userId);
+    void runAutoBackupCheck();
   };
 
   const handleToggleVerified = async (contact: ContactRecord, verified: boolean) => {
@@ -696,10 +884,12 @@ export function App() {
   }) => {
     if (!syncEngineRef.current) return;
     const grp = await syncEngineRef.current.createFederatedGroup(params);
+    backupDirtyRef.current = true;
     await reloadGroups();
     setShowCreateGroup(false);
     setNavTab('chats');
     setActiveThreadId(grp.groupId);
+    void runAutoBackupCheck();
   };
 
   const handleDraftChange = useCallback(
@@ -723,6 +913,7 @@ export function App() {
     if (!activeTarget || !syncEngineRef.current) return;
     try {
       await syncEngineRef.current.sendTextMessage(activeTarget, text, opts);
+      backupDirtyRef.current = true;
       await reloadActiveMessages(activeThreadId);
       if (activeTarget.kind === 'contact') await reloadContacts();
       if (activeTarget.kind === 'group') await reloadGroups();
@@ -898,7 +1089,7 @@ export function App() {
       activeContact ||
       null;
     if (!senderContact) {
-      showError('Sender device contact not found for encrypted media pull.');
+      showError('Could not locate the sender to download this file.');
       return;
     }
     try {
@@ -913,7 +1104,10 @@ export function App() {
   const handleForwardToTarget = async (target: ThreadTarget) => {
     if (!forwardingMessage || !syncEngineRef.current) return;
     try {
-      if ((forwardingMessage.kind === 'media' || forwardingMessage.kind === 'voice') && forwardingMessage.media) {
+      if (
+        (forwardingMessage.kind === 'media' || forwardingMessage.kind === 'voice') &&
+        forwardingMessage.media
+      ) {
         const localBlob = await loadLocalMediaBlob(forwardingMessage.media.fileId);
         if (localBlob && mediaEngineRef.current) {
           const outboxStore = getActiveOutboxStore();
@@ -1031,7 +1225,59 @@ export function App() {
     setActiveThreadId(null);
     setActiveMessages([]);
     setRelayCaps(null);
+    setBackupBanner(null);
     setNavTab('chats');
+  };
+
+  const handleHelpQuickAction = (action: HelpQuickAction) => {
+    if (action === 'link-device') {
+      setShowLinkDevice(true);
+      return;
+    }
+    setNavTab('settings');
+    setActiveThreadId(null);
+    setSettingsFocusSection(action);
+  };
+
+  const handleBannerAction = async () => {
+    if (!backupBanner || !identity) return;
+    try {
+      if (backupBanner.kind === 'needs-permission') {
+        const ok = await requestSavedFolderPermission();
+        if (ok) {
+          const written = await writeEncryptedBackupToFolder({
+            identity,
+            config: settings.folderBackup,
+            requestPermissionIfNeeded: false,
+          });
+          await handleUpdateSettings({
+            ...settings,
+            folderBackup: {
+              ...settings.folderBackup,
+              lastAutoBackupAt: written.writtenAt,
+              lastAutoBackupFile: written.fileName,
+            },
+          });
+          setBackupBanner(null);
+        }
+      } else {
+        const res = await downloadEncryptedBackupFile({
+          identity,
+          encryptionMode: 'account-key',
+        });
+        await handleUpdateSettings({
+          ...settings,
+          folderBackup: {
+            ...settings.folderBackup,
+            lastAutoBackupAt: res.writtenAt,
+            lastAutoBackupFile: res.fileName,
+          },
+        });
+        setBackupBanner(null);
+      }
+    } catch (err) {
+      showError(err);
+    }
   };
 
   const openThreadAndJump = (threadId: string, messageId?: string) => {
@@ -1042,7 +1288,6 @@ export function App() {
     }
   };
 
-  // Unified sorted conversation list (1:1 contacts + federated encrypted groups)
   type ThreadListItem =
     | { kind: 'contact'; id: string; contact: ContactRecord; sortAt: number; unread: number }
     | { kind: 'group'; id: string; group: GroupRecord; sortAt: number; unread: number };
@@ -1106,7 +1351,7 @@ export function App() {
       if (g) return g.name;
       const c = contacts.find((ct) => ct.userId === threadId);
       if (c) return c.displayName;
-      return 'Encrypted thread';
+      return 'Conversation';
     },
     [contacts, groups]
   );
@@ -1132,25 +1377,26 @@ export function App() {
   // 2. Local Vault Boot Spinner
   if (booting) {
     return (
-      <div className="h-[100dvh] bg-[#090B0E] text-[#F1F5F9] flex items-center justify-center">
+      <div className="h-[100dvh] bg-[var(--mv-bg)] text-[var(--mv-text)] flex items-center justify-center">
         <div className="text-center space-y-3">
-          <div className="w-10 h-10 mx-auto rounded-2xl bg-[#11151B] border border-[#232A35] flex items-center justify-center animate-pulse">
-            <ShieldCheck className="w-5 h-5 text-[#E2A43B]" />
+          <div className="w-11 h-11 mx-auto rounded-2xl bg-[var(--mv-surface)] border border-[var(--mv-border)] flex items-center justify-center animate-pulse">
+            <ShieldCheck className="w-5 h-5 text-[var(--mv-accent)]" />
           </div>
-          <p className="text-xs text-[#94A3B8]">Opening encrypted vault…</p>
+          <p className="text-xs text-[var(--mv-text-muted)]">Opening MeshVault…</p>
         </div>
       </div>
     );
   }
 
-  // 3. Vault PIN Lock Screen (with silent Panic Duress Wipe)
-  if (identity && vaultLockConfig?.enabled && vaultLocked) {
+  // 3. Vault PIN Lock Screen (unwraps local DEK in RAM on valid PIN, or silently wipes on Emergency Wipe PIN)
+  if (vaultLockConfig?.enabled && vaultLocked) {
     return (
       <VaultLockScreen
         lockConfig={vaultLockConfig}
-        displayName={identity.displayName}
-        onUnlock={() => {
+        displayName={identity?.displayName || vaultLockConfig.displayNameHint}
+        onUnlock={async () => {
           lastActivityRef.current = Date.now();
+          await hydrateUnlockedVault();
           setVaultLocked(false);
         }}
         onDuressWipe={handleWipeVault}
@@ -1158,32 +1404,40 @@ export function App() {
     );
   }
 
-  // 4. First-Run Onboarding
+  // 4. First-Run Onboarding & Multi-Device Sign-In
   if (!identity || !localDevice) {
-    return <Onboarding onComplete={handleOnboardingComplete} />;
+    return (
+      <>
+        <Onboarding
+          onComplete={handleOnboardingComplete}
+          onOpenHelp={() => setShowHelpGuide(true)}
+        />
+        {showHelpGuide && <HelpGuideModal onClose={() => setShowHelpGuide(false)} />}
+      </>
+    );
   }
 
   const connectionDot =
     connectionPhase === 'connected'
-      ? 'bg-[#34C77B]'
+      ? 'bg-[var(--mv-success)]'
       : connectionPhase === 'connecting' || connectionPhase === 'reconnecting'
-        ? 'bg-[#E2A43B] animate-pulse'
-        : 'bg-[#64748B]';
+        ? 'bg-[var(--mv-accent)] animate-pulse'
+        : 'bg-[var(--mv-text-subtle)]';
 
   const activeTypingLabel = activeThreadId ? typingByThread[activeThreadId] || null : null;
 
   return (
-    <div className="h-[100dvh] w-full bg-[#090B0E] text-[#F1F5F9] flex overflow-hidden">
+    <div className="h-[100dvh] w-full bg-[var(--mv-bg)] text-[var(--mv-text)] flex overflow-hidden">
       {/* Desktop Slim Icon Rail */}
-      <aside className="hidden lg:flex w-[72px] shrink-0 flex-col items-center justify-between py-5 bg-[#090B0E] border-r border-[#232A35]">
+      <aside className="hidden lg:flex w-[72px] shrink-0 flex-col items-center justify-between py-5 bg-[var(--mv-surface)] border-r border-[var(--mv-border)]">
         <div className="flex flex-col items-center gap-5">
           <div
-            className="relative w-10 h-10 rounded-xl bg-[#11151B] border border-[#232A35] flex items-center justify-center"
+            className="relative w-10 h-10 rounded-xl bg-[var(--mv-surface-2)] border border-[var(--mv-border)] flex items-center justify-center"
             title={formatFullHandle(identity.handle, identity.homeRelayUrl)}
           >
             <Avatar name={identity.displayName} avatarDataUrl={identity.avatarDataUrl} size="sm" />
             <span
-              className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-[#090B0E] ${connectionDot}`}
+              className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-[var(--mv-surface)] ${connectionDot}`}
             />
           </div>
 
@@ -1195,16 +1449,16 @@ export function App() {
                 setChatFilter('all');
               }}
               aria-label="Chats"
-              className={`relative w-11 h-11 rounded-xl flex items-center justify-center transition ${
+              className={`relative w-11 h-11 rounded-xl flex items-center justify-center transition cursor-pointer ${
                 navTab === 'chats' && activeThreadId !== SAVED_VAULT_PEER_ID
-                  ? 'bg-[#E2A43B] text-[#090B0E]'
-                  : 'text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#11151B]'
+                  ? 'bg-[var(--mv-accent)] text-[var(--mv-accent-text)]'
+                  : 'text-[var(--mv-text-muted)] hover:text-[var(--mv-text)] hover:bg-[var(--mv-surface-2)]'
               }`}
               title="Chats"
             >
               <MessageSquare className="w-5 h-5" />
               {totalUnread > 0 && (
-                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#E2A43B] text-[#090B0E] text-[10px] font-bold flex items-center justify-center">
+                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[var(--mv-accent)] text-[var(--mv-accent-text)] text-[10px] font-bold flex items-center justify-center">
                   {totalUnread}
                 </span>
               )}
@@ -1217,10 +1471,10 @@ export function App() {
                 setActiveThreadId(SAVED_VAULT_PEER_ID);
               }}
               aria-label="Saved Vault"
-              className={`w-11 h-11 rounded-xl flex items-center justify-center transition ${
+              className={`w-11 h-11 rounded-xl flex items-center justify-center transition cursor-pointer ${
                 activeThreadId === SAVED_VAULT_PEER_ID && navTab === 'chats'
-                  ? 'bg-[#E2A43B] text-[#090B0E]'
-                  : 'text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#11151B]'
+                  ? 'bg-[var(--mv-accent)] text-[var(--mv-accent-text)]'
+                  : 'text-[var(--mv-text-muted)] hover:text-[var(--mv-text)] hover:bg-[var(--mv-surface-2)]'
               }`}
               title="Saved Vault (Note to Self)"
             >
@@ -1231,10 +1485,10 @@ export function App() {
               type="button"
               onClick={() => setNavTab('starred')}
               aria-label="Starred"
-              className={`w-11 h-11 rounded-xl flex items-center justify-center transition ${
+              className={`w-11 h-11 rounded-xl flex items-center justify-center transition cursor-pointer ${
                 navTab === 'starred'
-                  ? 'bg-[#E2A43B] text-[#090B0E]'
-                  : 'text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#11151B]'
+                  ? 'bg-[var(--mv-accent)] text-[var(--mv-accent-text)]'
+                  : 'text-[var(--mv-text-muted)] hover:text-[var(--mv-text)] hover:bg-[var(--mv-surface-2)]'
               }`}
               title="Starred Messages"
             >
@@ -1245,10 +1499,10 @@ export function App() {
               type="button"
               onClick={() => setNavTab('contacts')}
               aria-label="Contacts"
-              className={`w-11 h-11 rounded-xl flex items-center justify-center transition ${
+              className={`w-11 h-11 rounded-xl flex items-center justify-center transition cursor-pointer ${
                 navTab === 'contacts'
-                  ? 'bg-[#E2A43B] text-[#090B0E]'
-                  : 'text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#11151B]'
+                  ? 'bg-[var(--mv-accent)] text-[var(--mv-accent-text)]'
+                  : 'text-[var(--mv-text-muted)] hover:text-[var(--mv-text)] hover:bg-[var(--mv-surface-2)]'
               }`}
               title="Contacts"
             >
@@ -1259,10 +1513,10 @@ export function App() {
               type="button"
               onClick={() => setNavTab('settings')}
               aria-label="Settings"
-              className={`w-11 h-11 rounded-xl flex items-center justify-center transition ${
+              className={`w-11 h-11 rounded-xl flex items-center justify-center transition cursor-pointer ${
                 navTab === 'settings'
-                  ? 'bg-[#E2A43B] text-[#090B0E]'
-                  : 'text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#11151B]'
+                  ? 'bg-[var(--mv-accent)] text-[var(--mv-accent-text)]'
+                  : 'text-[var(--mv-text-muted)] hover:text-[var(--mv-text)] hover:bg-[var(--mv-surface-2)]'
               }`}
               title="Settings"
             >
@@ -1272,12 +1526,21 @@ export function App() {
         </div>
 
         <div className="flex flex-col items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowHelpGuide(true)}
+            aria-label="Help Guide"
+            className="w-11 h-11 rounded-xl bg-[var(--mv-surface-2)] border border-[var(--mv-border)] text-[var(--mv-text-muted)] hover:text-[var(--mv-accent)] flex items-center justify-center transition cursor-pointer"
+            title="User Guide & Help"
+          >
+            <BookOpen className="w-4 h-4" />
+          </button>
           {vaultLockConfig?.enabled && (
             <button
               type="button"
-              onClick={() => setVaultLocked(true)}
+              onClick={lockVaultImmediately}
               aria-label="Lock Vault"
-              className="w-11 h-11 rounded-xl bg-[#11151B] border border-[#232A35] text-[#94A3B8] hover:text-[#E2A43B] hover:border-[#E2A43B]/50 flex items-center justify-center transition"
+              className="w-11 h-11 rounded-xl bg-[var(--mv-surface-2)] border border-[var(--mv-border)] text-[var(--mv-text-muted)] hover:text-[var(--mv-accent)] flex items-center justify-center transition cursor-pointer"
               title="Lock Vault Now"
             >
               <Lock className="w-4 h-4" />
@@ -1286,9 +1549,9 @@ export function App() {
           <button
             type="button"
             onClick={() => setShowCreateGroup(true)}
-            aria-label="New Encrypted Group"
-            className="w-11 h-11 rounded-xl bg-[#11151B] border border-[#232A35] text-[#94A3B8] hover:text-[#F1F5F9] hover:border-[#E2A43B]/50 flex items-center justify-center transition"
-            title="New Encrypted Group"
+            aria-label="New Private Group"
+            className="w-11 h-11 rounded-xl bg-[var(--mv-surface-2)] border border-[var(--mv-border)] text-[var(--mv-text-muted)] hover:text-[var(--mv-text)] flex items-center justify-center transition cursor-pointer"
+            title="New Private Group"
           >
             <Users className="w-4 h-4" />
           </button>
@@ -1296,7 +1559,7 @@ export function App() {
             type="button"
             onClick={() => setShowAddContact(true)}
             aria-label="Add Contact"
-            className="w-11 h-11 rounded-xl bg-[#11151B] border border-[#232A35] text-[#E2A43B] hover:border-[#E2A43B]/60 flex items-center justify-center transition"
+            className="w-11 h-11 rounded-xl bg-[var(--mv-surface-2)] border border-[var(--mv-border)] text-[var(--mv-accent)] flex items-center justify-center transition cursor-pointer"
             title="Add Contact"
           >
             <UserPlus className="w-5 h-5" />
@@ -1306,11 +1569,11 @@ export function App() {
 
       {/* Main Content Area */}
       <div className="flex-1 flex min-w-0 relative">
-        {/* Left Navigation Column (Chats / Starred / Contacts / Settings on mobile) */}
+        {/* Left Navigation Column */}
         <section
           className={`${
             activeThreadId && navTab === 'chats' ? 'hidden lg:flex' : 'flex'
-          } w-full lg:w-[360px] shrink-0 flex-col bg-[#090B0E] border-r border-[#232A35]`}
+          } w-full lg:w-[360px] shrink-0 flex-col bg-[var(--mv-bg)] border-r border-[var(--mv-border)]`}
         >
           {navTab === 'settings' ? (
             <div className="flex-1 flex flex-col min-h-0 lg:hidden">
@@ -1321,9 +1584,15 @@ export function App() {
                 relayCaps={relayCaps}
                 settings={settings}
                 vaultLockConfig={vaultLockConfig}
+                themePreference={themePreference}
+                focusSection={settingsFocusSection}
+                onClearFocusSection={() => setSettingsFocusSection(null)}
+                onChangeTheme={setThemePreference}
                 onUpdateSettings={handleUpdateSettings}
                 onUpdateVaultLock={handleUpdateVaultLock}
-                onLockNow={() => setVaultLocked(true)}
+                onLockNow={lockVaultImmediately}
+                onOpenLinkDevice={() => setShowLinkDevice(true)}
+                onOpenHelp={() => setShowHelpGuide(true)}
                 onUpdateAvatar={handleUpdateAvatar}
                 onRefreshRelay={() => refreshRelayCaps()}
                 onArchiveImported={handleArchiveImported}
@@ -1334,470 +1603,519 @@ export function App() {
             </div>
           ) : null}
 
-          {navTab !== 'settings' || true ? (
-            <div
-              className={`flex-1 flex flex-col min-h-0 ${
-                navTab === 'settings' ? 'hidden lg:flex' : 'flex'
-              }`}
-            >
-              {/* Top Bar */}
-              <header className="px-4 pt-4 pb-3 border-b border-[#232A35]/80 space-y-3 shrink-0">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="relative lg:hidden">
-                      <Avatar name={identity.displayName} avatarDataUrl={identity.avatarDataUrl} size="sm" />
-                      <span
-                        className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-[#090B0E] ${connectionDot}`}
-                      />
-                    </div>
-                    <h1 className="text-lg font-bold tracking-tight truncate">
-                      {navTab === 'chats'
-                        ? 'Chats'
-                        : navTab === 'starred'
-                          ? 'Starred'
-                          : 'Contacts'}
-                    </h1>
+          <div
+            className={`flex-1 flex flex-col min-h-0 ${
+              navTab === 'settings' ? 'hidden lg:flex' : 'flex'
+            }`}
+          >
+            {/* Compact Mobile-First Header */}
+            <header className="px-4 pt-safe pt-3 pb-3 bg-[var(--mv-surface)]/90 backdrop-blur border-b border-[var(--mv-border)] space-y-2.5 shrink-0">
+              <div className="flex items-center justify-between gap-2 min-h-[40px]">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="relative lg:hidden">
+                    <Avatar
+                      name={identity.displayName}
+                      avatarDataUrl={identity.avatarDataUrl}
+                      size="sm"
+                    />
+                    <span
+                      className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-[var(--mv-surface)] ${connectionDot}`}
+                    />
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {vaultLockConfig?.enabled && (
-                      <button
-                        type="button"
-                        onClick={() => setVaultLocked(true)}
-                        aria-label="Lock Vault"
-                        className="lg:hidden min-h-[40px] min-w-[40px] rounded-xl bg-[#11151B] border border-[#232A35] text-[#94A3B8] hover:text-[#E2A43B] flex items-center justify-center"
-                        title="Lock Vault"
-                      >
-                        <Lock className="w-4 h-4" />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setShowCreateGroup(true)}
-                      aria-label="New Group"
-                      className="min-h-[40px] min-w-[40px] rounded-xl bg-[#11151B] border border-[#232A35] text-[#F1F5F9] hover:border-[#E2A43B]/60 flex items-center justify-center transition"
-                      title="New Encrypted Group"
-                    >
-                      <Users className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowAddContact(true)}
-                      aria-label="Add Contact"
-                      className="min-h-[40px] min-w-[40px] rounded-xl bg-[#11151B] border border-[#232A35] text-[#E2A43B] hover:border-[#E2A43B]/60 flex items-center justify-center transition"
-                      title="Add Contact or QR"
-                    >
-                      <Plus className="w-4 h-4" />
-                    </button>
-                  </div>
+                  <h1 className="text-lg font-bold tracking-tight truncate">
+                    {navTab === 'chats'
+                      ? 'Chats'
+                      : navTab === 'starred'
+                        ? 'Starred'
+                        : 'Contacts'}
+                  </h1>
                 </div>
 
-                {(navTab === 'chats' || navTab === 'contacts') && (
-                  <div className="space-y-2.5">
-                    <div className="relative">
-                      <Search className="w-4 h-4 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2" />
-                      <input
-                        type="text"
-                        value={searchTerm}
-                        onChange={(e) => setSearchTerm(e.target.value)}
-                        placeholder={
-                          navTab === 'chats'
-                            ? 'Search chats, groups & messages…'
-                            : 'Search contacts…'
-                        }
-                        className="w-full rounded-xl bg-[#11151B] border border-[#232A35] pl-9 pr-8 py-2 text-sm text-[#F1F5F9] placeholder-[#64748B] focus:outline-none focus:border-[#E2A43B]"
-                      />
-                      {searchTerm && (
-                        <button
-                          type="button"
-                          onClick={() => setSearchTerm('')}
-                          aria-label="Clear search"
-                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#64748B] hover:text-[#F1F5F9]"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {vaultLockConfig?.enabled && (
+                    <button
+                      type="button"
+                      onClick={lockVaultImmediately}
+                      aria-label="Lock Vault"
+                      className="lg:hidden min-h-[44px] min-w-[44px] rounded-xl bg-[var(--mv-surface-2)] text-[var(--mv-text-muted)] hover:text-[var(--mv-accent)] flex items-center justify-center cursor-pointer"
+                      title="Lock Vault"
+                    >
+                      <Lock className="w-4 h-4" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateGroup(true)}
+                    aria-label="New Private Group"
+                    className="min-h-[44px] min-w-[44px] rounded-xl bg-[var(--mv-surface-2)] text-[var(--mv-text)] flex items-center justify-center transition cursor-pointer"
+                    title="New Private Group"
+                  >
+                    <Users className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddContact(true)}
+                    aria-label="Add Contact"
+                    className="min-h-[44px] min-w-[44px] rounded-xl bg-[var(--mv-accent)] text-[var(--mv-accent-text)] flex items-center justify-center transition active:scale-95 cursor-pointer"
+                    title="Add Contact or Share QR"
+                  >
+                    <Plus className="w-5 h-5" />
+                  </button>
+                </div>
+              </div>
 
-                    {navTab === 'chats' && (
-                      <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-[#11151B] border border-[#232A35]">
-                        {(
-                          [
-                            ['all', 'All'],
-                            ['groups', 'Groups'],
-                            ['unread', 'Unread'],
-                            ['starred', 'Starred'],
-                          ] as const
-                        ).map(([key, label]) => (
+              {(navTab === 'chats' || navTab === 'contacts') && (
+                <div className="space-y-2">
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-[var(--mv-text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={searchTerm}
+                      onChange={(e) => setSearchTerm(e.target.value)}
+                      placeholder={
+                        navTab === 'chats'
+                          ? 'Search chats, groups & messages…'
+                          : 'Search contacts…'
+                      }
+                      className="w-full min-h-[42px] rounded-xl bg-[var(--mv-bg)] border border-[var(--mv-border)] pl-9 pr-9 py-2 text-sm text-[var(--mv-text)] placeholder:text-[var(--mv-text-subtle)] focus:outline-none focus:border-[var(--mv-accent)]"
+                    />
+                    {searchTerm && (
+                      <button
+                        type="button"
+                        onClick={() => setSearchTerm('')}
+                        aria-label="Clear search"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 text-[var(--mv-text-muted)] hover:text-[var(--mv-text)] cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+
+                  {navTab === 'chats' && (
+                    <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-[var(--mv-surface-2)]">
+                      {(
+                        [
+                          ['all', 'All'],
+                          ['groups', 'Groups'],
+                          ['unread', 'Unread'],
+                          ['starred', 'Starred'],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => setChatFilter(key)}
+                          className={`min-h-[34px] rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                            chatFilter === key
+                              ? 'bg-[var(--mv-surface)] text-[var(--mv-text)] shadow-sm'
+                              : 'text-[var(--mv-text-muted)] hover:text-[var(--mv-text)]'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </header>
+
+            {/* Calm Backup Folder Resume / Overdue Strip */}
+            {backupBanner && !backupBannerDismissed && navTab === 'chats' && (
+              <div className="px-4 py-2.5 bg-[var(--mv-accent-soft)] border-b border-[var(--mv-border)] flex items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <FolderSync className="w-4 h-4 text-[var(--mv-accent)] shrink-0" />
+                  <span className="truncate text-[var(--mv-text)] font-medium">
+                    {backupBanner.kind === 'needs-permission'
+                      ? `Resume auto-backups to "${backupBanner.folderName || 'folder'}"`
+                      : 'Encrypted backup is due'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void handleBannerAction()}
+                    className="min-h-[34px] px-2.5 rounded-lg bg-[var(--mv-accent)] text-[var(--mv-accent-text)] font-semibold text-[11px] cursor-pointer whitespace-nowrap"
+                  >
+                    {backupBanner.kind === 'needs-permission' ? 'Allow' : 'Save Now'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBackupBannerDismissed(true)}
+                    aria-label="Dismiss reminder"
+                    className="p-1.5 text-[var(--mv-text-muted)] hover:text-[var(--mv-text)] cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Scrollable List Area */}
+            <div className="flex-1 overflow-y-auto pb-20 lg:pb-4">
+              {/* CHATS TAB */}
+              {navTab === 'chats' && chatFilter !== 'starred' && (
+                <div>
+                  {/* Saved Vault (Note to Self) */}
+                  {chatFilter === 'all' &&
+                    (!searchTerm.trim() ||
+                      'saved vault note to self'.includes(searchTerm.trim().toLowerCase())) && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveThreadId(SAVED_VAULT_PEER_ID)}
+                        className={`w-full px-4 py-3.5 min-h-[64px] flex items-center gap-3 text-left border-b border-[var(--mv-border)]/70 transition cursor-pointer ${
+                          activeThreadId === SAVED_VAULT_PEER_ID
+                            ? 'bg-[var(--mv-surface-2)]'
+                            : 'hover:bg-[var(--mv-surface)]'
+                        }`}
+                      >
+                        <div className="w-11 h-11 rounded-full bg-[var(--mv-accent-soft)] border border-[var(--mv-accent)]/30 flex items-center justify-center shrink-0">
+                          <Bookmark className="w-4 h-4 text-[var(--mv-accent)]" />
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-sm font-semibold text-[var(--mv-text)] truncate">
+                              Saved Vault
+                            </span>
+                            <span className="text-[11px] text-[var(--mv-text-subtle)] font-mono tabular-nums shrink-0">
+                              {formatShortTime(savedVaultMeta.lastAt)}
+                            </span>
+                          </div>
+                          <p className="text-xs text-[var(--mv-text-muted)] truncate mt-0.5">
+                            {drafts[SAVED_VAULT_PEER_ID] ? (
+                              <span className="text-[var(--mv-accent)]">
+                                Draft: {drafts[SAVED_VAULT_PEER_ID]}
+                              </span>
+                            ) : (
+                              savedVaultMeta.preview || 'Private notes, checklists & files to self'
+                            )}
+                          </p>
+                        </div>
+                      </button>
+                    )}
+
+                  {/* Global Local Full-Text Message Search Hits */}
+                  {searchTerm.trim().length >= 2 && globalMessageHits.length > 0 && (
+                    <div className="border-b border-[var(--mv-border)]">
+                      <div className="px-4 py-2 text-xs font-semibold text-[var(--mv-text-muted)] bg-[var(--mv-surface-2)]/70">
+                        Messages ({globalMessageHits.length})
+                      </div>
+                      <div className="divide-y divide-[var(--mv-border)]/60">
+                        {globalMessageHits.map((hit) => (
                           <button
-                            key={key}
+                            key={hit.id}
                             type="button"
-                            onClick={() => setChatFilter(key)}
-                            className={`min-h-[32px] rounded-lg text-xs font-medium transition ${
-                              chatFilter === key
-                                ? 'bg-[#E2A43B] text-[#090B0E] font-semibold'
-                                : 'text-[#94A3B8] hover:text-[#F1F5F9]'
-                            }`}
+                            onClick={() => openThreadAndJump(hit.peerUserId, hit.id)}
+                            className="w-full px-4 py-3 text-left hover:bg-[var(--mv-surface)] transition cursor-pointer"
                           >
-                            {label}
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-[var(--mv-accent)] truncate">
+                                {threadLabelById(hit.peerUserId)}
+                              </span>
+                              <span className="text-[11px] text-[var(--mv-text-subtle)] font-mono tabular-nums shrink-0">
+                                {formatShortTime(hit.timestamp)}
+                              </span>
+                            </div>
+                            <p className="text-xs text-[var(--mv-text-secondary)] truncate mt-0.5">
+                              {hit.text || hit.poll?.question || hit.media?.fileName}
+                            </p>
                           </button>
                         ))}
                       </div>
-                    )}
-                  </div>
-                )}
-              </header>
+                    </div>
+                  )}
 
-              {/* Scrollable List Area */}
-              <div className="flex-1 overflow-y-auto pb-20 lg:pb-4">
-                {/* CHATS TAB */}
-                {navTab === 'chats' && chatFilter !== 'starred' && (
-                  <div>
-                    {/* Saved Vault (Note to Self) pinned at top when not filtering groups/unread and no non-matching search */}
-                    {chatFilter === 'all' &&
-                      (!searchTerm.trim() ||
-                        'saved vault note to self'.includes(searchTerm.trim().toLowerCase())) && (
+                  {/* Conversations (1:1 Contacts + Private Groups) */}
+                  {conversationItems.length === 0 ? (
+                    <div className="p-8 text-center space-y-3">
+                      <p className="text-sm text-[var(--mv-text-muted)]">
+                        {searchTerm
+                          ? 'No matching conversations found.'
+                          : chatFilter === 'groups'
+                            ? 'No private groups yet.'
+                            : chatFilter === 'unread'
+                              ? 'All caught up — zero unread messages.'
+                              : 'Add a friend or start a private group to begin chatting.'}
+                      </p>
+                      {!searchTerm && chatFilter === 'groups' ? (
                         <button
                           type="button"
-                          onClick={() => setActiveThreadId(SAVED_VAULT_PEER_ID)}
-                          className={`w-full px-4 py-3.5 flex items-center gap-3 text-left border-b border-[#232A35]/60 transition ${
-                            activeThreadId === SAVED_VAULT_PEER_ID
-                              ? 'bg-[#171C24]'
-                              : 'hover:bg-[#11151B]'
-                          }`}
+                          onClick={() => setShowCreateGroup(true)}
+                          className="min-h-[44px] inline-flex items-center gap-2 rounded-xl bg-[var(--mv-accent)] text-[var(--mv-accent-text)] font-semibold text-xs px-4 py-2.5 cursor-pointer"
                         >
-                          <div className="w-10 h-10 rounded-full bg-[#E2A43B]/15 border border-[#E2A43B]/40 flex items-center justify-center shrink-0">
-                            <Bookmark className="w-4 h-4 text-[#E2A43B]" />
-                          </div>
-                          <div className="flex-1 min-w-0">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-sm font-semibold text-[#F1F5F9] truncate">
-                                Saved Vault
-                              </span>
-                              <span className="text-[11px] text-[#64748B] tabular-nums shrink-0">
-                                {formatShortTime(savedVaultMeta.lastAt)}
-                              </span>
-                            </div>
-                            <p className="text-xs text-[#94A3B8] truncate mt-0.5">
-                              {drafts[SAVED_VAULT_PEER_ID] ? (
-                                <span className="text-[#E2A43B]">
-                                  Draft: {drafts[SAVED_VAULT_PEER_ID]}
-                                </span>
-                              ) : (
-                                savedVaultMeta.preview || 'Private encrypted notes & files to self'
-                              )}
-                            </p>
-                          </div>
+                          <Users className="w-4 h-4" />
+                          <span>New Private Group</span>
                         </button>
-                      )}
+                      ) : !searchTerm && chatFilter === 'all' ? (
+                        <button
+                          type="button"
+                          onClick={() => setShowAddContact(true)}
+                          className="min-h-[44px] inline-flex items-center gap-2 rounded-xl bg-[var(--mv-accent)] text-[var(--mv-accent-text)] font-semibold text-xs px-4 py-2.5 cursor-pointer"
+                        >
+                          <UserPlus className="w-4 h-4" />
+                          <span>Add Contact or Share QR</span>
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[var(--mv-border)]/60">
+                      {conversationItems.map((item) => {
+                        const isSelected = activeThreadId === item.id;
+                        const typing = typingByThread[item.id];
+                        const draftText = drafts[item.id];
 
-                    {/* Global Local Full-Text Message Search Hits */}
-                    {searchTerm.trim().length >= 2 && globalMessageHits.length > 0 && (
-                      <div className="border-b border-[#232A35]">
-                        <div className="px-4 py-2 text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8] bg-[#11151B]/60">
-                          Messages ({globalMessageHits.length})
-                        </div>
-                        <div className="divide-y divide-[#232A35]/40">
-                          {globalMessageHits.map((hit) => (
-                            <button
-                              key={hit.id}
-                              type="button"
-                              onClick={() => openThreadAndJump(hit.peerUserId, hit.id)}
-                              className="w-full px-4 py-2.5 text-left hover:bg-[#11151B] transition"
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-xs font-semibold text-[#E2A43B] truncate">
-                                  {threadLabelById(hit.peerUserId)}
-                                </span>
-                                <span className="text-[10px] text-[#64748B] tabular-nums shrink-0">
-                                  {formatShortTime(hit.timestamp)}
-                                </span>
-                              </div>
-                              <p className="text-xs text-[#CBD5E1] truncate mt-0.5">
-                                {hit.text || hit.poll?.question || hit.media?.fileName}
-                              </p>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Conversations (Contacts + Federated Groups) */}
-                    {conversationItems.length === 0 ? (
-                      <div className="p-8 text-center space-y-3">
-                        <p className="text-sm text-[#94A3B8]">
-                          {searchTerm
-                            ? 'No matching conversations found.'
-                            : chatFilter === 'groups'
-                              ? 'No encrypted groups yet.'
-                              : chatFilter === 'unread'
-                                ? 'All caught up — zero unread messages.'
-                                : 'Add a contact or create an encrypted group to start messaging.'}
-                        </p>
-                        {!searchTerm && chatFilter === 'groups' ? (
-                          <button
-                            type="button"
-                            onClick={() => setShowCreateGroup(true)}
-                            className="inline-flex items-center gap-2 rounded-xl bg-[#E2A43B] text-[#090B0E] font-semibold text-xs px-4 py-2.5"
-                          >
-                            <Users className="w-4 h-4" />
-                            New Encrypted Group
-                          </button>
-                        ) : !searchTerm && chatFilter === 'all' ? (
-                          <button
-                            type="button"
-                            onClick={() => setShowAddContact(true)}
-                            className="inline-flex items-center gap-2 rounded-xl bg-[#E2A43B] text-[#090B0E] font-semibold text-xs px-4 py-2.5"
-                          >
-                            <UserPlus className="w-4 h-4" />
-                            Add Contact or Share QR
-                          </button>
-                        ) : null}
-                      </div>
-                    ) : (
-                      <div className="divide-y divide-[#232A35]/50">
-                        {conversationItems.map((item) => {
-                          const isSelected = activeThreadId === item.id;
-                          const typing = typingByThread[item.id];
-                          const draftText = drafts[item.id];
-
-                          if (item.kind === 'group') {
-                            const g = item.group;
-                            return (
-                              <button
-                                key={g.groupId}
-                                type="button"
-                                onClick={() => setActiveThreadId(g.groupId)}
-                                className={`w-full px-4 py-3.5 flex items-center gap-3 text-left transition ${
-                                  isSelected ? 'bg-[#171C24]' : 'hover:bg-[#11151B]'
-                                }`}
-                              >
-                                <div className="w-10 h-10 rounded-full bg-[#171C24] border border-[#232A35] flex items-center justify-center shrink-0">
-                                  <Users className="w-4 h-4 text-[#E2A43B]" />
-                                </div>
-                                <div className="flex-1 min-w-0">
-                                  <div className="flex items-center justify-between gap-2">
-                                    <div className="flex items-center gap-1.5 min-w-0">
-                                      <span className="text-sm font-semibold text-[#F1F5F9] truncate">
-                                        {g.name}
-                                      </span>
-                                      {g.defaultBurnAfterSec ? (
-                                        <Flame className="w-3.5 h-3.5 text-[#E85D5D] shrink-0" />
-                                      ) : null}
-                                    </div>
-                                    <span className="text-[11px] text-[#64748B] tabular-nums shrink-0">
-                                      {formatShortTime(g.lastMessageAt)}
-                                    </span>
-                                  </div>
-                                  <div className="flex items-center justify-between gap-2 mt-0.5">
-                                    <p className="text-xs text-[#94A3B8] truncate">
-                                      {typing ? (
-                                        <span className="text-[#E2A43B]">{typing} typing…</span>
-                                      ) : draftText ? (
-                                        <span className="text-[#E2A43B]">Draft: {draftText}</span>
-                                      ) : (
-                                        g.lastMessagePreview ||
-                                        `${g.members.length} members · Epoch ${g.epoch}`
-                                      )}
-                                    </p>
-                                    {g.unreadCount > 0 && (
-                                      <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#E2A43B] text-[#090B0E] text-[11px] font-bold flex items-center justify-center shrink-0">
-                                        {g.unreadCount}
-                                      </span>
-                                    )}
-                                  </div>
-                                </div>
-                              </button>
-                            );
-                          }
-
-                          const c = item.contact;
+                        if (item.kind === 'group') {
+                          const g = item.group;
                           return (
                             <button
-                              key={c.userId}
+                              key={g.groupId}
                               type="button"
-                              onClick={() => setActiveThreadId(c.userId)}
-                              className={`w-full px-4 py-3.5 flex items-center gap-3 text-left transition ${
-                                isSelected ? 'bg-[#171C24]' : 'hover:bg-[#11151B]'
+                              onClick={() => setActiveThreadId(g.groupId)}
+                              className={`w-full px-4 py-3.5 min-h-[68px] flex items-center gap-3 text-left transition cursor-pointer ${
+                                isSelected
+                                  ? 'bg-[var(--mv-surface-2)]'
+                                  : 'hover:bg-[var(--mv-surface)]'
                               }`}
                             >
-                              <Avatar name={c.displayName} avatarDataUrl={c.avatarDataUrl} size="md" />
+                              <div className="w-11 h-11 rounded-full bg-[var(--mv-surface-2)] border border-[var(--mv-border)] flex items-center justify-center shrink-0">
+                                <Users className="w-4 h-4 text-[var(--mv-accent)]" />
+                              </div>
                               <div className="flex-1 min-w-0">
                                 <div className="flex items-center justify-between gap-2">
                                   <div className="flex items-center gap-1.5 min-w-0">
-                                    <span className="text-sm font-semibold text-[#F1F5F9] truncate">
-                                      {c.displayName}
+                                    <span className="text-sm font-semibold text-[var(--mv-text)] truncate">
+                                      {g.name}
                                     </span>
-                                    {c.verified && (
-                                      <ShieldCheck className="w-3.5 h-3.5 text-[#34C77B] shrink-0" />
-                                    )}
-                                    {c.defaultBurnAfterSec ? (
-                                      <span
-                                        title={`Burn ${formatBurnDurationLabel(c.defaultBurnAfterSec)}`}
-                                        className="inline-flex shrink-0"
-                                      >
-                                        <Flame className="w-3.5 h-3.5 text-[#E85D5D]" />
-                                      </span>
+                                    {g.defaultBurnAfterSec ? (
+                                      <Flame className="w-3.5 h-3.5 text-[var(--mv-danger)] shrink-0" />
                                     ) : null}
                                   </div>
-                                  <span className="text-[11px] text-[#64748B] tabular-nums shrink-0">
-                                    {formatShortTime(c.lastMessageAt)}
+                                  <span className="text-[11px] text-[var(--mv-text-subtle)] font-mono tabular-nums shrink-0">
+                                    {formatShortTime(g.lastMessageAt)}
                                   </span>
                                 </div>
                                 <div className="flex items-center justify-between gap-2 mt-0.5">
-                                  <p className="text-xs text-[#94A3B8] truncate">
+                                  <p className="text-xs text-[var(--mv-text-muted)] truncate">
                                     {typing ? (
-                                      <span className="text-[#E2A43B]">Typing…</span>
+                                      <span className="text-[var(--mv-accent)]">
+                                        {typing} typing…
+                                      </span>
                                     ) : draftText ? (
-                                      <span className="text-[#E2A43B]">Draft: {draftText}</span>
+                                      <span className="text-[var(--mv-accent)]">
+                                        Draft: {draftText}
+                                      </span>
                                     ) : (
-                                      c.lastMessagePreview || c.fullHandle
+                                      g.lastMessagePreview || `${g.members.length} members`
                                     )}
                                   </p>
-                                  {c.unreadCount > 0 && (
-                                    <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#E2A43B] text-[#090B0E] text-[11px] font-bold flex items-center justify-center shrink-0">
-                                      {c.unreadCount}
+                                  {g.unreadCount > 0 && (
+                                    <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[var(--mv-accent)] text-[var(--mv-accent-text)] text-[11px] font-bold flex items-center justify-center shrink-0">
+                                      {g.unreadCount}
                                     </span>
                                   )}
                                 </div>
                               </div>
                             </button>
                           );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
+                        }
 
-                {/* STARRED MESSAGES (via Starred navTab OR Chats -> Starred filter) */}
-                {(navTab === 'starred' || (navTab === 'chats' && chatFilter === 'starred')) && (
-                  <div>
-                    {starredMessages.length === 0 ? (
-                      <div className="p-8 text-center space-y-2">
-                        <Star className="w-7 h-7 text-[#64748B] mx-auto" />
-                        <p className="text-sm text-[#94A3B8]">
-                          No starred messages yet. Long-press or tap the menu on any message to star
-                          it for quick reference.
-                        </p>
-                      </div>
-                    ) : (
-                      <div className="divide-y divide-[#232A35]/60">
-                        {starredMessages.map((msg) => (
+                        const c = item.contact;
+                        return (
                           <button
-                            key={msg.id}
+                            key={c.userId}
                             type="button"
-                            onClick={() => openThreadAndJump(msg.peerUserId, msg.id)}
-                            className="w-full px-4 py-3.5 text-left hover:bg-[#11151B] transition space-y-1"
+                            onClick={() => setActiveThreadId(c.userId)}
+                            className={`w-full px-4 py-3.5 min-h-[68px] flex items-center gap-3 text-left transition cursor-pointer ${
+                              isSelected
+                                ? 'bg-[var(--mv-surface-2)]'
+                                : 'hover:bg-[var(--mv-surface)]'
+                            }`}
                           >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-xs font-semibold text-[#E2A43B] truncate flex items-center gap-1.5">
-                                <Star className="w-3 h-3 fill-[#E2A43B] shrink-0" />
-                                {threadLabelById(msg.peerUserId)}
-                              </span>
-                              <span className="text-[11px] text-[#64748B] tabular-nums shrink-0">
-                                {formatShortTime(msg.timestamp)}
-                              </span>
+                            <Avatar name={c.displayName} avatarDataUrl={c.avatarDataUrl} size="md" />
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="text-sm font-semibold text-[var(--mv-text)] truncate">
+                                    {c.displayName}
+                                  </span>
+                                  {c.verified && (
+                                    <ShieldCheck className="w-3.5 h-3.5 text-[var(--mv-success)] shrink-0" />
+                                  )}
+                                  {c.defaultBurnAfterSec ? (
+                                    <span
+                                      title={`Disappearing: ${formatBurnDurationLabel(c.defaultBurnAfterSec)}`}
+                                      className="inline-flex shrink-0"
+                                    >
+                                      <Flame className="w-3.5 h-3.5 text-[var(--mv-danger)]" />
+                                    </span>
+                                  ) : null}
+                                </div>
+                                <span className="text-[11px] text-[var(--mv-text-subtle)] font-mono tabular-nums shrink-0">
+                                  {formatShortTime(c.lastMessageAt)}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between gap-2 mt-0.5">
+                                <p className="text-xs text-[var(--mv-text-muted)] truncate">
+                                  {typing ? (
+                                    <span className="text-[var(--mv-accent)]">Typing…</span>
+                                  ) : draftText ? (
+                                    <span className="text-[var(--mv-accent)]">
+                                      Draft: {draftText}
+                                    </span>
+                                  ) : (
+                                    c.lastMessagePreview || `@${c.handle}`
+                                  )}
+                                </p>
+                                {c.unreadCount > 0 && (
+                                  <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[var(--mv-accent)] text-[var(--mv-accent-text)] text-[11px] font-bold flex items-center justify-center shrink-0">
+                                    {c.unreadCount}
+                                  </span>
+                                )}
+                              </div>
                             </div>
-                            <p className="text-xs text-[#CBD5E1] line-clamp-2">
-                              {msg.text ||
-                                (msg.poll ? `Poll: ${msg.poll.question}` : msg.media?.fileName) ||
-                                'Encrypted message'}
-                            </p>
                           </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
 
-                {/* CONTACTS TAB */}
-                {navTab === 'contacts' && (
-                  <div>
-                    {contacts.length === 0 ? (
-                      <div className="p-8 text-center space-y-3">
-                        <p className="text-sm text-[#94A3B8]">No contacts added yet.</p>
+              {/* STARRED MESSAGES */}
+              {(navTab === 'starred' || (navTab === 'chats' && chatFilter === 'starred')) && (
+                <div>
+                  {starredMessages.length === 0 ? (
+                    <div className="p-8 text-center space-y-2">
+                      <Star className="w-7 h-7 text-[var(--mv-text-subtle)] mx-auto" />
+                      <p className="text-sm text-[var(--mv-text-muted)]">
+                        No starred messages yet. Tap the menu on any message to star it for quick access.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[var(--mv-border)]/70">
+                      {starredMessages.map((msg) => (
                         <button
+                          key={msg.id}
                           type="button"
-                          onClick={() => setShowAddContact(true)}
-                          className="inline-flex items-center gap-2 rounded-xl bg-[#E2A43B] text-[#090B0E] font-semibold text-xs px-4 py-2.5"
+                          onClick={() => openThreadAndJump(msg.peerUserId, msg.id)}
+                          className="w-full px-4 py-3.5 text-left hover:bg-[var(--mv-surface)] transition space-y-1 cursor-pointer"
                         >
-                          <UserPlus className="w-4 h-4" />
-                          Add Contact
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-[var(--mv-accent)] truncate flex items-center gap-1.5">
+                              <Star className="w-3 h-3 fill-[var(--mv-accent)] shrink-0" />
+                              {threadLabelById(msg.peerUserId)}
+                            </span>
+                            <span className="text-[11px] text-[var(--mv-text-subtle)] font-mono tabular-nums shrink-0">
+                              {formatShortTime(msg.timestamp)}
+                            </span>
+                          </div>
+                          <p className="text-xs text-[var(--mv-text-secondary)] line-clamp-2">
+                            {msg.text ||
+                              (msg.poll ? `Poll: ${msg.poll.question}` : msg.media?.fileName) ||
+                              'Private message'}
+                          </p>
                         </button>
-                      </div>
-                    ) : (
-                      <div className="divide-y divide-[#232A35]/50">
-                        {contacts
-                          .filter((c) => {
-                            const q = searchTerm.trim().toLowerCase();
-                            if (!q) return true;
-                            return (
-                              c.displayName.toLowerCase().includes(q) ||
-                              c.fullHandle.toLowerCase().includes(q)
-                            );
-                          })
-                          .map((c) => (
-                            <div
-                              key={c.userId}
-                              className="px-4 py-3.5 flex items-center justify-between gap-3"
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* CONTACTS TAB */}
+              {navTab === 'contacts' && (
+                <div>
+                  {contacts.length === 0 ? (
+                    <div className="p-8 text-center space-y-3">
+                      <p className="text-sm text-[var(--mv-text-muted)]">No contacts added yet.</p>
+                      <button
+                        type="button"
+                        onClick={() => setShowAddContact(true)}
+                        className="min-h-[44px] inline-flex items-center gap-2 rounded-xl bg-[var(--mv-accent)] text-[var(--mv-accent-text)] font-semibold text-xs px-4 py-2.5 cursor-pointer"
+                      >
+                        <UserPlus className="w-4 h-4" />
+                        <span>Add Contact</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[var(--mv-border)]/60">
+                      {contacts
+                        .filter((c) => {
+                          const q = searchTerm.trim().toLowerCase();
+                          if (!q) return true;
+                          return (
+                            c.displayName.toLowerCase().includes(q) ||
+                            c.handle.toLowerCase().includes(q) ||
+                            c.fullHandle.toLowerCase().includes(q)
+                          );
+                        })
+                        .map((c) => (
+                          <div
+                            key={c.userId}
+                            className="px-4 py-3.5 min-h-[68px] flex items-center justify-between gap-3"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setNavTab('chats');
+                                setActiveThreadId(c.userId);
+                              }}
+                              className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
                             >
+                              <Avatar
+                                name={c.displayName}
+                                avatarDataUrl={c.avatarDataUrl}
+                                size="md"
+                              />
+                              <div className="min-w-0">
+                                <p className="text-sm font-semibold text-[var(--mv-text)] truncate flex items-center gap-1.5">
+                                  {c.displayName}
+                                  {c.verified && (
+                                    <ShieldCheck className="w-3.5 h-3.5 text-[var(--mv-success)] shrink-0" />
+                                  )}
+                                </p>
+                                <p className="text-xs text-[var(--mv-text-muted)] font-mono truncate">
+                                  @{c.handle}
+                                </p>
+                              </div>
+                            </button>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setSafetyContact(c)}
+                                aria-label="Security Code"
+                                className="min-h-[44px] min-w-[44px] rounded-xl bg-[var(--mv-surface)] border border-[var(--mv-border)] text-[var(--mv-text-muted)] hover:text-[var(--mv-success)] flex items-center justify-center cursor-pointer"
+                                title="Verify Security Code"
+                              >
+                                <ShieldCheck className="w-4 h-4" />
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => {
                                   setNavTab('chats');
                                   setActiveThreadId(c.userId);
                                 }}
-                                className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                                aria-label="Message"
+                                className="min-h-[44px] min-w-[44px] rounded-xl bg-[var(--mv-surface)] border border-[var(--mv-border)] text-[var(--mv-accent)] flex items-center justify-center cursor-pointer"
+                                title="Message"
                               >
-                                <Avatar name={c.displayName} avatarDataUrl={c.avatarDataUrl} size="md" />
-                                <div className="min-w-0">
-                                  <p className="text-sm font-semibold text-[#F1F5F9] truncate flex items-center gap-1.5">
-                                    {c.displayName}
-                                    {c.verified && (
-                                      <ShieldCheck className="w-3.5 h-3.5 text-[#34C77B] shrink-0" />
-                                    )}
-                                  </p>
-                                  <p className="text-xs text-[#64748B] font-mono truncate">
-                                    {c.fullHandle}
-                                  </p>
-                                </div>
+                                <MessageSquare className="w-4 h-4" />
                               </button>
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={() => setSafetyContact(c)}
-                                  className="min-h-[40px] min-w-[40px] rounded-xl bg-[#11151B] border border-[#232A35] text-[#94A3B8] hover:text-[#34C77B] flex items-center justify-center"
-                                  title="Safety Number"
-                                >
-                                  <ShieldCheck className="w-4 h-4" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setNavTab('chats');
-                                    setActiveThreadId(c.userId);
-                                  }}
-                                  className="min-h-[40px] min-w-[40px] rounded-xl bg-[#11151B] border border-[#232A35] text-[#E2A43B] flex items-center justify-center"
-                                  title="Message"
-                                >
-                                  <MessageSquare className="w-4 h-4" />
-                                </button>
-                              </div>
                             </div>
-                          ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
+                          </div>
+                        ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
-          ) : null}
+          </div>
         </section>
 
-        {/* Right Workspace Pane (Active Chat Thread OR Desktop Settings OR Clean Empty State) */}
+        {/* Right Workspace Pane */}
         <main
           className={`${
             activeThreadId && navTab === 'chats' ? 'flex' : 'hidden lg:flex'
-          } flex-1 flex-col min-w-0 bg-[#090B0E]`}
+          } flex-1 flex-col min-w-0 bg-[var(--mv-bg)]`}
         >
           {navTab === 'settings' ? (
             <SettingsView
@@ -1807,9 +2125,15 @@ export function App() {
               relayCaps={relayCaps}
               settings={settings}
               vaultLockConfig={vaultLockConfig}
+              themePreference={themePreference}
+              focusSection={settingsFocusSection}
+              onClearFocusSection={() => setSettingsFocusSection(null)}
+              onChangeTheme={setThemePreference}
               onUpdateSettings={handleUpdateSettings}
               onUpdateVaultLock={handleUpdateVaultLock}
-              onLockNow={() => setVaultLocked(true)}
+              onLockNow={lockVaultImmediately}
+              onOpenLinkDevice={() => setShowLinkDevice(true)}
+              onOpenHelp={() => setShowHelpGuide(true)}
               onUpdateAvatar={handleUpdateAvatar}
               onRefreshRelay={() => refreshRelayCaps()}
               onArchiveImported={handleArchiveImported}
@@ -1865,33 +2189,39 @@ export function App() {
           ) : (
             <div className="flex-1 flex items-center justify-center p-8 text-center">
               <div className="max-w-sm space-y-4">
-                <div className="w-12 h-12 mx-auto rounded-2xl bg-[#11151B] border border-[#232A35] flex items-center justify-center">
-                  <ShieldCheck className="w-6 h-6 text-[#E2A43B]" />
+                <div className="w-12 h-12 mx-auto rounded-2xl bg-[var(--mv-surface)] border border-[var(--mv-border)] flex items-center justify-center shadow-sm">
+                  <ShieldCheck className="w-6 h-6 text-[var(--mv-accent)]" />
                 </div>
                 <div className="space-y-1.5">
-                  <h2 className="text-base font-semibold text-[#F1F5F9]">MeshVault</h2>
-                  <p className="text-xs text-[#94A3B8] leading-relaxed">
-                    Select a conversation, open your Saved Vault, or start an encrypted group chat.
-                    All messages, voice notes, polls, and files stay end-to-end encrypted on your
-                    devices.
+                  <h2 className="text-base font-bold text-[var(--mv-text)]">MeshVault</h2>
+                  <p className="text-xs text-[var(--mv-text-muted)] leading-relaxed">
+                    Pick a conversation, jot private notes in your Saved Vault, or start a private group chat. Everything stays encrypted on your device.
                   </p>
                 </div>
-                <div className="flex items-center justify-center gap-2 pt-1">
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                   <button
                     type="button"
                     onClick={() => setActiveThreadId(SAVED_VAULT_PEER_ID)}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#11151B] border border-[#232A35] text-[#F1F5F9] hover:border-[#E2A43B]/60 text-xs font-semibold px-3.5 py-2.5"
+                    className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl bg-[var(--mv-surface)] border border-[var(--mv-border)] text-[var(--mv-text)] hover:bg-[var(--mv-surface-2)] text-xs font-semibold px-3.5 cursor-pointer"
                   >
-                    <Bookmark className="w-3.5 h-3.5 text-[#E2A43B]" />
-                    Saved Vault
+                    <Bookmark className="w-3.5 h-3.5 text-[var(--mv-accent)]" />
+                    <span>Saved Vault</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setShowCreateGroup(true)}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#E2A43B] text-[#090B0E] text-xs font-semibold px-3.5 py-2.5"
+                    className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl bg-[var(--mv-accent)] text-[var(--mv-accent-text)] text-xs font-semibold px-3.5 cursor-pointer"
                   >
                     <Users className="w-3.5 h-3.5" />
-                    New Group
+                    <span>New Group</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowHelpGuide(true)}
+                    className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl bg-[var(--mv-surface)] border border-[var(--mv-border)] text-[var(--mv-text-muted)] hover:text-[var(--mv-text)] text-xs font-medium px-3.5 cursor-pointer"
+                  >
+                    <BookOpen className="w-3.5 h-3.5" />
+                    <span>User Guide</span>
                   </button>
                 </div>
               </div>
@@ -1900,9 +2230,9 @@ export function App() {
         </main>
       </div>
 
-      {/* Mobile Fixed Bottom Navigation (3 clean tabs; hidden inside an active thread) */}
+      {/* Mobile Fixed Bottom Navigation (3 thumb-zone tabs; hidden inside an active chat) */}
       {!(activeThreadId && navTab === 'chats') && (
-        <nav className="lg:hidden fixed bottom-0 inset-x-0 h-16 bg-[#090B0E]/95 backdrop-blur border-t border-[#232A35] grid grid-cols-3 z-30 pb-safe">
+        <nav className="lg:hidden fixed bottom-0 inset-x-0 h-16 bg-[var(--mv-surface)]/95 backdrop-blur-md border-t border-[var(--mv-border)] grid grid-cols-3 z-30 pb-safe">
           {(
             [
               ['chats', 'Chats', MessageSquare],
@@ -1919,14 +2249,14 @@ export function App() {
                   setNavTab(tab);
                   if (tab !== 'chats') setActiveThreadId(null);
                 }}
-                className={`relative flex flex-col items-center justify-center gap-1 min-h-[44px] ${
-                  active ? 'text-[#E2A43B]' : 'text-[#94A3B8]'
+                className={`relative flex flex-col items-center justify-center gap-1 min-h-[44px] cursor-pointer ${
+                  active ? 'text-[var(--mv-accent)]' : 'text-[var(--mv-text-muted)]'
                 }`}
               >
                 <Icon className="w-5 h-5" />
                 <span className="text-[11px] font-medium">{label}</span>
                 {tab === 'chats' && totalUnread > 0 && (
-                  <span className="absolute top-2 right-1/3 min-w-[16px] h-4 px-1 rounded-full bg-[#E2A43B] text-[#090B0E] text-[10px] font-bold flex items-center justify-center">
+                  <span className="absolute top-2 right-1/3 min-w-[16px] h-4 px-1 rounded-full bg-[var(--mv-accent)] text-[var(--mv-accent-text)] text-[10px] font-bold flex items-center justify-center">
                     {totalUnread}
                   </span>
                 )}
@@ -1938,18 +2268,18 @@ export function App() {
 
       {/* PWA Update Available Banner */}
       {showUpdateBanner && (
-        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-2rem)] max-w-md rounded-2xl bg-[#11151B] border border-[#E2A43B]/60 px-4 py-3 shadow-2xl flex items-center justify-between gap-3">
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-2rem)] max-w-md rounded-2xl bg-[var(--mv-surface)] border border-[var(--mv-accent)]/60 px-4 py-3 shadow-xl flex items-center justify-between gap-3">
           <div className="min-w-0">
-            <p className="text-xs font-semibold text-[#F1F5F9]">Update ready</p>
-            <p className="text-[11px] text-[#94A3B8]">
-              Reload to use the latest version of MeshVault.
+            <p className="text-xs font-semibold text-[var(--mv-text)]">Update ready</p>
+            <p className="text-[11px] text-[var(--mv-text-muted)]">
+              Reload to get the latest version of MeshVault.
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={dismissUpdate}
-              className="text-xs text-[#94A3B8] hover:text-[#F1F5F9] px-2 py-1.5"
+              className="text-xs text-[var(--mv-text-muted)] hover:text-[var(--mv-text)] px-2 py-1.5 cursor-pointer"
             >
               Later
             </button>
@@ -1957,7 +2287,7 @@ export function App() {
               type="button"
               onClick={() => void applyUpdate()}
               disabled={updating}
-              className="rounded-xl bg-[#E2A43B] text-[#090B0E] font-semibold text-xs px-3 py-1.5 disabled:opacity-60"
+              className="rounded-xl bg-[var(--mv-accent)] text-[var(--mv-accent-text)] font-semibold text-xs px-3 py-1.5 disabled:opacity-60 cursor-pointer"
             >
               {updating ? 'Updating…' : 'Update'}
             </button>
@@ -1967,12 +2297,12 @@ export function App() {
 
       {/* Toast Error */}
       {toastError && (
-        <div className="fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 z-50 max-w-md rounded-xl bg-[#171C24] border border-[#E85D5D]/50 px-4 py-2.5 text-xs text-[#F1F5F9] shadow-xl">
+        <div className="fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 z-50 max-w-md rounded-xl bg-[var(--mv-surface)] border border-[var(--mv-danger)]/50 px-4 py-2.5 text-xs text-[var(--mv-text)] shadow-xl">
           {toastError}
         </div>
       )}
 
-      {/* Add Contact Modal */}
+      {/* Modals & Drawers */}
       {showAddContact && (
         <AddContactSheet
           identity={identity}
@@ -1986,7 +2316,6 @@ export function App() {
         />
       )}
 
-      {/* Create Encrypted Group Modal */}
       {showCreateGroup && (
         <GroupModal
           contacts={contacts}
@@ -1995,7 +2324,21 @@ export function App() {
         />
       )}
 
-      {/* Group Info & Member Management Drawer */}
+      {showLinkDevice && (
+        <LinkDeviceModal
+          identity={identity}
+          contacts={contacts}
+          onClose={() => setShowLinkDevice(false)}
+        />
+      )}
+
+      {showHelpGuide && (
+        <HelpGuideModal
+          onClose={() => setShowHelpGuide(false)}
+          onQuickAction={handleHelpQuickAction}
+        />
+      )}
+
       {inspectGroup && (
         <GroupInfoDrawer
           group={inspectGroup}
@@ -2044,7 +2387,6 @@ export function App() {
         />
       )}
 
-      {/* Safety Number Modal */}
       {safetyContact && (
         <SafetyNumberModal
           contact={safetyContact}
@@ -2053,7 +2395,6 @@ export function App() {
         />
       )}
 
-      {/* Forward Message Picker */}
       {forwardingMessage && (
         <ForwardModal
           contacts={contacts}

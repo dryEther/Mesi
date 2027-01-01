@@ -120,14 +120,14 @@ export const AudioMessagePlayer: React.FC<AudioMessagePlayerProps> = ({
   const isVoiceNote = Boolean(peaks && peaks.length > 0);
 
   return (
-    <div className="w-full min-w-[235px] sm:min-w-[276px] rounded-xl bg-[#090B0E]/75 border border-[#232A35] p-3 space-y-2.5">
+    <div className="w-full min-w-[235px] sm:min-w-[276px] rounded-xl bg-[var(--mv-bg)]/80 border border-[var(--mv-border)] p-3 space-y-2.5">
       <audio ref={audioRef} src={src} preload="metadata" />
 
       <div className="flex items-center gap-3">
         <button
           type="button"
           onClick={() => void togglePlay()}
-          className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full bg-[#E2A43B] hover:bg-[#EDA93E] text-[#090B0E] flex items-center justify-center shrink-0 transition-transform active:scale-95 cursor-pointer"
+          className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full bg-[var(--mv-accent)] hover:bg-[var(--mv-accent-hover)] text-[var(--mv-accent-text)] flex items-center justify-center shrink-0 transition-transform active:scale-95 cursor-pointer"
           aria-label={playing ? `Pause ${fileName}` : `Play ${fileName}`}
         >
           {playing ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5 ml-0.5" />}
@@ -135,13 +135,13 @@ export const AudioMessagePlayer: React.FC<AudioMessagePlayerProps> = ({
 
         <div className="min-w-0 flex-1 space-y-1.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-[#F3F5F8] truncate">
+            <span className="text-xs font-medium text-[var(--mv-text)] truncate">
               {isVoiceNote ? 'Voice note' : fileName}
             </span>
             <button
               type="button"
               onClick={cycleRate}
-              className="px-1.5 py-0.5 rounded-md bg-[#171C24] border border-[#232A35] text-[11px] font-mono tabular-nums text-[#E2A43B] shrink-0 cursor-pointer"
+              className="px-1.5 py-0.5 rounded-md bg-[var(--mv-surface-2)] border border-[var(--mv-border)] text-[11px] font-mono tabular-nums text-[var(--mv-accent)] shrink-0 cursor-pointer"
               aria-label="Change playback speed"
             >
               {RATES[rateIndex]}×
@@ -170,7 +170,9 @@ export const AudioMessagePlayer: React.FC<AudioMessagePlayerProps> = ({
                   <span
                     key={idx}
                     className={`flex-1 rounded-full transition-colors ${
-                      played ? 'bg-[#E2A43B]' : 'bg-[#2C3544] hover:bg-[#3D495D]'
+                      played
+                        ? 'bg-[var(--mv-accent)]'
+                        : 'bg-[var(--mv-border)] hover:bg-[var(--mv-text-subtle)]'
                     }`}
                     style={{ height: `${Math.max(18, Math.min(100, pk))}%` }}
                   />
@@ -186,11 +188,11 @@ export const AudioMessagePlayer: React.FC<AudioMessagePlayerProps> = ({
               value={Math.min(currentTime, totalDuration > 0 ? totalDuration : 100)}
               onChange={handleSeekInput}
               aria-label={`Seek ${fileName}`}
-              className="w-full h-1.5 accent-[#E2A43B] cursor-pointer"
+              className="w-full h-1.5 accent-[var(--mv-accent)] cursor-pointer"
             />
           )}
 
-          <div className="flex items-center justify-between text-[11px] text-[#8C96A6] font-mono tabular-nums">
+          <div className="flex items-center justify-between text-[11px] text-[var(--mv-text-muted)] font-mono tabular-nums">
             <span>
               {playbackError
                 ? 'Unsupported audio format'
@@ -202,20 +204,20 @@ export const AudioMessagePlayer: React.FC<AudioMessagePlayerProps> = ({
       </div>
 
       {!compact && onOpenWith && onSave && (
-        <div className="pt-2 border-t border-[#232A35]/80 flex items-center justify-end gap-2">
+        <div className="pt-2 border-t border-[var(--mv-border)] flex items-center justify-end gap-2">
           <button
             type="button"
             onClick={() => void onOpenWith()}
-            className="min-h-[36px] px-2.5 rounded-lg bg-[#171C24] hover:bg-[#1E2530] border border-[#232A35] text-[11px] font-medium text-[#F3F5F8] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            className="min-h-[36px] px-2.5 rounded-lg bg-[var(--mv-surface-2)] hover:bg-[var(--mv-surface-hover)] border border-[var(--mv-border)] text-[11px] font-medium text-[var(--mv-text)] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
             aria-label={`Open ${fileName} with device apps`}
           >
-            <ExternalLink className="w-3.5 h-3.5 text-[#E2A43B]" />
+            <ExternalLink className="w-3.5 h-3.5 text-[var(--mv-accent)]" />
             <span>Open With</span>
           </button>
           <button
             type="button"
             onClick={() => void onSave()}
-            className="min-h-[36px] px-2.5 rounded-lg bg-[#171C24] hover:bg-[#1E2530] border border-[#232A35] text-[11px] font-medium text-[#C8D0DC] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            className="min-h-[36px] px-2.5 rounded-lg bg-[var(--mv-surface-2)] hover:bg-[var(--mv-surface-hover)] border border-[var(--mv-border)] text-[11px] font-medium text-[var(--mv-text-secondary)] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
             aria-label={`Save ${fileName}`}
           >
             <Download className="w-3.5 h-3.5" />

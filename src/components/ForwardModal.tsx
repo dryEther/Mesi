@@ -24,9 +24,7 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
   const matchingContacts = contacts.filter(
     (c) => !q || c.displayName.toLowerCase().includes(q) || c.fullHandle.toLowerCase().includes(q)
   );
-  const matchingGroups = groups.filter(
-    (g) => !q || g.name.toLowerCase().includes(q)
-  );
+  const matchingGroups = groups.filter((g) => !q || g.name.toLowerCase().includes(q));
 
   const handlePick = async (key: string, target: ThreadTarget) => {
     setSendingTo(key);
@@ -40,22 +38,24 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-50 bg-[var(--mv-scrim)] backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
       onClick={onClose}
     >
       <div
-        className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-[#11151B] border border-[#232A35] p-5 space-y-3.5 max-h-[85dvh] flex flex-col"
+        className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-[var(--mv-surface)] border border-[var(--mv-border)] text-[var(--mv-text)] p-5 pb-safe space-y-3.5 max-h-[85dvh] flex flex-col shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
+        <div className="w-10 h-1.5 rounded-full bg-[var(--mv-border)] mx-auto sm:hidden" />
+
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Forward className="w-5 h-5 text-[#E2A43B]" />
-            <h2 className="text-base font-semibold text-[#F3F5F8]">Forward to...</h2>
+            <Forward className="w-5 h-5 text-[var(--mv-accent)]" />
+            <h2 className="text-base font-semibold">Forward to...</h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="min-h-[40px] min-w-[40px] rounded-xl hover:bg-[#171C24] flex items-center justify-center text-[#8C96A6] cursor-pointer"
+            className="min-h-[44px] min-w-[44px] -mr-2 rounded-xl hover:bg-[var(--mv-surface-2)] flex items-center justify-center text-[var(--mv-text-muted)] cursor-pointer"
             aria-label="Close"
           >
             <X className="w-5 h-5" />
@@ -63,29 +63,31 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
         </div>
 
         <div className="relative flex items-center">
-          <Search className="w-4 h-4 text-[#5B6575] absolute left-3" />
+          <Search className="w-4 h-4 text-[var(--mv-text-subtle)] absolute left-3" />
           <input
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter contacts or groups..."
-            className="w-full min-h-[42px] pl-9 pr-3 rounded-xl bg-[#090B0E] border border-[#232A35] focus:border-[#E2A43B] outline-none text-xs text-[#F3F5F8] placeholder:text-[#5B6575]"
+            className="w-full min-h-[44px] pl-9 pr-3 rounded-xl bg-[var(--mv-bg)] border border-[var(--mv-border)] focus:border-[var(--mv-accent)] outline-none text-sm sm:text-xs text-[var(--mv-text)] placeholder:text-[var(--mv-text-subtle)]"
           />
         </div>
 
-        <div className="flex-1 overflow-y-auto divide-y divide-[#232A35]/60 rounded-2xl bg-[#090B0E] border border-[#232A35]">
+        <div className="flex-1 overflow-y-auto divide-y divide-[var(--mv-border)] rounded-2xl bg-[var(--mv-bg)] border border-[var(--mv-border)]">
           <button
             type="button"
             disabled={Boolean(sendingTo)}
             onClick={() => void handlePick('saved', { kind: 'saved_vault' })}
-            className="w-full min-h-[56px] px-3.5 py-2.5 flex items-center gap-3 hover:bg-[#171C24] text-left cursor-pointer"
+            className="w-full min-h-[56px] px-3.5 py-2.5 flex items-center gap-3 hover:bg-[var(--mv-surface-2)] text-left cursor-pointer"
           >
-            <div className="w-9 h-9 rounded-full bg-[#E2A43B]/15 border border-[#E2A43B]/35 flex items-center justify-center shrink-0">
-              <Bookmark className="w-4 h-4 text-[#E2A43B]" />
+            <div className="w-9 h-9 rounded-full bg-[var(--mv-accent-soft)] border border-[var(--mv-accent)]/35 flex items-center justify-center shrink-0">
+              <Bookmark className="w-4 h-4 text-[var(--mv-accent)]" />
             </div>
             <div className="min-w-0 flex-1">
-              <div className="text-sm font-medium text-[#F3F5F8]">Saved Vault</div>
-              <div className="text-[11px] text-[#8C96A6]">Note to self · Encrypted locally</div>
+              <div className="text-sm font-medium text-[var(--mv-text)]">Saved Vault</div>
+              <div className="text-[11px] text-[var(--mv-text-muted)]">
+                Private notes on this device
+              </div>
             </div>
           </button>
 
@@ -95,15 +97,17 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
               type="button"
               disabled={Boolean(sendingTo)}
               onClick={() => void handlePick(group.groupId, { kind: 'group', group })}
-              className="w-full min-h-[56px] px-3.5 py-2.5 flex items-center gap-3 hover:bg-[#171C24] text-left cursor-pointer"
+              className="w-full min-h-[56px] px-3.5 py-2.5 flex items-center gap-3 hover:bg-[var(--mv-surface-2)] text-left cursor-pointer"
             >
-              <div className="w-9 h-9 rounded-full bg-[#171C24] border border-[#232A35] flex items-center justify-center shrink-0">
-                <Users className="w-4 h-4 text-[#E2A43B]" />
+              <div className="w-9 h-9 rounded-full bg-[var(--mv-surface-2)] border border-[var(--mv-border)] flex items-center justify-center shrink-0">
+                <Users className="w-4 h-4 text-[var(--mv-accent)]" />
               </div>
               <div className="min-w-0 flex-1">
-                <div className="text-sm font-medium text-[#F3F5F8] truncate">{group.name}</div>
-                <div className="text-[11px] text-[#8C96A6]">
-                  {group.members.length} members · Epoch {group.epoch}
+                <div className="text-sm font-medium text-[var(--mv-text)] truncate">
+                  {group.name}
+                </div>
+                <div className="text-[11px] text-[var(--mv-text-muted)]">
+                  {group.members.length} members
                 </div>
               </div>
             </button>
@@ -115,7 +119,7 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
               type="button"
               disabled={Boolean(sendingTo)}
               onClick={() => void handlePick(contact.userId, { kind: 'contact', contact })}
-              className="w-full min-h-[56px] px-3.5 py-2.5 flex items-center gap-3 hover:bg-[#171C24] text-left cursor-pointer"
+              className="w-full min-h-[56px] px-3.5 py-2.5 flex items-center gap-3 hover:bg-[var(--mv-surface-2)] text-left cursor-pointer"
             >
               <Avatar
                 name={contact.displayName}
@@ -123,11 +127,11 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
                 size="sm"
               />
               <div className="min-w-0 flex-1">
-                <div className="text-sm font-medium text-[#F3F5F8] truncate">
+                <div className="text-sm font-medium text-[var(--mv-text)] truncate">
                   {contact.displayName}
                 </div>
-                <div className="text-[11px] font-mono text-[#8C96A6] truncate">
-                  {contact.fullHandle}
+                <div className="text-[11px] font-mono text-[var(--mv-text-muted)] truncate">
+                  @{contact.handle}
                 </div>
               </div>
             </button>
