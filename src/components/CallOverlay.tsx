@@ -215,6 +215,11 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                 {call.diagnostics.probeSummary && (
                   <div>Probe: {call.diagnostics.probeSummary}</div>
                 )}
+                {call.diagnostics.pairSummary && (
+                  <div className="pt-0.5 text-[10px] text-[#C8D0DC]/85 break-all">
+                    Pairs: {call.diagnostics.pairSummary}
+                  </div>
+                )}
                 {call.diagnostics.iceAddErrors > 0 && (
                   <div>ICE errors: {call.diagnostics.iceAddErrors}</div>
                 )}
@@ -236,6 +241,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                         `State: step=${d.phaseStep} sig=${d.signalingState} ice=${d.iceState} conn=${d.connState} gather=${d.gatheringState} ans=${d.answerReceived} restart=${d.restarted} iceErr=${d.iceAddErrors}`,
                         `TURN: ${call.turnActive ? 'enabled' : call.turnBlockedReason || 'off'} · CrossRelay: ${call.isCrossRelay}`,
                         d.probeSummary ? `Probe: ${d.probeSummary}` : null,
+                        d.pairSummary ? `Pairs: ${d.pairSummary}` : null,
                         d.trace.length > 0 ? `Trace: ${d.trace.join(' -> ')}` : null,
                       ]
                         .filter(Boolean)

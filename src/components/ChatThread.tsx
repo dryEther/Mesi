@@ -6,6 +6,7 @@ import {
   Check,
   CheckCheck,
   Clock,
+  Copy,
   Download,
   ExternalLink,
   FileText,
@@ -80,6 +81,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [localMediaUrls, setLocalMediaUrls] = useState<Record<string, string>>({});
   const [viewerImage, setViewerImage] = useState<ViewerImageItem | null>(null);
   const [showCallNotice, setShowCallNotice] = useState(false);
+  const [requestedCallMode, setRequestedCallMode] = useState<'audio' | 'video'>('audio');
+  const [copiedProbeDiag, setCopiedProbeDiag] = useState(false);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -88,6 +91,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   useEffect(() => {
     setViewerImage(null);
     setShowCallNotice(false);
+    setCopiedProbeDiag(false);
   }, [contact.userId]);
 
   useEffect(() => {
@@ -265,6 +269,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 onStartCall(mode);
                 return;
               }
+              setRequestedCallMode(mode);
               setShowCallNotice(true);
             };
 
@@ -310,7 +315,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               <div className="font-semibold text-[#F3F5F8]">
                 {!callReadiness || callReadiness.status === 'checking'
                   ? 'Checking connection path...'
-                  : 'Calls unavailable on current network'}
+                  : callReadiness.sharedNetwork === 'mesh'
+                    ? 'Same Mesh VPN detected — direct UDP blocked during check'
+                    : callReadiness.sharedNetwork === 'lan'
+                      ? 'Same Wi-Fi / LAN detected — direct UDP blocked during check'
+                      : 'Calls unavailable on current network'}
               </div>
               <p className="text-[#8C96A6] leading-relaxed">
                 {!callReadiness || callReadiness.status === 'checking'
@@ -321,9 +330,19 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               {callReadiness?.status === 'unavailable' &&
                 callReadiness.peerResponded &&
                 (callReadiness.localSummary || callReadiness.remoteSummary) && (
-                  <div className="text-[11px] font-mono text-[#8C96A6] pt-0.5 break-all">
-                    Local: {callReadiness.localSummary || 'none'} · Remote:{' '}
-                    {callReadiness.remoteSummary || 'none'}
+                  <div className="text-[11px] font-mono text-[#8C96A6] pt-0.5 space-y-0.5 break-all">
+                    <div>
+                      Local: {callReadiness.localSummary || 'none'} · Remote:{' '}
+                      {callReadiness.remoteSummary || 'none'}
+                    </div>
+                    {callReadiness.probeDiag && (
+                      <div className="text-[10px] text-[#8C96A6]/85">
+                        ICE: {callReadiness.probeDiag.iceState} · Conn:{' '}
+                        {callReadiness.probeDiag.connState} ·{' '}
+                        {(callReadiness.probeDiag.elapsedMs / 1000).toFixed(1)}s · Pairs:{' '}
+                        {callReadiness.probeDiag.pairSummary}
+                      </div>
+                    )}
                   </div>
                 )}
             </div>
@@ -347,13 +366,61 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 <RefreshCw className="w-3.5 h-3.5 text-[#E2A43B]" />
                 <span>Re-check</span>
               </button>
+              {callReadiness.peerResponded && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowCallNotice(false);
+                    onStartCall(requestedCallMode);
+                  }}
+                  className="min-h-[34px] px-3 rounded-lg bg-[#E2A43B] hover:bg-[#EDA93E] text-[#090B0E] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {requestedCallMode === 'video' ? (
+                    <Video className="w-3.5 h-3.5" />
+                  ) : (
+                    <Phone className="w-3.5 h-3.5" />
+                  )}
+                  <span>Try call anyway</span>
+                </button>
+              )}
               {callReadiness.needsMicPermissionHint && (
                 <button
                   type="button"
                   onClick={() => onRecheckCallPath(true)}
-                  className="min-h-[34px] px-3 rounded-lg bg-[#E2A43B] hover:bg-[#EDA93E] text-[#090B0E] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  className="min-h-[34px] px-3 rounded-lg bg-[#090B0E] hover:bg-[#232A35] border border-[#E2A43B]/40 text-xs font-semibold text-[#E2A43B] inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <span>Allow Mic &amp; Re-check</span>
+                </button>
+              )}
+              {callReadiness.probeDiag && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const d = callReadiness.probeDiag!;
+                    const report = [
+                      `MeshVault Path Probe Report (v2.5-pairdiag)`,
+                      `SharedNet: ${d.sharedNetwork || 'none'} · PeerResponded: ${callReadiness.peerResponded} · 2Phase: ${callReadiness.peerSupportsTwoPhase ?? 'unknown'}`,
+                      `Local: ${callReadiness.localSummary || 'none'}`,
+                      `Remote: ${callReadiness.remoteSummary || 'none'}`,
+                      `State: ice=${d.iceState} conn=${d.connState} gather=${d.gatheringState} elapsed=${d.elapsedMs}ms iceErr=${d.iceAddErrors}`,
+                      `TURN: local=${callReadiness.localTurnEnabled} remote=${callReadiness.remoteTurnEnabled}`,
+                      `Pairs: ${d.pairSummary}`,
+                      d.trace.length > 0 ? `Trace: ${d.trace.join(' -> ')}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join('\n');
+                    await navigator.clipboard.writeText(report).catch(() => {});
+                    setCopiedProbeDiag(true);
+                    window.setTimeout(() => setCopiedProbeDiag(false), 2000);
+                  }}
+                  className="min-h-[34px] px-3 rounded-lg bg-[#090B0E] hover:bg-[#232A35] border border-[#232A35] text-xs font-medium text-[#C8D0DC] inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {copiedProbeDiag ? (
+                    <Check className="w-3.5 h-3.5 text-[#34C77B]" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>{copiedProbeDiag ? 'Copied report' : 'Copy diagnostic report'}</span>
                 </button>
               )}
             </div>

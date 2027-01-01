@@ -260,8 +260,8 @@ export function App() {
       onMediaSignal: (sender, signal) => {
         void mediaEngineRef.current?.handleSignal(sender, signal);
       },
-      onPathProbeSignal: (sender, signal) => {
-        void pathProbeEngineRef.current?.handleSignal(sender, signal);
+      onPathProbeSignal: (sender, signal, senderMailboxId) => {
+        void pathProbeEngineRef.current?.handleSignal(sender, signal, senderMailboxId);
       },
     });
 
@@ -445,6 +445,7 @@ export function App() {
 
   const handleStartCall = async (contact: ContactRecord, mode: 'audio' | 'video') => {
     if (!callEngineRef.current) return;
+    pathProbeEngineRef.current?.cancelPeerProbe(contact.userId);
     const readiness = callReadinessRef.current[contact.userId] ?? null;
     try {
       setToastError(null);
@@ -1095,6 +1096,7 @@ export function App() {
         <CallOverlay
           call={activeCall}
           onAccept={() => {
+            pathProbeEngineRef.current?.cancelPeerProbe(activeCall.peer.userId);
             const readiness = callReadinessRef.current[activeCall.peer.userId] ?? null;
             void callEngineRef.current?.acceptIncomingCall(readiness).catch((err) => {
               setToastError(err instanceof Error ? err.message : 'Could not accept call.');

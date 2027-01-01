@@ -87,7 +87,8 @@ export interface SyncEngineCallbacks {
     signal: Extract<
       DecryptedEnvelopeContent,
       { kind: 'path_probe_offer' | 'path_probe_answer' | 'path_probe_ice' }
-    >
+    >,
+    senderMailboxId: string
   ) => void;
 }
 
@@ -646,7 +647,7 @@ export class FederatedSyncEngine {
         if (!isExistingContact) return;
         if (Math.abs(Date.now() - content.timestamp) > 25_000) return;
         await saveContact(contact);
-        this.callbacks.onPathProbeSignal?.(contact, content);
+        this.callbacks.onPathProbeSignal?.(contact, content, inner.senderMailboxId);
       } else if (content.kind === 'profile_update') {
         contact = {
           ...contact,
@@ -815,9 +816,10 @@ export class FederatedSyncEngine {
     signal: Extract<
       DecryptedEnvelopeContent,
       { kind: 'path_probe_offer' | 'path_probe_answer' | 'path_probe_ice' }
-    >
+    >,
+    opts?: { targetMailboxId?: string }
   ): Promise<void> {
-    await this.deliverContentToContact(contact, signal, 'normal');
+    await this.deliverContentToContact(contact, signal, 'normal', opts?.targetMailboxId);
   }
 
   private async queueEnvelope(

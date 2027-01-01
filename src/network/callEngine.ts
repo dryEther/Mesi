@@ -7,7 +7,11 @@ import {
   type TurnCredentialsResponse,
 } from './relayClient';
 import type { FederatedSyncEngine } from './syncEngine';
-import type { DetectedCallPath, PeerCallReadiness } from './pathProbeEngine';
+import {
+  collectCandidatePairSummary,
+  type DetectedCallPath,
+  type PeerCallReadiness,
+} from './pathProbeEngine';
 
 export type CallPhase = 'idle' | 'calling' | 'ringing' | 'connecting' | 'active';
 export type CallTransportPath = 'mesh' | 'direct' | 'turn';
@@ -33,7 +37,7 @@ export interface IceCandidateCounts {
   relay: number;
 }
 
-export const CALL_ENGINE_BUILD = 'v2.4-hybrid';
+export const CALL_ENGINE_BUILD = 'v2.5-pairdiag';
 
 export interface CallDiagnostics {
   build: string;
@@ -51,6 +55,7 @@ export interface CallDiagnostics {
   restarted: boolean;
   iceAddErrors: number;
   probeSummary?: string;
+  pairSummary?: string;
   trace: string[];
 }
 
@@ -347,6 +352,7 @@ export class FederatedCallEngine {
   private remoteLabels = new Set<string>();
   private answerReceived = false;
   private iceAddErrors = 0;
+  private lastPairSummary: string | undefined = undefined;
 
   constructor(params: {
     homeRelayUrl: string;
@@ -405,8 +411,24 @@ export class FederatedCallEngine {
       restarted: this.iceRestartAttempted,
       iceAddErrors: this.iceAddErrors,
       probeSummary: this.activeProbeSummary,
+      pairSummary: this.lastPairSummary,
       trace: [...this.traceLog],
     };
+  }
+
+  private emitFailureWithStats(callId: string, step: string): void {
+    const pcRef = this.pc;
+    if (!this.state || this.state.callId !== callId) return;
+    this.phaseStep = step;
+    if (!pcRef) {
+      this.emit({ ...this.state, error: this.buildFailureHint(this.state) });
+      return;
+    }
+    void collectCandidatePairSummary(pcRef).then((summary) => {
+      if (!this.state || this.state.callId !== callId || this.state.phase === 'active') return;
+      this.lastPairSummary = summary;
+      this.emit({ ...this.state, error: this.buildFailureHint(this.state) });
+    });
   }
 
   private emit(next: ActiveCallState | null): void {
@@ -775,11 +797,7 @@ export class FederatedCallEngine {
 
     this.connectTimer = window.setTimeout(() => {
       if (!this.state || this.state.callId !== callId || this.state.phase !== 'connecting') return;
-      this.phaseStep = 'timeout';
-      this.emit({
-        ...this.state,
-        error: this.buildFailureHint(this.state),
-      });
+      this.emitFailureWithStats(callId, 'timeout');
     }, CONNECTING_WATCHDOG_MS);
   }
 
@@ -923,7 +941,7 @@ export class FederatedCallEngine {
     this.iceRestartAttempted = false;
 
     pc.onicecandidate = (event) => {
-      if (!event.candidate) return;
+      if (!event.candidate || !event.candidate.candidate) return;
       const candidate = event.candidate.toJSON();
       const mid = candidate.sdpMid ?? (typeof candidate.sdpMLineIndex === 'number' ? String(candidate.sdpMLineIndex) : '');
       this.recordLocalCandidateOnce(mid, candidate.candidate);
@@ -1015,14 +1033,12 @@ export class FederatedCallEngine {
               this.state.phase === 'connecting' &&
               (pc.iceConnectionState === 'failed' || pc.connectionState === 'failed')
             ) {
-              this.phaseStep = 'ice_failed';
-              this.emit({ ...this.state, error: this.buildFailureHint(this.state) });
+              this.emitFailureWithStats(callId, 'ice_failed');
             }
           }, CALLEE_FAIL_GRACE_MS);
           return;
         }
-        this.phaseStep = 'ice_failed';
-        this.emit({ ...this.state, error: this.buildFailureHint(this.state) });
+        this.emitFailureWithStats(callId, 'ice_failed');
         return;
       }
 
@@ -1880,6 +1896,7 @@ export class FederatedCallEngine {
     this.remoteLabels.clear();
     this.answerReceived = false;
     this.iceAddErrors = 0;
+    this.lastPairSummary = undefined;
     this.iceRestartAttempted = false;
     this.canTrickleDirectIce = false;
     this.canTrickleRelayIce = false;
