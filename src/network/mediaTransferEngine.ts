@@ -23,6 +23,13 @@ import { FREE_STUN_ICE_SERVERS } from './relayClient';
 import type { FederatedSyncEngine } from './syncEngine';
 import { resolveMediaMimeType } from '../utils/mediaHelpers';
 
+import {
+  downloadAndDecryptFromOutbox,
+  encryptAndUploadToOutbox,
+  type EncryptedBlobStore,
+} from './encryptedBlobStore';
+import type { MediaAttachmentMeta, VoiceNoteMeta } from '../types/protocol';
+
 const CHUNK_SIZE = 48 * 1024; // 48 KB encrypted chunks over WebRTC DataChannel
 const MAX_MEDIA_FILE_BYTES = 50 * 1024 * 1024; // 50 MB sender-hosted limit (0 bytes on Worker!)
 const MAX_RELAY_STREAM_BYTES = 25 * 1024 * 1024; // 25 MB automatic encrypted relay-stream fallback when UDP/P2P is blocked
@@ -150,16 +157,12 @@ export class SenderHostedMediaEngine {
 
   /**
    * Sender side: stores full encrypted file ONLY on sender's own device (IndexedDB)
-   * and sends a tiny metadata offer through the Home Worker blind dropbox.
+   * and optionally uploads opaque ciphertext if an EncryptedBlobStore is opted-in.
    */
-  public async prepareOutgoingFile(file: File): Promise<{
-    fileId: string;
-    fileName: string;
-    mimeType: string;
-    size: number;
-    sha256: string;
-    thumbDataUrl?: string;
-  }> {
+  public async prepareOutgoingFile(
+    file: File,
+    opts?: { outboxStore?: EncryptedBlobStore; outboxTtlHours?: number }
+  ): Promise<Omit<MediaAttachmentMeta, 'transferState'>> {
     if (file.size > MAX_MEDIA_FILE_BYTES) {
       throw new Error('Files up to 50 MB are supported.');
     }
@@ -176,6 +179,19 @@ export class SenderHostedMediaEngine {
       bytes,
     });
 
+    let outboxRef;
+    if (opts?.outboxStore && opts.outboxStore.provider !== 'none') {
+      try {
+        outboxRef = await encryptAndUploadToOutbox({
+          store: opts.outboxStore,
+          plaintextBytes: bytes,
+          ttlHours: opts.outboxTtlHours,
+        });
+      } catch {
+        // Fall back gracefully to sender-hosted P2P
+      }
+    }
+
     return {
       fileId,
       fileName: file.name,
@@ -183,14 +199,57 @@ export class SenderHostedMediaEngine {
       size: file.size,
       sha256: hash,
       thumbDataUrl,
+      outboxRef,
+    };
+  }
+
+  public async prepareOutgoingVoiceNote(params: {
+    blob: Blob;
+    mimeType: string;
+    voiceMeta: VoiceNoteMeta;
+    outboxStore?: EncryptedBlobStore;
+    outboxTtlHours?: number;
+  }): Promise<Omit<MediaAttachmentMeta, 'transferState'>> {
+    const ext = params.mimeType.includes('mp4') ? 'm4a' : 'webm';
+    const fileName = `voice-note-${new Date().toISOString().slice(11, 19).replace(/:/g, '-')}.${ext}`;
+    const bytes = new Uint8Array(await params.blob.arrayBuffer());
+    const hash = await sha256Hex(bytes);
+    const fileId = `voc_${Date.now()}_${toHex(randomBytes(6))}`;
+
+    await saveLocalMediaBlob({
+      fileId,
+      fileName,
+      mimeType: params.mimeType,
+      bytes,
+    });
+
+    let outboxRef;
+    if (params.outboxStore && params.outboxStore.provider !== 'none') {
+      try {
+        outboxRef = await encryptAndUploadToOutbox({
+          store: params.outboxStore,
+          plaintextBytes: bytes,
+          ttlHours: params.outboxTtlHours,
+        });
+      } catch {
+        // Graceful sender-hosted fallback
+      }
+    }
+
+    return {
+      fileId,
+      fileName,
+      mimeType: params.mimeType,
+      size: bytes.byteLength,
+      sha256: hash,
+      voiceMeta: params.voiceMeta,
+      outboxRef,
     };
   }
 
   /**
-   * Receiver side: sends an encrypted direct pull request to the sender's device.
-   * - If sender is online, streaming starts immediately over WebRTC P2P or encrypted stream fallback.
-   * - If sender does not respond within 10 seconds (offline or app closed/locked), surfaces a clear
-   *   info/error message so the user knows why and can retry later.
+   * Receiver side: if an optional encrypted outboxRef is attached, pulls & decrypts offline directly;
+   * otherwise sends an encrypted direct pull request to the sender's device.
    */
   public async requestMediaFromSender(
     contact: ContactRecord,
@@ -201,13 +260,44 @@ export class SenderHostedMediaEngine {
     if (!opts?.force && this.inFlightMessageIds.has(messageId)) {
       return;
     }
+
+    // Attempt opt-in encrypted outbox pull first if present
+    const existingMsg = await getMessageById(messageId);
+    if (existingMsg?.media?.outboxRef) {
+      this.inFlightMessageIds.add(messageId);
+      await updateMessageMediaState(messageId, 'transferring');
+      this.onMediaUpdated(existingMsg.peerUserId, messageId);
+      try {
+        const plain = await downloadAndDecryptFromOutbox(existingMsg.media.outboxRef);
+        if (plain) {
+          const actualHash = await sha256Hex(plain);
+          if (!existingMsg.media.sha256 || actualHash === existingMsg.media.sha256) {
+            await saveLocalMediaBlob({
+              fileId,
+              fileName: existingMsg.media.fileName,
+              mimeType: resolveMediaMimeType(existingMsg.media.mimeType, existingMsg.media.fileName),
+              bytes: plain,
+            });
+            await updateMessageMediaState(messageId, 'downloaded');
+            this.inFlightMessageIds.delete(messageId);
+            this.onProgress(messageId, 100);
+            this.onMediaUpdated(existingMsg.peerUserId, messageId);
+            return;
+          }
+        }
+      } catch {
+        // Fall through to live P2P pull if blob expired or unreachable
+      }
+      this.inFlightMessageIds.delete(messageId);
+    }
+
     this.inFlightMessageIds.add(messageId);
     this.clearRequestTimer(messageId);
     this.onMediaError?.(contact.userId, messageId, null);
 
     const transferId = `tx_${Date.now()}_${toHex(randomBytes(5))}`;
     await updateMessageMediaState(messageId, 'requested');
-    this.onMediaUpdated(contact.userId, messageId);
+    this.onMediaUpdated(existingMsg?.peerUserId || contact.userId, messageId);
 
     const timer = window.setTimeout(() => {
       this.requestTimers.delete(messageId);
@@ -221,13 +311,13 @@ export class SenderHostedMediaEngine {
         const nextState = opts?.isAutoLive ? 'available' : 'failed';
         await updateMessageMediaState(messageId, nextState);
         this.onMediaError?.(
-          contact.userId,
+          latest.peerUserId,
           messageId,
           opts?.isAutoLive
             ? 'Sender went offline before the file could stream. Tap Download once they are back online.'
             : 'Sender is currently offline or their app is closed. Ask them to open MeshVault, then tap Retry.'
         );
-        this.onMediaUpdated(contact.userId, messageId);
+        this.onMediaUpdated(latest.peerUserId, messageId);
       })();
     }, SENDER_RESPONSE_TIMEOUT_MS);
     this.requestTimers.set(messageId, timer);
@@ -249,11 +339,11 @@ export class SenderHostedMediaEngine {
       this.inFlightMessageIds.delete(messageId);
       await updateMessageMediaState(messageId, opts?.isAutoLive ? 'available' : 'failed');
       this.onMediaError?.(
-        contact.userId,
+        existingMsg?.peerUserId || contact.userId,
         messageId,
         'Could not reach relay right now. Check your connection and tap Retry.'
       );
-      this.onMediaUpdated(contact.userId, messageId);
+      this.onMediaUpdated(existingMsg?.peerUserId || contact.userId, messageId);
       throw err;
     }
   }

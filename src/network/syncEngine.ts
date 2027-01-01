@@ -1,19 +1,25 @@
-import type {
-  ContactRecord,
-  DecryptedEnvelopeContent,
-  LocalDeviceSecrets,
-  MediaAttachmentMeta,
-  MessageRecord,
-  OutboxRecord,
-  RatchetSessionState,
-  RemoteUserBundle,
-  SealedSenderEnvelope,
-  UserIdentitySecrets,
+import {
+  SAVED_VAULT_PEER_ID,
+  type ContactRecord,
+  type DecryptedEnvelopeContent,
+  type GroupMemberRef,
+  type GroupRecord,
+  type LocalDeviceSecrets,
+  type MediaAttachmentMeta,
+  type MessageRecord,
+  type MessageReplyRef,
+  type OutboxRecord,
+  type PollOption,
+  type RatchetSessionState,
+  type RemoteUserBundle,
+  type SealedSenderEnvelope,
+  type UserIdentitySecrets,
 } from '../types/protocol';
 import {
   computeSafetyNumber,
   generateOneTimePrekeyBatch,
   randomBytes,
+  toBase64,
   toHex,
 } from '../crypto/pqIdentity';
 import {
@@ -23,16 +29,24 @@ import {
   unsealEnvelope,
 } from '../crypto/pqxdh';
 import {
+  deleteGroup,
+  deleteLocalMediaBlob,
+  deleteMessageById,
   deleteOneTimePrekey,
   deleteOutboxItem,
   getContact,
+  getGroup,
+  getMessageById,
   getOneTimePrekey,
   getRatchetSession,
   getSignedPrekey,
   listContacts,
+  listGroups,
+  listMessages,
   listOutboxItems,
   listRatchetSessions,
   saveContact,
+  saveGroup,
   saveMessage,
   saveOneTimePrekeys,
   saveOutboxItem,
@@ -54,42 +68,41 @@ import { getMediaPreviewLabel } from '../utils/mediaHelpers';
 
 export type ConnectionPhase = 'connecting' | 'connected' | 'reconnecting' | 'offline';
 
+export type ThreadTarget =
+  | { kind: 'contact'; contact: ContactRecord }
+  | { kind: 'group'; group: GroupRecord }
+  | { kind: 'saved_vault' };
+
+export interface SendMessageOptions {
+  replyTo?: MessageReplyRef;
+  burnAfterSec?: number;
+  silent?: boolean;
+  viewOnce?: boolean;
+  unlockAt?: number;
+  forwarded?: boolean;
+  mentions?: string[];
+}
+
 export interface SyncEngineCallbacks {
   onConnectionChange: (phase: ConnectionPhase) => void;
   onContactsChanged: () => void;
+  onGroupsChanged: () => void;
   onMessageReceived: (
     msg: MessageRecord,
-    contact: ContactRecord,
-    meta: { isLiveDelivery: boolean }
+    senderContact: ContactRecord | null,
+    meta: { isLiveDelivery: boolean; silent?: boolean }
   ) => void;
-  onMessageStatusChanged: (peerUserId: string, messageId: string) => void;
-  onTypingChanged: (peerUserId: string, isTyping: boolean) => void;
-  onCallSignal: (
-    senderContact: ContactRecord,
-    signal: Extract<
-      DecryptedEnvelopeContent,
-      {
-        kind:
-          | 'call_ring'
-          | 'call_accept'
-          | 'call_offer'
-          | 'call_answer'
-          | 'call_ice'
-          | 'call_ice_batch'
-          | 'call_end';
-      }
-    >,
-    senderMailboxId: string
-  ) => void;
+  onThreadUpdated: (threadId: string) => void;
+  onTypingChanged: (threadId: string, isTyping: boolean, senderName?: string) => void;
   onMediaSignal: (senderContact: ContactRecord, signal: MediaSignal) => void;
-  onPathProbeSignal?: (
-    senderContact: ContactRecord,
-    signal: Extract<
-      DecryptedEnvelopeContent,
-      { kind: 'path_probe_offer' | 'path_probe_answer' | 'path_probe_ice' }
-    >,
-    senderMailboxId: string
-  ) => void;
+}
+
+export function formatBurnDurationLabel(sec?: number): string {
+  if (!sec || sec <= 0) return 'Off';
+  if (sec < 60) return `${sec}s`;
+  if (sec < 3600) return `${Math.round(sec / 60)}m`;
+  if (sec < 86400) return `${Math.round(sec / 3600)}h`;
+  return `${Math.round(sec / 86400)}d`;
 }
 
 export class FederatedSyncEngine {
@@ -112,7 +125,7 @@ export class FederatedSyncEngine {
   private inboundQueue: Promise<void> = Promise.resolve();
   private ratchetLocks = new Map<string, Promise<void>>();
   private sendQueues = new Map<string, Promise<void>>();
-  private activePeerUserId: string | null = null;
+  private activeThreadId: string | null = null;
   private readReceiptsEnabled = true;
 
   private withMapLock<T>(
@@ -153,8 +166,8 @@ export class FederatedSyncEngine {
     this.callbacks = callbacks;
   }
 
-  public setActivePeer(peerUserId: string | null): void {
-    this.activePeerUserId = peerUserId;
+  public setActivePeer(threadId: string | null): void {
+    this.activeThreadId = threadId;
   }
 
   public setReadReceiptsEnabled(enabled: boolean): void {
@@ -173,9 +186,7 @@ export class FederatedSyncEngine {
       timestamp: Date.now(),
     };
     await Promise.all(
-      contacts.map((contact) =>
-        this.queueEnvelope(contact, payload, 'normal').catch(() => {})
-      )
+      contacts.map((contact) => this.queueEnvelope(contact, payload).catch(() => {}))
     );
   }
 
@@ -319,7 +330,7 @@ export class FederatedSyncEngine {
           this.enqueueInbound(
             {
               id: String(frame.id),
-              priority: frame.priority === 'call' ? 'call' : 'normal',
+              priority: 'normal',
               createdAt: Number(frame.createdAt || Date.now()),
               payload: String(frame.payload),
             },
@@ -401,8 +412,6 @@ export class FederatedSyncEngine {
     }
 
     const receivedAt = Date.now();
-    // Envelopes pushed over an already-connected WebSocket are live deliveries (both users online now).
-    // Envelopes fetched via HTTP poll or the immediate cold-connect backlog burst were sent while offline.
     const isLiveDelivery =
       source === 'ws' &&
       this.wsOpenedAt > 0 &&
@@ -435,6 +444,55 @@ export class FederatedSyncEngine {
       if (expected === tag) return s;
     }
     return undefined;
+  }
+
+  private async resolveGroupRecipients(group: GroupRecord): Promise<ContactRecord[]> {
+    const resolved: ContactRecord[] = [];
+    for (const member of group.members) {
+      if (member.userId === this.identity.userId) continue;
+      let contact = await getContact(member.userId);
+      if (!contact && member.userPublicKeys) {
+        const myPubKeys = {
+          ed25519PublicKey: this.identity.ed25519PublicKey,
+          mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
+        };
+        const safetyNumber = await computeSafetyNumber(myPubKeys, member.userPublicKeys);
+        contact = {
+          userId: member.userId,
+          handle: member.handle,
+          homeRelayUrl: member.homeRelayUrl,
+          fullHandle: formatFullHandle(member.handle, member.homeRelayUrl),
+          displayName: member.displayName || member.handle,
+          avatarDataUrl: member.avatarDataUrl,
+          userPublicKeys: member.userPublicKeys,
+          safetyNumber,
+          verified: false,
+          deliveryToken: member.deliveryToken,
+          devices: [],
+          unreadCount: 0,
+          createdAt: Date.now(),
+        };
+        await saveContact(contact);
+      }
+      if (contact) resolved.push(contact);
+    }
+    return resolved;
+  }
+
+  private async fanOutToTarget(
+    target: ThreadTarget,
+    content: DecryptedEnvelopeContent,
+    messageId?: string
+  ): Promise<void> {
+    if (target.kind === 'saved_vault') return;
+    if (target.kind === 'contact') {
+      await this.queueEnvelope(target.contact, content, messageId);
+      return;
+    }
+    const recipients = await this.resolveGroupRecipients(target.group);
+    await Promise.all(
+      recipients.map((c) => this.queueEnvelope(c, content, messageId).catch(() => {}))
+    );
   }
 
   private async processSingleInbound(
@@ -486,8 +544,14 @@ export class FederatedSyncEngine {
       if (consumedOtpkId) await deleteOneTimePrekey(consumedOtpkId);
       await this.ackEnvelope(raw.id);
 
+      // Silently ignore legacy call_* or path_probe_* envelopes from older/native clients
+      // while keeping the Double Ratchet session cleanly synchronized.
+      const rawKind = (inner.content as { kind?: string })?.kind || '';
+      if (rawKind.startsWith('call_') || rawKind.startsWith('path_probe_')) {
+        return;
+      }
+
       let contact = await getContact(inner.senderUserId);
-      const isExistingContact = Boolean(contact);
       const myPubKeys = {
         ed25519PublicKey: this.identity.ed25519PublicKey,
         mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
@@ -548,9 +612,28 @@ export class FederatedSyncEngine {
       }
 
       const content = inner.content;
+      const now = Date.now();
 
       if (content.kind === 'chat' || content.kind === 'media_offer') {
-        const isActive = this.activePeerUserId === contact.userId;
+        const threadId = content.groupId || contact.userId;
+        const isGroupMsg = Boolean(content.groupId);
+        const isActive = this.activeThreadId === threadId;
+
+        if (isGroupMsg) {
+          const grp = await getGroup(threadId);
+          // Enforce group membership & epoch forward secrecy
+          if (!grp || !grp.members.some((m) => m.userId === contact!.userId)) {
+            await saveContact(contact);
+            return;
+          }
+          if (typeof content.groupEpoch === 'number' && content.groupEpoch < grp.epoch) {
+            await saveContact(contact);
+            return;
+          }
+        }
+
+        const isVoice =
+          content.kind === 'media_offer' && Boolean(content.media.voiceMeta);
         const mediaMeta: MediaAttachmentMeta | undefined =
           content.kind === 'media_offer'
             ? {
@@ -559,74 +642,377 @@ export class FederatedSyncEngine {
               }
             : undefined;
 
+        const burnAfterSec = content.burnAfterSec;
+        // Read-triggered burn timer: starts ticking only when the message is actively read
+        const expiresAt =
+          isActive && burnAfterSec && burnAfterSec > 0 && !content.viewOnce
+            ? now + burnAfterSec * 1000
+            : undefined;
+
         const msg: MessageRecord = {
           id: content.messageId,
-          peerUserId: contact.userId,
+          peerUserId: threadId,
           senderUserId: contact.userId,
+          senderDisplayName: contact.displayName,
           direction: 'incoming',
-          kind: content.kind === 'media_offer' ? 'media' : 'text',
+          kind:
+            content.kind === 'media_offer' ? (isVoice ? 'voice' : 'media') : 'text',
           text:
             content.kind === 'media_offer'
-              ? content.caption || content.media.fileName
+              ? content.caption || (isVoice ? 'Voice note' : content.media.fileName)
               : content.text,
           media: mediaMeta,
+          replyTo: content.replyTo,
+          burnAfterSec,
+          expiresAt,
+          silent: content.silent,
+          viewOnce: content.viewOnce,
+          unlockAt: content.unlockAt,
+          forwarded: content.forwarded,
+          mentions: content.kind === 'chat' ? content.mentions : undefined,
+          cryptoMeta: {
+            cipher: 'PQXDH + Double Ratchet (X25519 + ML-KEM-768 / AES-256-GCM)',
+            deliveredAt: now,
+            readAt: isActive ? now : undefined,
+            senderDeviceId: inner.senderDeviceCert.deviceId,
+          },
           status: isActive ? 'read' : 'delivered',
-          timestamp: content.timestamp || Date.now(),
+          timestamp: content.timestamp || now,
         };
         await saveMessage(msg);
 
-        contact.lastMessagePreview =
-          content.kind === 'media_offer'
-            ? getMediaPreviewLabel(content.media.mimeType, content.media.fileName)
-            : content.text;
-        contact.lastMessageAt = msg.timestamp;
-        contact.unreadCount = isActive ? 0 : (contact.unreadCount || 0) + 1;
-        await saveContact(contact);
+        const previewText = content.viewOnce
+          ? 'View-once secret'
+          : content.unlockAt && content.unlockAt > now
+            ? 'Time-locked capsule'
+            : content.kind === 'media_offer'
+              ? isVoice
+                ? 'Voice note'
+                : getMediaPreviewLabel(content.media.mimeType, content.media.fileName)
+              : content.text;
 
-        this.callbacks.onMessageReceived(msg, contact, { isLiveDelivery });
-        this.callbacks.onContactsChanged();
+        if (isGroupMsg) {
+          await saveContact(contact);
+          const grp = await getGroup(threadId);
+          if (grp) {
+            await saveGroup({
+              ...grp,
+              lastMessagePreview: `${contact.displayName}: ${previewText}`,
+              lastMessageAt: msg.timestamp,
+              unreadCount: isActive ? 0 : (grp.unreadCount || 0) + 1,
+              updatedAt: now,
+            });
+            this.callbacks.onGroupsChanged();
+          }
+        } else {
+          contact.lastMessagePreview = previewText;
+          contact.lastMessageAt = msg.timestamp;
+          contact.unreadCount = isActive ? 0 : (contact.unreadCount || 0) + 1;
+          await saveContact(contact);
+          this.callbacks.onContactsChanged();
+        }
 
-        void this.queueEnvelope(
-          contact,
-          {
+        this.callbacks.onMessageReceived(msg, contact, {
+          isLiveDelivery,
+          silent: Boolean(content.silent),
+        });
+        this.callbacks.onThreadUpdated(threadId);
+
+        if (!isGroupMsg) {
+          void this.queueEnvelope(contact, {
             kind: 'receipt',
             messageIds: [msg.id],
             receiptType: isActive && this.readReceiptsEnabled ? 'read' : 'delivered',
-            timestamp: Date.now(),
-          },
-          'normal'
-        );
+            timestamp: now,
+          });
+        }
       } else if (content.kind === 'receipt') {
         await saveContact(contact);
         const nextStatus = content.receiptType === 'read' ? 'read' : 'delivered';
         for (const msgId of content.messageIds) {
           await updateMessageStatus(msgId, nextStatus);
-          this.callbacks.onMessageStatusChanged(contact.userId, msgId);
         }
+        this.callbacks.onThreadUpdated(contact.userId);
       } else if (content.kind === 'typing') {
-        this.callbacks.onTypingChanged(contact.userId, content.isTyping);
-      } else if (
-        content.kind === 'call_ring' ||
-        content.kind === 'call_accept' ||
-        content.kind === 'call_offer' ||
-        content.kind === 'call_answer' ||
-        content.kind === 'call_ice' ||
-        content.kind === 'call_ice_batch' ||
-        content.kind === 'call_end'
-      ) {
-        // Strict contacts-only gate: never ring for unknown senders
-        if (!isExistingContact && (content.kind === 'call_ring' || content.kind === 'call_offer')) {
-          return;
-        }
+        const threadId = content.groupId || contact.userId;
+        this.callbacks.onTypingChanged(threadId, content.isTyping, contact.displayName);
+      } else if (content.kind === 'reaction') {
         await saveContact(contact);
-        // Relay already enforces 45s TTL on call rings; use a generous ±2m guard to tolerate device clock skew.
-        if (
-          (content.kind === 'call_ring' || content.kind === 'call_offer') &&
-          Math.abs(Date.now() - content.timestamp) > 120_000
-        ) {
+        const msg = await getMessageById(content.messageId);
+        if (msg) {
+          const reactions: Record<string, string[]> = { ...(msg.reactions || {}) };
+          const current = new Set(reactions[content.emoji] || []);
+          if (content.action === 'add') current.add(contact.userId);
+          else current.delete(contact.userId);
+          if (current.size === 0) delete reactions[content.emoji];
+          else reactions[content.emoji] = Array.from(current);
+          await saveMessage({ ...msg, reactions });
+          this.callbacks.onThreadUpdated(msg.peerUserId);
+        }
+      } else if (content.kind === 'message_edit') {
+        await saveContact(contact);
+        const msg = await getMessageById(content.messageId);
+        if (msg && msg.senderUserId === contact.userId && !msg.deleted) {
+          await saveMessage({
+            ...msg,
+            text: content.newText,
+            editedAt: content.timestamp || now,
+          });
+          this.callbacks.onThreadUpdated(msg.peerUserId);
+        }
+      } else if (content.kind === 'message_delete') {
+        await saveContact(contact);
+        const msg = await getMessageById(content.messageId);
+        if (msg && msg.senderUserId === contact.userId) {
+          if (msg.media?.fileId) {
+            await deleteLocalMediaBlob(msg.media.fileId).catch(() => {});
+          }
+          await saveMessage({
+            ...msg,
+            deleted: true,
+            text: '',
+            media: undefined,
+            poll: undefined,
+            pinned: false,
+            reactions: undefined,
+          });
+          this.callbacks.onThreadUpdated(msg.peerUserId);
+        }
+      } else if (content.kind === 'timer_update') {
+        const threadId = content.groupId || contact.userId;
+        if (content.groupId) {
+          await saveContact(contact);
+          const grp = await getGroup(content.groupId);
+          if (grp) {
+            await saveGroup({ ...grp, defaultBurnAfterSec: content.burnAfterSec, updatedAt: now });
+            this.callbacks.onGroupsChanged();
+          }
+        } else {
+          contact.defaultBurnAfterSec = content.burnAfterSec;
+          await saveContact(contact);
+          this.callbacks.onContactsChanged();
+        }
+        const label =
+          content.burnAfterSec > 0
+            ? `${contact.displayName} set disappearing timer to ${formatBurnDurationLabel(content.burnAfterSec)} after reading`
+            : `${contact.displayName} turned off disappearing messages`;
+        await saveMessage({
+          id: `sys_${now}_${toHex(randomBytes(4))}`,
+          peerUserId: threadId,
+          senderUserId: contact.userId,
+          direction: 'incoming',
+          kind: 'system',
+          text: label,
+          status: 'read',
+          timestamp: content.timestamp || now,
+        });
+        this.callbacks.onThreadUpdated(threadId);
+      } else if (content.kind === 'view_once_opened') {
+        await saveContact(contact);
+        const msg = await getMessageById(content.messageId);
+        if (msg) {
+          if (msg.media?.fileId) {
+            await deleteLocalMediaBlob(msg.media.fileId).catch(() => {});
+          }
+          await saveMessage({
+            ...msg,
+            viewOnceConsumed: true,
+            viewOnceOpenedAt: content.timestamp || now,
+            text: msg.kind === 'text' ? '' : msg.text,
+          });
+          this.callbacks.onThreadUpdated(msg.peerUserId);
+        }
+      } else if (content.kind === 'checklist_toggle') {
+        await saveContact(contact);
+        const msg = await getMessageById(content.messageId);
+        if (msg && !msg.deleted) {
+          const checklistState = {
+            ...(msg.checklistState || {}),
+            [content.itemIndex]: content.checked,
+          };
+          await saveMessage({ ...msg, checklistState });
+          this.callbacks.onThreadUpdated(msg.peerUserId);
+        }
+      } else if (content.kind === 'poll_create') {
+        const threadId = content.groupId || contact.userId;
+        const isActive = this.activeThreadId === threadId;
+        const msg: MessageRecord = {
+          id: content.messageId,
+          peerUserId: threadId,
+          senderUserId: contact.userId,
+          senderDisplayName: contact.displayName,
+          direction: 'incoming',
+          kind: 'poll',
+          text: content.question,
+          silent: content.silent,
+          burnAfterSec: content.burnAfterSec,
+          expiresAt:
+            isActive && content.burnAfterSec && content.burnAfterSec > 0
+              ? now + content.burnAfterSec * 1000
+              : undefined,
+          poll: {
+            pollId: content.pollId,
+            question: content.question,
+            options: content.options,
+            multiSelect: content.multiSelect,
+            anonymous: content.anonymous,
+            closed: false,
+            createdByUserId: contact.userId,
+            votes: {},
+          },
+          cryptoMeta: {
+            cipher: 'PQXDH + Double Ratchet (Zero-Knowledge Poll)',
+            deliveredAt: now,
+          },
+          status: isActive ? 'read' : 'delivered',
+          timestamp: content.timestamp || now,
+        };
+        await saveMessage(msg);
+        if (content.groupId) {
+          await saveContact(contact);
+          const grp = await getGroup(content.groupId);
+          if (grp) {
+            await saveGroup({
+              ...grp,
+              lastMessagePreview: `${contact.displayName} created poll: ${content.question}`,
+              lastMessageAt: msg.timestamp,
+              unreadCount: isActive ? 0 : (grp.unreadCount || 0) + 1,
+              updatedAt: now,
+            });
+            this.callbacks.onGroupsChanged();
+          }
+        } else {
+          contact.lastMessagePreview = `Poll: ${content.question}`;
+          contact.lastMessageAt = msg.timestamp;
+          contact.unreadCount = isActive ? 0 : (contact.unreadCount || 0) + 1;
+          await saveContact(contact);
+          this.callbacks.onContactsChanged();
+        }
+        this.callbacks.onMessageReceived(msg, contact, {
+          isLiveDelivery,
+          silent: Boolean(content.silent),
+        });
+        this.callbacks.onThreadUpdated(threadId);
+      } else if (content.kind === 'poll_vote') {
+        await saveContact(contact);
+        const msg = await getMessageById(content.messageId);
+        if (msg?.poll && !msg.poll.closed) {
+          const validIds = new Set(msg.poll.options.map((o) => o.id));
+          const chosen = content.optionIds.filter((id) => validIds.has(id));
+          const nextVotes = {
+            ...msg.poll.votes,
+            [contact.userId]: msg.poll.multiSelect ? chosen : chosen.slice(0, 1),
+          };
+          await saveMessage({ ...msg, poll: { ...msg.poll, votes: nextVotes } });
+          this.callbacks.onThreadUpdated(msg.peerUserId);
+        }
+      } else if (content.kind === 'poll_close') {
+        await saveContact(contact);
+        const msg = await getMessageById(content.messageId);
+        if (msg?.poll && msg.poll.createdByUserId === contact.userId) {
+          await saveMessage({ ...msg, poll: { ...msg.poll, closed: true } });
+          this.callbacks.onThreadUpdated(msg.peerUserId);
+        }
+      } else if (content.kind === 'pin_update') {
+        await saveContact(contact);
+        const msg = await getMessageById(content.messageId);
+        if (msg && !msg.deleted) {
+          await saveMessage({ ...msg, pinned: content.pinned });
+          this.callbacks.onThreadUpdated(msg.peerUserId);
+        }
+      } else if (content.kind === 'group_create') {
+        await saveContact(contact);
+        const grp: GroupRecord = {
+          groupId: content.groupId,
+          name: content.name,
+          description: content.description,
+          epoch: content.epoch,
+          epochKeyB64: content.epochKeyB64,
+          adminUserIds: content.adminUserIds,
+          members: content.members,
+          defaultBurnAfterSec: content.burnAfterSec,
+          unreadCount: 1,
+          lastMessagePreview: `${contact.displayName} created the encrypted group`,
+          lastMessageAt: content.timestamp || now,
+          createdAt: content.timestamp || now,
+          updatedAt: now,
+        };
+        await saveGroup(grp);
+        await saveMessage({
+          id: `sys_${now}_${toHex(randomBytes(4))}`,
+          peerUserId: grp.groupId,
+          senderUserId: contact.userId,
+          direction: 'incoming',
+          kind: 'system',
+          text: `${contact.displayName} created "${grp.name}" (Epoch ${grp.epoch} · E2EE)`,
+          status: 'read',
+          timestamp: content.timestamp || now,
+        });
+        this.callbacks.onGroupsChanged();
+        this.callbacks.onThreadUpdated(grp.groupId);
+      } else if (content.kind === 'group_update') {
+        await saveContact(contact);
+        const existing = await getGroup(content.groupId);
+        const stillMember = content.members.some((m) => m.userId === this.identity.userId);
+        if (!stillMember) {
+          await deleteGroup(content.groupId);
+          this.callbacks.onGroupsChanged();
           return;
         }
-        this.callbacks.onCallSignal(contact, content, inner.senderMailboxId);
+        const updated: GroupRecord = {
+          groupId: content.groupId,
+          name: content.name,
+          description: content.description,
+          epoch: content.epoch,
+          epochKeyB64: content.epochKeyB64,
+          adminUserIds: content.adminUserIds,
+          members: content.members,
+          muted: existing?.muted,
+          defaultBurnAfterSec: existing?.defaultBurnAfterSec,
+          unreadCount: existing?.unreadCount ?? 0,
+          lastMessagePreview: content.actionText,
+          lastMessageAt: content.timestamp || now,
+          createdAt: existing?.createdAt ?? now,
+          updatedAt: now,
+        };
+        await saveGroup(updated);
+        await saveMessage({
+          id: `sys_${now}_${toHex(randomBytes(4))}`,
+          peerUserId: updated.groupId,
+          senderUserId: contact.userId,
+          direction: 'incoming',
+          kind: 'system',
+          text: `${content.actionText} · Epoch ${updated.epoch}`,
+          status: 'read',
+          timestamp: content.timestamp || now,
+        });
+        this.callbacks.onGroupsChanged();
+        this.callbacks.onThreadUpdated(updated.groupId);
+      } else if (content.kind === 'group_leave') {
+        await saveContact(contact);
+        const existing = await getGroup(content.groupId);
+        if (existing) {
+          const nextMembers = existing.members.filter((m) => m.userId !== contact!.userId);
+          await saveGroup({
+            ...existing,
+            members: nextMembers,
+            lastMessagePreview: `${contact.displayName} left the group`,
+            lastMessageAt: content.timestamp || now,
+            updatedAt: now,
+          });
+          await saveMessage({
+            id: `sys_${now}_${toHex(randomBytes(4))}`,
+            peerUserId: existing.groupId,
+            senderUserId: contact.userId,
+            direction: 'incoming',
+            kind: 'system',
+            text: `${contact.displayName} left the group`,
+            status: 'read',
+            timestamp: content.timestamp || now,
+          });
+          this.callbacks.onGroupsChanged();
+          this.callbacks.onThreadUpdated(existing.groupId);
+        }
       } else if (
         content.kind === 'media_request' ||
         content.kind === 'media_webrtc_offer' ||
@@ -638,16 +1024,6 @@ export class FederatedSyncEngine {
       ) {
         await saveContact(contact);
         this.callbacks.onMediaSignal(contact, content);
-      } else if (
-        content.kind === 'path_probe_offer' ||
-        content.kind === 'path_probe_answer' ||
-        content.kind === 'path_probe_ice'
-      ) {
-        // Strict contacts-only & freshness gate: never answer stale offline probes
-        if (!isExistingContact) return;
-        if (Math.abs(Date.now() - content.timestamp) > 25_000) return;
-        await saveContact(contact);
-        this.callbacks.onPathProbeSignal?.(contact, content, inner.senderMailboxId);
       } else if (content.kind === 'profile_update') {
         contact = {
           ...contact,
@@ -662,89 +1038,788 @@ export class FederatedSyncEngine {
     }
   }
 
-  public async sendTextMessage(contact: ContactRecord, text: string): Promise<MessageRecord> {
+  /* ------------------------------------------------------------------------ */
+  /*  Public Outbound Messaging Operations (Waves 1–4)                        */
+  /* ------------------------------------------------------------------------ */
+
+  public async sendTextMessage(
+    target: ThreadTarget,
+    text: string,
+    opts: SendMessageOptions = {}
+  ): Promise<MessageRecord> {
     const trimmed = text.trim();
     const messageId = `msg_${Date.now()}_${toHex(randomBytes(6))}`;
     const now = Date.now();
+    const threadId =
+      target.kind === 'saved_vault'
+        ? SAVED_VAULT_PEER_ID
+        : target.kind === 'group'
+          ? target.group.groupId
+          : target.contact.userId;
+
+    const effectiveBurn =
+      opts.burnAfterSec !== undefined
+        ? opts.burnAfterSec
+        : target.kind === 'contact'
+          ? target.contact.defaultBurnAfterSec
+          : target.kind === 'group'
+            ? target.group.defaultBurnAfterSec
+            : undefined;
+
     const msg: MessageRecord = {
       id: messageId,
-      peerUserId: contact.userId,
+      peerUserId: threadId,
       senderUserId: this.identity.userId,
+      senderDisplayName: this.identity.displayName,
       direction: 'outgoing',
       kind: 'text',
       text: trimmed,
-      status: 'queued',
+      replyTo: opts.replyTo,
+      burnAfterSec: effectiveBurn && effectiveBurn > 0 ? effectiveBurn : undefined,
+      expiresAt:
+        target.kind === 'saved_vault' && effectiveBurn && effectiveBurn > 0
+          ? now + effectiveBurn * 1000
+          : undefined,
+      silent: opts.silent,
+      viewOnce: opts.viewOnce,
+      unlockAt: opts.unlockAt,
+      forwarded: opts.forwarded,
+      mentions: opts.mentions,
+      cryptoMeta: {
+        cipher:
+          target.kind === 'saved_vault'
+            ? 'Local Vault AES-256-GCM (Non-Exportable Key)'
+            : 'PQXDH + Double Ratchet (X25519 + ML-KEM-768 / AES-256-GCM)',
+        storedAt: target.kind === 'saved_vault' ? now : undefined,
+        senderDeviceId: this.localDevice.deviceId,
+      },
+      status: target.kind === 'saved_vault' ? 'read' : 'queued',
       timestamp: now,
     };
 
     await saveMessage(msg);
-    const updatedContact: ContactRecord = {
-      ...contact,
-      lastMessagePreview: trimmed,
-      lastMessageAt: now,
-    };
-    await saveContact(updatedContact);
-    this.callbacks.onContactsChanged();
+    const preview = opts.viewOnce
+      ? 'View-once secret'
+      : opts.unlockAt && opts.unlockAt > now
+        ? 'Time-locked capsule'
+        : trimmed;
 
-    await this.queueEnvelope(
-      updatedContact,
-      { kind: 'chat', messageId, text: trimmed, timestamp: now },
-      'normal',
-      messageId
-    );
+    if (target.kind === 'contact') {
+      await saveContact({
+        ...target.contact,
+        lastMessagePreview: preview,
+        lastMessageAt: now,
+      });
+      this.callbacks.onContactsChanged();
+    } else if (target.kind === 'group') {
+      await saveGroup({
+        ...target.group,
+        lastMessagePreview: `You: ${preview}`,
+        lastMessageAt: now,
+        updatedAt: now,
+      });
+      this.callbacks.onGroupsChanged();
+    }
+
+    if (target.kind !== 'saved_vault') {
+      await this.fanOutToTarget(
+        target,
+        {
+          kind: 'chat',
+          messageId,
+          text: trimmed,
+          timestamp: now,
+          replyTo: opts.replyTo,
+          burnAfterSec: msg.burnAfterSec,
+          silent: opts.silent,
+          viewOnce: opts.viewOnce,
+          unlockAt: opts.unlockAt,
+          forwarded: opts.forwarded,
+          groupId: target.kind === 'group' ? target.group.groupId : undefined,
+          groupEpoch: target.kind === 'group' ? target.group.epoch : undefined,
+          mentions: opts.mentions,
+        },
+        messageId
+      );
+    }
+
+    this.callbacks.onThreadUpdated(threadId);
     return msg;
   }
 
-  /**
-   * Sender-Hosted Media Offer:
-   * Full encrypted bytes stay on sender's own device (0 bytes on Worker!).
-   * Only tiny metadata + optional image thumbnail (< 8 KB) goes through the blind dropbox.
-   */
   public async sendMediaOfferMessage(
-    contact: ContactRecord,
+    target: ThreadTarget,
     prepared: Omit<MediaAttachmentMeta, 'transferState'>,
-    caption?: string
+    caption?: string,
+    opts: SendMessageOptions = {}
   ): Promise<MessageRecord> {
     const messageId = `med_${Date.now()}_${toHex(randomBytes(6))}`;
     const now = Date.now();
+    const isVoice = Boolean(prepared.voiceMeta);
+    const threadId =
+      target.kind === 'saved_vault'
+        ? SAVED_VAULT_PEER_ID
+        : target.kind === 'group'
+          ? target.group.groupId
+          : target.contact.userId;
+
+    const effectiveBurn =
+      opts.burnAfterSec !== undefined
+        ? opts.burnAfterSec
+        : target.kind === 'contact'
+          ? target.contact.defaultBurnAfterSec
+          : target.kind === 'group'
+            ? target.group.defaultBurnAfterSec
+            : undefined;
 
     const msg: MessageRecord = {
       id: messageId,
-      peerUserId: contact.userId,
+      peerUserId: threadId,
       senderUserId: this.identity.userId,
+      senderDisplayName: this.identity.displayName,
       direction: 'outgoing',
-      kind: 'media',
-      text: caption?.trim() || prepared.fileName,
+      kind: isVoice ? 'voice' : 'media',
+      text: caption?.trim() || (isVoice ? 'Voice note' : prepared.fileName),
       media: {
         ...prepared,
-        transferState: 'hosted_on_sender',
+        transferState: target.kind === 'saved_vault' ? 'downloaded' : 'hosted_on_sender',
       },
-      status: 'queued',
+      replyTo: opts.replyTo,
+      burnAfterSec: effectiveBurn && effectiveBurn > 0 ? effectiveBurn : undefined,
+      silent: opts.silent,
+      viewOnce: opts.viewOnce,
+      unlockAt: opts.unlockAt,
+      forwarded: opts.forwarded,
+      cryptoMeta: {
+        cipher:
+          target.kind === 'saved_vault'
+            ? 'Local Vault AES-256-GCM'
+            : 'PQXDH + Ephemeral AES-256-GCM Media Stream',
+        senderDeviceId: this.localDevice.deviceId,
+      },
+      status: target.kind === 'saved_vault' ? 'read' : 'queued',
       timestamp: now,
     };
 
     await saveMessage(msg);
-    const updatedContact: ContactRecord = {
-      ...contact,
-      lastMessagePreview: getMediaPreviewLabel(prepared.mimeType, prepared.fileName),
-      lastMessageAt: now,
-    };
-    await saveContact(updatedContact);
-    this.callbacks.onContactsChanged();
+    const preview = opts.viewOnce
+      ? 'View-once media'
+      : isVoice
+        ? 'Voice note'
+        : getMediaPreviewLabel(prepared.mimeType, prepared.fileName);
 
-    await this.queueEnvelope(
-      updatedContact,
-      {
-        kind: 'media_offer',
-        messageId,
-        caption: caption?.trim() || undefined,
-        media: prepared,
-        timestamp: now,
-      },
-      'normal',
-      messageId
-    );
+    if (target.kind === 'contact') {
+      await saveContact({
+        ...target.contact,
+        lastMessagePreview: preview,
+        lastMessageAt: now,
+      });
+      this.callbacks.onContactsChanged();
+    } else if (target.kind === 'group') {
+      await saveGroup({
+        ...target.group,
+        lastMessagePreview: `You: ${preview}`,
+        lastMessageAt: now,
+        updatedAt: now,
+      });
+      this.callbacks.onGroupsChanged();
+    }
+
+    if (target.kind !== 'saved_vault') {
+      await this.fanOutToTarget(
+        target,
+        {
+          kind: 'media_offer',
+          messageId,
+          caption: caption?.trim() || undefined,
+          media: prepared,
+          timestamp: now,
+          replyTo: opts.replyTo,
+          burnAfterSec: msg.burnAfterSec,
+          silent: opts.silent,
+          viewOnce: opts.viewOnce,
+          unlockAt: opts.unlockAt,
+          forwarded: opts.forwarded,
+          groupId: target.kind === 'group' ? target.group.groupId : undefined,
+          groupEpoch: target.kind === 'group' ? target.group.epoch : undefined,
+        },
+        messageId
+      );
+    }
+
+    this.callbacks.onThreadUpdated(threadId);
     return msg;
+  }
+
+  public async sendTyping(target: ThreadTarget, isTyping: boolean): Promise<void> {
+    if (target.kind === 'saved_vault') return;
+    const payload: DecryptedEnvelopeContent = {
+      kind: 'typing',
+      isTyping,
+      groupId: target.kind === 'group' ? target.group.groupId : undefined,
+      timestamp: Date.now(),
+    };
+    if (target.kind === 'contact') {
+      await this.deliverContentToContact(target.contact, payload).catch(() => {});
+    } else {
+      const recipients = await this.resolveGroupRecipients(target.group);
+      await Promise.all(
+        recipients.map((c) => this.deliverContentToContact(c, payload).catch(() => {}))
+      );
+    }
+  }
+
+  public async sendReaction(
+    target: ThreadTarget,
+    messageId: string,
+    emoji: string
+  ): Promise<void> {
+    const msg = await getMessageById(messageId);
+    if (!msg) return;
+    const reactions: Record<string, string[]> = { ...(msg.reactions || {}) };
+    const current = new Set(reactions[emoji] || []);
+    const action: 'add' | 'remove' = current.has(this.identity.userId) ? 'remove' : 'add';
+    if (action === 'add') current.add(this.identity.userId);
+    else current.delete(this.identity.userId);
+    if (current.size === 0) delete reactions[emoji];
+    else reactions[emoji] = Array.from(current);
+
+    await saveMessage({ ...msg, reactions });
+    this.callbacks.onThreadUpdated(msg.peerUserId);
+
+    if (target.kind !== 'saved_vault') {
+      await this.fanOutToTarget(target, {
+        kind: 'reaction',
+        messageId,
+        emoji,
+        action,
+        groupId: target.kind === 'group' ? target.group.groupId : undefined,
+        timestamp: Date.now(),
+      });
+    }
+  }
+
+  public async sendMessageEdit(
+    target: ThreadTarget,
+    messageId: string,
+    newText: string
+  ): Promise<void> {
+    const trimmed = newText.trim();
+    if (!trimmed) return;
+    const msg = await getMessageById(messageId);
+    if (!msg || msg.senderUserId !== this.identity.userId || msg.deleted) return;
+    const now = Date.now();
+    await saveMessage({ ...msg, text: trimmed, editedAt: now });
+    this.callbacks.onThreadUpdated(msg.peerUserId);
+
+    if (target.kind !== 'saved_vault') {
+      await this.fanOutToTarget(target, {
+        kind: 'message_edit',
+        messageId,
+        newText: trimmed,
+        groupId: target.kind === 'group' ? target.group.groupId : undefined,
+        timestamp: now,
+      });
+    }
+  }
+
+  public async deleteMessage(
+    target: ThreadTarget,
+    messageId: string,
+    forEveryone: boolean
+  ): Promise<void> {
+    const msg = await getMessageById(messageId);
+    if (!msg) return;
+
+    if (!forEveryone || target.kind === 'saved_vault') {
+      await deleteMessageById(messageId);
+      this.callbacks.onThreadUpdated(msg.peerUserId);
+      return;
+    }
+
+    if (msg.media?.fileId) {
+      await deleteLocalMediaBlob(msg.media.fileId).catch(() => {});
+    }
+    await saveMessage({
+      ...msg,
+      deleted: true,
+      text: '',
+      media: undefined,
+      poll: undefined,
+      pinned: false,
+      reactions: undefined,
+    });
+    this.callbacks.onThreadUpdated(msg.peerUserId);
+
+    await this.fanOutToTarget(target, {
+      kind: 'message_delete',
+      messageId,
+      groupId: target.kind === 'group' ? target.group.groupId : undefined,
+      timestamp: Date.now(),
+    });
+  }
+
+  public async setBurnTimer(target: ThreadTarget, burnAfterSec: number): Promise<void> {
+    const now = Date.now();
+    const threadId =
+      target.kind === 'saved_vault'
+        ? SAVED_VAULT_PEER_ID
+        : target.kind === 'group'
+          ? target.group.groupId
+          : target.contact.userId;
+
+    if (target.kind === 'contact') {
+      await saveContact({ ...target.contact, defaultBurnAfterSec: burnAfterSec });
+      this.callbacks.onContactsChanged();
+    } else if (target.kind === 'group') {
+      await saveGroup({ ...target.group, defaultBurnAfterSec: burnAfterSec, updatedAt: now });
+      this.callbacks.onGroupsChanged();
+    }
+
+    const label =
+      burnAfterSec > 0
+        ? `You set disappearing timer to ${formatBurnDurationLabel(burnAfterSec)} after reading`
+        : 'You turned off disappearing messages';
+
+    await saveMessage({
+      id: `sys_${now}_${toHex(randomBytes(4))}`,
+      peerUserId: threadId,
+      senderUserId: this.identity.userId,
+      direction: 'outgoing',
+      kind: 'system',
+      text: label,
+      status: 'read',
+      timestamp: now,
+    });
+    this.callbacks.onThreadUpdated(threadId);
+
+    if (target.kind !== 'saved_vault') {
+      await this.fanOutToTarget(target, {
+        kind: 'timer_update',
+        burnAfterSec,
+        groupId: target.kind === 'group' ? target.group.groupId : undefined,
+        timestamp: now,
+      });
+    }
+  }
+
+  public async markViewOnceConsumed(target: ThreadTarget, messageId: string): Promise<void> {
+    const msg = await getMessageById(messageId);
+    if (!msg || msg.viewOnceConsumed) return;
+    if (msg.media?.fileId) {
+      await deleteLocalMediaBlob(msg.media.fileId).catch(() => {});
+    }
+    const now = Date.now();
+    await saveMessage({
+      ...msg,
+      viewOnceConsumed: true,
+      viewOnceOpenedAt: now,
+      text: msg.kind === 'text' ? '' : msg.text,
+    });
+    this.callbacks.onThreadUpdated(msg.peerUserId);
+
+    if (target.kind !== 'saved_vault') {
+      await this.fanOutToTarget(target, {
+        kind: 'view_once_opened',
+        messageId,
+        groupId: target.kind === 'group' ? target.group.groupId : undefined,
+        timestamp: now,
+      });
+    }
+  }
+
+  public async toggleChecklistItem(
+    target: ThreadTarget,
+    messageId: string,
+    itemIndex: number,
+    checked: boolean
+  ): Promise<void> {
+    const msg = await getMessageById(messageId);
+    if (!msg || msg.deleted) return;
+    const checklistState = { ...(msg.checklistState || {}), [itemIndex]: checked };
+    await saveMessage({ ...msg, checklistState });
+    this.callbacks.onThreadUpdated(msg.peerUserId);
+
+    if (target.kind !== 'saved_vault') {
+      await this.fanOutToTarget(target, {
+        kind: 'checklist_toggle',
+        messageId,
+        itemIndex,
+        checked,
+        groupId: target.kind === 'group' ? target.group.groupId : undefined,
+        timestamp: Date.now(),
+      });
+    }
+  }
+
+  public async sendPoll(
+    target: ThreadTarget,
+    params: {
+      question: string;
+      options: string[];
+      multiSelect: boolean;
+      anonymous: boolean;
+      silent?: boolean;
+      burnAfterSec?: number;
+    }
+  ): Promise<MessageRecord> {
+    const now = Date.now();
+    const messageId = `pol_${now}_${toHex(randomBytes(6))}`;
+    const pollId = `poll_${toHex(randomBytes(6))}`;
+    const threadId =
+      target.kind === 'saved_vault'
+        ? SAVED_VAULT_PEER_ID
+        : target.kind === 'group'
+          ? target.group.groupId
+          : target.contact.userId;
+
+    const options: PollOption[] = params.options
+      .map((t) => t.trim())
+      .filter(Boolean)
+      .slice(0, 8)
+      .map((text, idx) => ({ id: `opt_${idx}_${toHex(randomBytes(2))}`, text }));
+
+    const msg: MessageRecord = {
+      id: messageId,
+      peerUserId: threadId,
+      senderUserId: this.identity.userId,
+      senderDisplayName: this.identity.displayName,
+      direction: 'outgoing',
+      kind: 'poll',
+      text: params.question.trim(),
+      silent: params.silent,
+      burnAfterSec: params.burnAfterSec && params.burnAfterSec > 0 ? params.burnAfterSec : undefined,
+      poll: {
+        pollId,
+        question: params.question.trim(),
+        options,
+        multiSelect: params.multiSelect,
+        anonymous: params.anonymous,
+        closed: false,
+        createdByUserId: this.identity.userId,
+        votes: {},
+      },
+      cryptoMeta: {
+        cipher: 'PQXDH + Double Ratchet (Zero-Knowledge Poll)',
+        senderDeviceId: this.localDevice.deviceId,
+      },
+      status: target.kind === 'saved_vault' ? 'read' : 'queued',
+      timestamp: now,
+    };
+
+    await saveMessage(msg);
+    if (target.kind === 'contact') {
+      await saveContact({
+        ...target.contact,
+        lastMessagePreview: `Poll: ${msg.text}`,
+        lastMessageAt: now,
+      });
+      this.callbacks.onContactsChanged();
+    } else if (target.kind === 'group') {
+      await saveGroup({
+        ...target.group,
+        lastMessagePreview: `You created poll: ${msg.text}`,
+        lastMessageAt: now,
+        updatedAt: now,
+      });
+      this.callbacks.onGroupsChanged();
+    }
+
+    if (target.kind !== 'saved_vault') {
+      await this.fanOutToTarget(
+        target,
+        {
+          kind: 'poll_create',
+          messageId,
+          pollId,
+          question: msg.text,
+          options,
+          multiSelect: params.multiSelect,
+          anonymous: params.anonymous,
+          groupId: target.kind === 'group' ? target.group.groupId : undefined,
+          burnAfterSec: msg.burnAfterSec,
+          silent: params.silent,
+          timestamp: now,
+        },
+        messageId
+      );
+    }
+
+    this.callbacks.onThreadUpdated(threadId);
+    return msg;
+  }
+
+  public async votePoll(
+    target: ThreadTarget,
+    messageId: string,
+    optionIds: string[]
+  ): Promise<void> {
+    const msg = await getMessageById(messageId);
+    if (!msg?.poll || msg.poll.closed) return;
+    const chosen = msg.poll.multiSelect ? optionIds : optionIds.slice(0, 1);
+    const nextVotes = {
+      ...msg.poll.votes,
+      [this.identity.userId]: chosen,
+    };
+    await saveMessage({ ...msg, poll: { ...msg.poll, votes: nextVotes } });
+    this.callbacks.onThreadUpdated(msg.peerUserId);
+
+    if (target.kind !== 'saved_vault') {
+      await this.fanOutToTarget(target, {
+        kind: 'poll_vote',
+        messageId,
+        pollId: msg.poll.pollId,
+        optionIds: chosen,
+        groupId: target.kind === 'group' ? target.group.groupId : undefined,
+        timestamp: Date.now(),
+      });
+    }
+  }
+
+  public async closePoll(target: ThreadTarget, messageId: string): Promise<void> {
+    const msg = await getMessageById(messageId);
+    if (!msg?.poll || msg.poll.closed || msg.poll.createdByUserId !== this.identity.userId) return;
+    await saveMessage({ ...msg, poll: { ...msg.poll, closed: true } });
+    this.callbacks.onThreadUpdated(msg.peerUserId);
+
+    if (target.kind !== 'saved_vault') {
+      await this.fanOutToTarget(target, {
+        kind: 'poll_close',
+        messageId,
+        pollId: msg.poll.pollId,
+        groupId: target.kind === 'group' ? target.group.groupId : undefined,
+        timestamp: Date.now(),
+      });
+    }
+  }
+
+  public async togglePinMessage(target: ThreadTarget, messageId: string): Promise<void> {
+    const msg = await getMessageById(messageId);
+    if (!msg || msg.deleted) return;
+    const nextPinned = !msg.pinned;
+
+    // Enforce max 3 pinned messages per thread (unpin oldest if exceeding 3)
+    if (nextPinned) {
+      const threadMsgs = await listMessages(msg.peerUserId);
+      const pinned = threadMsgs
+        .filter((m) => m.pinned && m.id !== msg.id)
+        .sort((a, b) => a.timestamp - b.timestamp);
+      if (pinned.length >= 3) {
+        const oldest = pinned[0];
+        await saveMessage({ ...oldest, pinned: false });
+      }
+    }
+
+    await saveMessage({ ...msg, pinned: nextPinned });
+    this.callbacks.onThreadUpdated(msg.peerUserId);
+
+    if (target.kind !== 'saved_vault') {
+      await this.fanOutToTarget(target, {
+        kind: 'pin_update',
+        messageId,
+        pinned: nextPinned,
+        groupId: target.kind === 'group' ? target.group.groupId : undefined,
+        timestamp: Date.now(),
+      });
+    }
+  }
+
+  public async toggleStarMessage(messageId: string): Promise<void> {
+    const msg = await getMessageById(messageId);
+    if (!msg || msg.deleted) return;
+    await saveMessage({ ...msg, starred: !msg.starred });
+    this.callbacks.onThreadUpdated(msg.peerUserId);
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  Federated Encrypted Group Management (Pairwise PQXDH + Epoch Keys)      */
+  /* ------------------------------------------------------------------------ */
+
+  public async createFederatedGroup(params: {
+    name: string;
+    description?: string;
+    memberContacts: ContactRecord[];
+  }): Promise<GroupRecord> {
+    const now = Date.now();
+    const groupId = `grp_${now}_${toHex(randomBytes(6))}`;
+    const epochKeyB64 = toBase64(randomBytes(32));
+
+    const selfMember: GroupMemberRef = {
+      userId: this.identity.userId,
+      handle: this.identity.handle,
+      homeRelayUrl: this.identity.homeRelayUrl,
+      displayName: this.identity.displayName,
+      avatarDataUrl: this.identity.avatarDataUrl,
+      userPublicKeys: {
+        ed25519PublicKey: this.identity.ed25519PublicKey,
+        mlDsa65PublicKey: this.identity.mlDsa65PublicKey,
+      },
+      deliveryToken: this.identity.accessKey,
+    };
+
+    const otherMembers: GroupMemberRef[] = params.memberContacts
+      .filter((c) => c.userId !== this.identity.userId)
+      .map((c) => ({
+        userId: c.userId,
+        handle: c.handle,
+        homeRelayUrl: c.homeRelayUrl,
+        displayName: c.displayName,
+        avatarDataUrl: c.avatarDataUrl,
+        userPublicKeys: c.userPublicKeys,
+        deliveryToken: c.deliveryToken,
+      }));
+
+    const members = [selfMember, ...otherMembers];
+    const group: GroupRecord = {
+      groupId,
+      name: params.name.trim(),
+      description: params.description?.trim() || undefined,
+      epoch: 1,
+      epochKeyB64,
+      adminUserIds: [this.identity.userId],
+      members,
+      unreadCount: 0,
+      lastMessagePreview: 'Encrypted group created',
+      lastMessageAt: now,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await saveGroup(group);
+    await saveMessage({
+      id: `sys_${now}_${toHex(randomBytes(4))}`,
+      peerUserId: groupId,
+      senderUserId: this.identity.userId,
+      direction: 'outgoing',
+      kind: 'system',
+      text: `You created "${group.name}" with ${members.length} members (Epoch 1 · E2EE)`,
+      status: 'read',
+      timestamp: now,
+    });
+
+    await Promise.all(
+      params.memberContacts.map((c) =>
+        this.queueEnvelope(c, {
+          kind: 'group_create',
+          groupId,
+          name: group.name,
+          description: group.description,
+          epoch: 1,
+          epochKeyB64,
+          adminUserIds: group.adminUserIds,
+          members,
+          timestamp: now,
+        }).catch(() => {})
+      )
+    );
+
+    this.callbacks.onGroupsChanged();
+    this.callbacks.onThreadUpdated(groupId);
+    return group;
+  }
+
+  public async updateFederatedGroup(
+    group: GroupRecord,
+    updates: {
+      name?: string;
+      description?: string;
+      addContact?: ContactRecord;
+      removeUserId?: string;
+    }
+  ): Promise<GroupRecord> {
+    const now = Date.now();
+    let nextMembers = [...group.members];
+    let actionText = `${this.identity.displayName} updated group settings`;
+
+    if (updates.addContact && !nextMembers.some((m) => m.userId === updates.addContact!.userId)) {
+      const c = updates.addContact;
+      nextMembers.push({
+        userId: c.userId,
+        handle: c.handle,
+        homeRelayUrl: c.homeRelayUrl,
+        displayName: c.displayName,
+        avatarDataUrl: c.avatarDataUrl,
+        userPublicKeys: c.userPublicKeys,
+        deliveryToken: c.deliveryToken,
+      });
+      actionText = `${this.identity.displayName} added ${c.displayName} (keys rotated)`;
+    }
+
+    if (updates.removeUserId) {
+      const removed = nextMembers.find((m) => m.userId === updates.removeUserId);
+      nextMembers = nextMembers.filter((m) => m.userId !== updates.removeUserId);
+      actionText = `${this.identity.displayName} removed ${removed?.displayName || 'a member'} (forward-secret epoch rotated)`;
+    }
+
+    const nextName = updates.name?.trim() || group.name;
+    if (updates.name && updates.name.trim() !== group.name) {
+      actionText = `${this.identity.displayName} renamed group to "${nextName}"`;
+    }
+
+    // Rotate 256-bit group epoch key on any membership or metadata change
+    const nextEpoch = group.epoch + 1;
+    const nextEpochKeyB64 = toBase64(randomBytes(32));
+
+    const updated: GroupRecord = {
+      ...group,
+      name: nextName,
+      description: updates.description !== undefined ? updates.description : group.description,
+      epoch: nextEpoch,
+      epochKeyB64: nextEpochKeyB64,
+      members: nextMembers,
+      lastMessagePreview: actionText,
+      lastMessageAt: now,
+      updatedAt: now,
+    };
+
+    await saveGroup(updated);
+    await saveMessage({
+      id: `sys_${now}_${toHex(randomBytes(4))}`,
+      peerUserId: updated.groupId,
+      senderUserId: this.identity.userId,
+      direction: 'outgoing',
+      kind: 'system',
+      text: `${actionText} · Epoch ${nextEpoch}`,
+      status: 'read',
+      timestamp: now,
+    });
+
+    const recipients = await this.resolveGroupRecipients(updated);
+    await Promise.all(
+      recipients.map((c) =>
+        this.queueEnvelope(c, {
+          kind: 'group_update',
+          groupId: updated.groupId,
+          name: updated.name,
+          description: updated.description,
+          epoch: updated.epoch,
+          epochKeyB64: updated.epochKeyB64,
+          adminUserIds: updated.adminUserIds,
+          members: updated.members,
+          actionText,
+          timestamp: now,
+        }).catch(() => {})
+      )
+    );
+
+    this.callbacks.onGroupsChanged();
+    this.callbacks.onThreadUpdated(updated.groupId);
+    return updated;
+  }
+
+  public async leaveFederatedGroup(group: GroupRecord): Promise<void> {
+    const recipients = await this.resolveGroupRecipients(group);
+    await Promise.all(
+      recipients.map((c) =>
+        this.queueEnvelope(c, {
+          kind: 'group_leave',
+          groupId: group.groupId,
+          timestamp: Date.now(),
+        }).catch(() => {})
+      )
+    );
+    await deleteGroup(group.groupId);
+    this.callbacks.onGroupsChanged();
   }
 
   public async sendMediaSignal(
@@ -753,79 +1828,57 @@ export class FederatedSyncEngine {
     opts?: { direct?: boolean }
   ): Promise<void> {
     if (opts?.direct) {
-      await this.deliverContentToContact(contact, signal, 'normal');
+      await this.deliverContentToContact(contact, signal);
       return;
     }
     if (signal.kind === 'media_ack') {
-      // Queue durable acks so sender learns delivery even across brief drops
-      await this.queueEnvelope(contact, signal, 'normal');
+      await this.queueEnvelope(contact, signal);
     } else {
-      await this.deliverContentToContact(contact, signal, 'normal');
+      await this.deliverContentToContact(contact, signal);
     }
   }
 
   public async sendReadReceipt(contact: ContactRecord, messageIds: string[]): Promise<void> {
     if (!this.readReceiptsEnabled || messageIds.length === 0) return;
-    await this.queueEnvelope(
-      contact,
-      {
-        kind: 'receipt',
-        messageIds,
-        receiptType: 'read',
-        timestamp: Date.now(),
-      },
-      'normal'
-    );
+    await this.queueEnvelope(contact, {
+      kind: 'receipt',
+      messageIds,
+      receiptType: 'read',
+      timestamp: Date.now(),
+    });
   }
 
-  public async sendCallSignal(
-    contact: ContactRecord,
-    signal: Extract<
-      DecryptedEnvelopeContent,
-      {
-        kind:
-          | 'call_ring'
-          | 'call_accept'
-          | 'call_offer'
-          | 'call_answer'
-          | 'call_ice'
-          | 'call_ice_batch'
-          | 'call_end';
+  /**
+   * Starts read-triggered burn countdowns for any unread incoming messages with burnAfterSec
+   * when the user opens a thread.
+   */
+  public async activateBurnTimersOnRead(threadId: string): Promise<boolean> {
+    const msgs = await listMessages(threadId);
+    const now = Date.now();
+    let changed = false;
+    for (const msg of msgs) {
+      if (
+        msg.direction === 'incoming' &&
+        msg.burnAfterSec &&
+        msg.burnAfterSec > 0 &&
+        !msg.expiresAt &&
+        !msg.viewOnce
+      ) {
+        await saveMessage({
+          ...msg,
+          status: 'read',
+          expiresAt: now + msg.burnAfterSec * 1000,
+        });
+        changed = true;
       }
-    >,
-    opts?: { targetMailboxId?: string }
-  ): Promise<void> {
-    const wantsCallPriority = signal.kind === 'call_ring' || signal.kind === 'call_offer';
-    const priority: 'normal' | 'call' =
-      wantsCallPriority && contact.deliveryToken ? 'call' : 'normal';
-    try {
-      await this.deliverContentToContact(contact, signal, priority, opts?.targetMailboxId);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      // If a discoverable contact's relay rejected priority=call without deliveryToken, retry at normal priority
-      if (priority === 'call' && msg.includes('delivery_unauthorized')) {
-        await this.deliverContentToContact(contact, signal, 'normal', opts?.targetMailboxId);
-        return;
-      }
-      throw err;
     }
-  }
-
-  public async sendPathProbeSignal(
-    contact: ContactRecord,
-    signal: Extract<
-      DecryptedEnvelopeContent,
-      { kind: 'path_probe_offer' | 'path_probe_answer' | 'path_probe_ice' }
-    >,
-    opts?: { targetMailboxId?: string }
-  ): Promise<void> {
-    await this.deliverContentToContact(contact, signal, 'normal', opts?.targetMailboxId);
+    if (changed) this.callbacks.onThreadUpdated(threadId);
+    return changed;
   }
 
   private async queueEnvelope(
     contact: ContactRecord,
     content: DecryptedEnvelopeContent,
-    priority: 'normal' | 'call',
     messageId?: string
   ): Promise<void> {
     const outboxItem: OutboxRecord = {
@@ -834,7 +1887,7 @@ export class FederatedSyncEngine {
       targetUserId: contact.userId,
       targetHandle: contact.handle,
       targetRelayUrl: contact.homeRelayUrl,
-      priority,
+      priority: 'normal',
       content,
       attempts: 0,
       nextRetryAt: Date.now(),
@@ -865,19 +1918,19 @@ export class FederatedSyncEngine {
         }
 
         try {
-          await this.deliverContentToContact(contact, item.content, item.priority);
+          await this.deliverContentToContact(contact, item.content);
           await deleteOutboxItem(item.id);
           if (item.messageId) {
-            await updateMessageStatus(item.messageId, 'stored');
-            this.callbacks.onMessageStatusChanged(contact.userId, item.messageId);
+            const updated = await updateMessageStatus(item.messageId, 'stored');
+            this.callbacks.onThreadUpdated(updated?.peerUserId || contact.userId);
           }
         } catch {
           const attempts = item.attempts + 1;
           if (attempts >= 12) {
             await deleteOutboxItem(item.id);
             if (item.messageId) {
-              await updateMessageStatus(item.messageId, 'failed');
-              this.callbacks.onMessageStatusChanged(contact.userId, item.messageId);
+              const updated = await updateMessageStatus(item.messageId, 'failed');
+              this.callbacks.onThreadUpdated(updated?.peerUserId || contact.userId);
             }
           } else {
             const backoffMs = Math.min(60_000, 2000 * Math.pow(1.7, attempts));
@@ -901,7 +1954,6 @@ export class FederatedSyncEngine {
   private async deliverContentToContact(
     contact: ContactRecord,
     content: DecryptedEnvelopeContent,
-    priority: 'normal' | 'call',
     preferredMailboxId?: string
   ): Promise<void> {
     let targetContact = contact;
@@ -934,7 +1986,6 @@ export class FederatedSyncEngine {
           targetContact,
           devRef.mailboxId,
           content,
-          priority,
           bundleCache
         );
         deliveredAtLeastOne = true;
@@ -942,25 +1993,6 @@ export class FederatedSyncEngine {
         const errObj = err instanceof Error ? err : new Error(String(err || 'delivery_failed'));
         lastError = errObj;
         const msg = errObj.message;
-
-        // If a relay rejected priority=call with 403 delivery_unauthorized (e.g. discoverable account
-        // with missing/stale delivery token), immediately retry at priority=normal so calls still deliver!
-        if (priority === 'call' && msg.includes('delivery_unauthorized')) {
-          try {
-            await this.encryptAndForwardToDevice(
-              targetContact,
-              devRef.mailboxId,
-              content,
-              'normal',
-              bundleCache
-            );
-            deliveredAtLeastOne = true;
-            continue;
-          } catch (retryErr) {
-            lastError =
-              retryErr instanceof Error ? retryErr : new Error(String(retryErr || 'delivery_failed'));
-          }
-        }
 
         if (!deliveredAtLeastOne && (msg.includes('mailbox_not_found') || msg.includes('404'))) {
           bundleCache = await fetchUserBundleViaHomeRelay({
@@ -985,7 +2017,7 @@ export class FederatedSyncEngine {
               targetMailboxId: freshDev.mailboxId,
               deliveryToken: targetContact.deliveryToken,
               envelope,
-              priority,
+              priority: 'normal',
               envelopeId: `env_${Date.now()}_${toHex(randomBytes(6))}`,
             });
             await this.withRatchetLock(freshDev.mailboxId, async () => {
@@ -1007,15 +2039,11 @@ export class FederatedSyncEngine {
     contact: ContactRecord,
     targetMailboxId: string,
     content: DecryptedEnvelopeContent,
-    priority: 'normal' | 'call',
     prefetchedBundle: RemoteUserBundle | null
   ): Promise<void> {
     return this.withSendQueue(targetMailboxId, async () => {
       const envelopeId = `env_${Date.now()}_${toHex(randomBytes(6))}`;
 
-      // Seal against current ratchet state without committing until relay accepts the envelope.
-      // Because withSendQueue serializes outbound sends per mailbox, send-chain state stays strictly atomic
-      // even if a transient HTTP error or rate limit rejects a call_ice/pqRekey envelope.
       const sealedExisting = await this.withRatchetLock(targetMailboxId, async () => {
         const existingSession = await getRatchetSession(targetMailboxId);
         if (!existingSession) return null;
@@ -1035,7 +2063,7 @@ export class FederatedSyncEngine {
           targetMailboxId,
           deliveryToken: contact.deliveryToken,
           envelope: sealedExisting.envelope,
-          priority,
+          priority: 'normal',
           envelopeId,
         });
         await this.withRatchetLock(targetMailboxId, async () => {
@@ -1083,7 +2111,7 @@ export class FederatedSyncEngine {
         targetMailboxId: devBundle.mailboxId,
         deliveryToken: contact.deliveryToken,
         envelope,
-        priority,
+        priority: 'normal',
         envelopeId,
       });
 
@@ -1120,5 +2148,9 @@ export class FederatedSyncEngine {
 
   public async getAllContacts(): Promise<ContactRecord[]> {
     return listContacts();
+  }
+
+  public async getAllGroups(): Promise<GroupRecord[]> {
+    return listGroups();
   }
 }

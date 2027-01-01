@@ -3,8 +3,8 @@ import {
   ArrowRight,
   Bell,
   Download,
+  KeyRound,
   Lock,
-  PhoneCall,
   Share,
   ShieldCheck,
   Smartphone,
@@ -74,21 +74,21 @@ export const InstallGate: React.FC<InstallGateProps> = ({
             Private messaging built to stay private forever.
           </h1>
           <p className="text-base text-[#8C96A6] leading-relaxed max-w-lg">
-            Simple chats, voice, and video calls protected with next-generation quantum-safe encryption—delivering reliably even when your phone is locked.
+            Chats, voice notes, encrypted groups, and disappearing secrets protected with next-generation post-quantum encryption—delivering reliably even when your phone is locked.
           </p>
 
           <div className="space-y-2.5 pt-2 text-sm text-[#C8D0DC]">
             <div className="flex items-center gap-3">
               <Lock className="w-4 h-4 text-[#E2A43B] shrink-0" />
-              <span>Messages, files, and calls stay encrypted on your device</span>
+              <span>Messages, voice notes, and files stay encrypted inside your local vault</span>
             </div>
             <div className="flex items-center gap-3">
               <Bell className="w-4 h-4 text-[#E2A43B] shrink-0" />
               <span>Instant notifications even when the screen is locked</span>
             </div>
             <div className="flex items-center gap-3">
-              <PhoneCall className="w-4 h-4 text-[#E2A43B] shrink-0" />
-              <span>No phone number or email required</span>
+              <KeyRound className="w-4 h-4 text-[#E2A43B] shrink-0" />
+              <span>No phone number or email required · 12-word recovery</span>
             </div>
           </div>
         </div>

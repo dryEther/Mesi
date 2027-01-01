@@ -7,21 +7,38 @@ import {
   ChevronUp,
   CloudUpload,
   Copy,
+  Download,
   Eye,
   EyeOff,
+  HardDrive,
   KeyRound,
+  Lock,
   Server,
+  ShieldAlert,
   Terminal,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import type {
   ContactRecord,
+  EncryptedVaultArchiveV1,
   LocalDeviceSecrets,
   RelayCapabilities,
   UserIdentitySecrets,
+  VaultLockConfig,
 } from '../types/protocol';
-import type { LocalAppSettings } from '../storage/db';
-import { encryptVaultBackupSnapshot } from '../storage/db';
+import {
+  encryptVaultBackupSnapshot,
+  exportFullVaultData,
+  importFullVaultData,
+  type FullVaultArchiveData,
+  type LocalAppSettings,
+} from '../storage/db';
+import {
+  createVaultLockConfig,
+  decryptVaultArchive,
+  encryptVaultArchive,
+} from '../crypto/vaultLock';
 import {
   updateRelayPrivacySettings,
   uploadEncryptedVaultBackup,
@@ -38,9 +55,13 @@ interface SettingsViewProps {
   contacts: ContactRecord[];
   relayCaps: RelayCapabilities | null;
   settings: LocalAppSettings;
+  vaultLockConfig: VaultLockConfig | null;
   onUpdateSettings: (next: LocalAppSettings) => Promise<void>;
+  onUpdateVaultLock: (next: VaultLockConfig | null) => Promise<void>;
+  onLockNow: () => void;
   onUpdateAvatar: (avatarDataUrl: string | undefined) => Promise<void>;
   onRefreshRelay: () => Promise<void>;
+  onArchiveImported: () => Promise<void>;
   onCheckAppUpdate: () => Promise<void>;
   updateCheckStatus: string;
   onWipeVault: () => Promise<void>;
@@ -52,11 +73,16 @@ cd relay && npx wrangler deploy
 # Optional: Private invite-only group mode
 npx wrangler secret put RELAY_INVITE_CODE
 
-# Optional: Calls-only Cloudflare Realtime TURN (defaults to 900 GB free-tier hard cap)
-npx wrangler secret put CF_TURN_TOKEN_ID
-npx wrangler secret put CF_TURN_API_TOKEN
+# Optional: Encrypted Offline Media Outbox (Cloudflare R2 / S3 / Local FS, off by default)
+# Bind R2 bucket in wrangler.toml and set MEDIA_OUTBOX_PROVIDER="r2" & MEDIA_OUTBOX_CAP_GB="8"`;
 
-# Optional: Set TURN_MONTHLY_CAP_GB in wrangler.toml ("0" = off for public relays, "900", or "unlimited")`;
+const AUTO_LOCK_OPTIONS = [
+  { label: 'Immediately', ms: 0 },
+  { label: '1 min', ms: 60_000 },
+  { label: '5 min', ms: 300_000 },
+  { label: '15 min', ms: 900_000 },
+  { label: 'Manual', ms: -1 },
+];
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   identity,
@@ -64,9 +90,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   contacts,
   relayCaps,
   settings,
+  vaultLockConfig,
   onUpdateSettings,
+  onUpdateVaultLock,
+  onLockNow,
   onUpdateAvatar,
   onRefreshRelay,
+  onArchiveImported,
   onCheckAppUpdate,
   updateCheckStatus,
   onWipeVault,
@@ -83,7 +113,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [avatarBusy, setAvatarBusy] = useState(false);
   const [avatarNote, setAvatarNote] = useState<string | null>(null);
   const [confirmWipe, setConfirmWipe] = useState(false);
+
+  // Vault PIN & Duress setup state
+  const [showPinSetup, setShowPinSetup] = useState(false);
+  const [pinInput, setPinInput] = useState('');
+  const [duressPinInput, setDuressPinInput] = useState('');
+  const [autoLockMs, setAutoLockMs] = useState<number>(vaultLockConfig?.autoLockMs ?? 300_000);
+  const [pinBusy, setPinBusy] = useState(false);
+  const [pinNote, setPinNote] = useState<string | null>(null);
+
+  // .mvault Encrypted Archive Export/Import
+  const [archivePassword, setArchivePassword] = useState('');
+  const [archiveBusy, setArchiveBusy] = useState(false);
+  const [archiveNote, setArchiveNote] = useState<string | null>(null);
+
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const archiveInputRef = useRef<HTMLInputElement | null>(null);
 
   const fullHandle = formatFullHandle(identity.handle, identity.homeRelayUrl);
   const seedWords = splitRecoveryWords(identity.seedPhrase);
@@ -157,12 +202,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       await onUpdateSettings({ ...settings, allowUsernameSearch: nextValue });
       setPrivacyNote(
         nextValue
-          ? 'People can now find you by username. Calls still require contact approval.'
+          ? 'People can now find you by username across federated relays.'
           : 'Private mode active — only people with your QR code or invite link can add you.'
       );
     } catch (err) {
       setPrivacyNote(
-        err instanceof Error ? err.message : 'Could not update setting. Redeploy relay to v2.2.'
+        err instanceof Error ? err.message : 'Could not update setting right now.'
       );
     } finally {
       setPrivacyBusy(false);
@@ -181,6 +226,90 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setBackupNote(err instanceof Error ? err.message : 'Backup failed.');
     } finally {
       setBackupBusy(false);
+    }
+  };
+
+  const handleSaveVaultLock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinBusy(true);
+    setPinNote(null);
+    try {
+      const cfg = await createVaultLockConfig({
+        pin: pinInput,
+        duressPin: duressPinInput || undefined,
+        autoLockMs,
+      });
+      await onUpdateVaultLock(cfg);
+      setPinInput('');
+      setDuressPinInput('');
+      setShowPinSetup(false);
+      setPinNote(
+        cfg.duressPinHashB64
+          ? 'Vault PIN and Panic Duress Wipe PIN enabled.'
+          : 'Vault PIN lock enabled.'
+      );
+    } catch (err) {
+      setPinNote(err instanceof Error ? err.message : 'Could not save Vault PIN.');
+    } finally {
+      setPinBusy(false);
+    }
+  };
+
+  const handleExportArchive = async () => {
+    if (archivePassword.trim().length < 6) {
+      setArchiveNote('Enter a backup password (at least 6 characters) first.');
+      return;
+    }
+    setArchiveBusy(true);
+    setArchiveNote(null);
+    try {
+      const data = await exportFullVaultData();
+      const encrypted = await encryptVaultArchive(archivePassword, data);
+      const blob = new Blob([JSON.stringify(encrypted, null, 2)], {
+        type: 'application/json',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `meshvault-${identity.handle}-${new Date().toISOString().slice(0, 10)}.mvault`;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setArchiveNote(
+        `Exported ${data.contacts.length} contacts, ${data.groups.length} groups, and ${data.messages.length} messages.`
+      );
+    } catch (err) {
+      setArchiveNote(err instanceof Error ? err.message : 'Archive export failed.');
+    } finally {
+      setArchiveBusy(false);
+    }
+  };
+
+  const handleImportArchive = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!archivePassword.trim()) {
+      setArchiveNote('Enter the archive password before importing a .mvault file.');
+      return;
+    }
+    setArchiveBusy(true);
+    setArchiveNote(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as EncryptedVaultArchiveV1;
+      const decrypted = await decryptVaultArchive<FullVaultArchiveData>(
+        archivePassword,
+        parsed
+      );
+      const summary = await importFullVaultData(decrypted);
+      await onArchiveImported();
+      setArchiveNote(
+        `Restored ${summary.contactsImported} contacts, ${summary.groupsImported} groups, and ${summary.messagesImported} messages.`
+      );
+    } catch (err) {
+      setArchiveNote(err instanceof Error ? err.message : 'Archive import failed.');
+    } finally {
+      setArchiveBusy(false);
     }
   };
 
@@ -269,6 +398,126 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </section>
 
+        {/* Vault Security: PIN Lock, Auto-Lock & Panic Duress Wipe */}
+        <section className="rounded-2xl bg-[#11151B] border border-[#232A35] p-5 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="text-sm font-semibold flex items-center gap-2">
+                <Lock className="w-4 h-4 text-[#E2A43B]" />
+                <span>Vault PIN &amp; Panic Duress Wipe</span>
+              </div>
+              <p className="text-xs text-[#8C96A6]">
+                {vaultLockConfig?.enabled
+                  ? `Active · Auto-lock: ${
+                      AUTO_LOCK_OPTIONS.find((o) => o.ms === vaultLockConfig.autoLockMs)?.label ||
+                      '5 min'
+                    }${vaultLockConfig.duressPinHashB64 ? ' · Panic Duress armed' : ''}`
+                  : 'Lock MeshVault with a local PIN and optional silent Panic Duress wipe code.'}
+              </p>
+              {pinNote && <p className="text-xs text-[#E2A43B] pt-1">{pinNote}</p>}
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {vaultLockConfig?.enabled && (
+                <button
+                  type="button"
+                  onClick={onLockNow}
+                  className="min-h-[40px] px-3 rounded-xl bg-[#E2A43B] text-[#090B0E] text-xs font-semibold cursor-pointer"
+                >
+                  Lock Now
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowPinSetup((v) => !v)}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#171C24] hover:bg-[#1E2530] border border-[#232A35] text-xs font-medium cursor-pointer"
+              >
+                {vaultLockConfig?.enabled ? 'Configure' : 'Set PIN'}
+              </button>
+            </div>
+          </div>
+
+          {showPinSetup && (
+            <form
+              onSubmit={handleSaveVaultLock}
+              className="pt-3 border-t border-[#232A35] space-y-3"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-[#8C96A6]">
+                    Primary Vault PIN / Passphrase
+                  </label>
+                  <input
+                    type="password"
+                    value={pinInput}
+                    onChange={(e) => setPinInput(e.target.value)}
+                    placeholder="At least 4 characters"
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#090B0E] border border-[#232A35] focus:border-[#E2A43B] outline-none text-xs font-mono text-[#F3F5F8]"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-[#F8A5A5] inline-flex items-center gap-1">
+                    <ShieldAlert className="w-3 h-3" />
+                    <span>Optional Panic Duress PIN</span>
+                  </label>
+                  <input
+                    type="password"
+                    value={duressPinInput}
+                    onChange={(e) => setDuressPinInput(e.target.value)}
+                    placeholder="Silently wipes vault if entered"
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#090B0E] border border-[#232A35] focus:border-[#E85D5D] outline-none text-xs font-mono text-[#F3F5F8]"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-[#8C96A6]">Auto-Lock Timeout</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {AUTO_LOCK_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.ms}
+                      type="button"
+                      onClick={() => setAutoLockMs(opt.ms)}
+                      className={`min-h-[34px] px-3 rounded-lg text-xs cursor-pointer ${
+                        autoLockMs === opt.ms
+                          ? 'bg-[#E2A43B] text-[#090B0E] font-semibold'
+                          : 'bg-[#090B0E] border border-[#232A35] text-[#C8D0DC]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                {vaultLockConfig?.enabled ? (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onUpdateVaultLock(null);
+                      setShowPinSetup(false);
+                      setPinNote('Vault PIN lock disabled.');
+                    }}
+                    className="text-xs text-[#F8A5A5] hover:underline cursor-pointer"
+                  >
+                    Disable Vault PIN
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <button
+                  type="submit"
+                  disabled={pinBusy || pinInput.trim().length < 4}
+                  className="min-h-[40px] px-4 rounded-xl bg-[#E2A43B] text-[#090B0E] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {pinBusy ? 'Saving...' : 'Save Lock Settings'}
+                </button>
+              </div>
+            </form>
+          )}
+        </section>
+
         {/* Notifications & Privacy */}
         <section className="rounded-2xl bg-[#11151B] border border-[#232A35] divide-y divide-[#232A35]">
           <div className="p-5 flex items-center justify-between gap-4">
@@ -278,7 +527,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <span>Lock-Screen Notifications</span>
               </div>
               <p className="text-xs text-[#8C96A6]">
-                Get alerted for new messages and calls when your phone is locked.
+                Get alerted for new messages and voice notes when your phone is locked.
               </p>
               {pushNote && <p className="text-xs text-[#E2A43B] pt-1">{pushNote}</p>}
             </div>
@@ -322,7 +571,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="space-y-0.5">
               <div className="text-sm font-semibold">Auto-Download Live Media</div>
               <p className="text-xs text-[#8C96A6]">
-                Stream incoming photos, audio, and files automatically when you&apos;re online. Files sent while you were offline stay as placeholders until you tap Download.
+                Stream incoming photos, voice notes, and files automatically when you&apos;re online.
               </p>
             </div>
             <button
@@ -347,7 +596,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="space-y-0.5">
               <div className="text-sm font-semibold">Read Receipts</div>
               <p className="text-xs text-[#8C96A6]">
-                Let contacts see when you&apos;ve read their messages.
+                Let contacts see when you&apos;ve read their messages and trigger read-based burn timers.
               </p>
             </div>
             <button
@@ -364,9 +613,45 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {settings.readReceipts ? 'On' : 'Off'}
             </button>
           </div>
+
+          <div className="p-5 flex items-center justify-between gap-4">
+            <div className="space-y-0.5">
+              <div className="text-sm font-semibold flex items-center gap-2">
+                <HardDrive className="w-4 h-4 text-[#8C96A6]" />
+                <span>Encrypted Offline Media Outbox</span>
+              </div>
+              <p className="text-xs text-[#8C96A6]">
+                {relayCaps?.mediaOutboxEnabled
+                  ? `Supported by relay (${relayCaps.mediaOutboxProvider?.toUpperCase()} · TTL ${
+                      relayCaps.mediaOutboxTtlHours ?? 168
+                    }h). Files encrypt with a fresh 256-bit key before upload.`
+                  : 'Zero-storage baseline active on this relay — media stays strictly sender-hosted P2P.'}
+              </p>
+            </div>
+            {relayCaps?.mediaOutboxEnabled ? (
+              <button
+                type="button"
+                onClick={() =>
+                  void onUpdateSettings({
+                    ...settings,
+                    useEncryptedMediaOutbox: !settings.useEncryptedMediaOutbox,
+                  })
+                }
+                className={`min-h-[44px] px-4 rounded-xl text-xs font-semibold shrink-0 border transition-colors cursor-pointer ${
+                  settings.useEncryptedMediaOutbox
+                    ? 'bg-[#171C24] border-[#E2A43B]/50 text-[#E2A43B]'
+                    : 'bg-[#090B0E] border-[#232A35] text-[#8C96A6]'
+                }`}
+              >
+                {settings.useEncryptedMediaOutbox ? 'On' : 'Off'}
+              </button>
+            ) : (
+              <span className="text-xs font-mono text-[#8C96A6] shrink-0">P2P only</span>
+            )}
+          </div>
         </section>
 
-        {/* Account Recovery & Backup */}
+        {/* Account Recovery, Cloud Contacts & Encrypted .mvault Archive */}
         <section className="rounded-2xl bg-[#11151B] border border-[#232A35] p-5 space-y-4">
           <div className="flex items-center justify-between gap-3">
             <div className="space-y-0.5">
@@ -375,7 +660,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <span>Recovery Phrase</span>
               </div>
               <p className="text-xs text-[#8C96A6]">
-                Save these 12 words somewhere safe to restore your account on a new phone.
+                Save these 12 words somewhere safe to restore your account on a new device.
               </p>
             </div>
             <button
@@ -420,13 +705,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           <div className="pt-3 border-t border-[#232A35] flex items-center justify-between gap-3">
             <div className="space-y-0.5">
-              <div className="text-sm font-medium">Contact Backup</div>
+              <div className="text-sm font-medium">Encrypted Contact Backup</div>
               <div className="text-xs text-[#8C96A6]">
                 {backupNote
                   ? backupNote
                   : settings.lastBackupAt
                     ? `Saved ${new Date(settings.lastBackupAt).toLocaleDateString()}`
-                    : 'Keep an encrypted copy of your contacts for recovery.'}
+                    : 'Keep an encrypted copy of your contacts on your home relay.'}
               </div>
             </div>
             <button
@@ -438,6 +723,53 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <CloudUpload className="w-4 h-4 text-[#E2A43B]" />
               <span>{backupBusy ? 'Saving...' : 'Back Up'}</span>
             </button>
+          </div>
+
+          {/* Local AES-256-GCM .mvault Archive Export/Import */}
+          <div className="pt-3 border-t border-[#232A35] space-y-2.5">
+            <input
+              ref={archiveInputRef}
+              type="file"
+              accept=".mvault,application/json"
+              onChange={handleImportArchive}
+              className="hidden"
+            />
+            <div className="space-y-0.5">
+              <div className="text-sm font-medium">Offline Encrypted Archive (.mvault)</div>
+              <div className="text-xs text-[#8C96A6]">
+                Export or import all messages, Saved Vault notes, groups, and contacts as an AES-256-GCM password-protected file.
+              </div>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="password"
+                value={archivePassword}
+                onChange={(e) => setArchivePassword(e.target.value)}
+                placeholder="Archive password (min 6 chars)"
+                className="flex-1 min-h-[42px] px-3 rounded-xl bg-[#090B0E] border border-[#232A35] focus:border-[#E2A43B] outline-none text-xs text-[#F3F5F8] placeholder:text-[#5B6575]"
+              />
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={archiveBusy}
+                  onClick={() => void handleExportArchive()}
+                  className="min-h-[42px] px-3.5 rounded-xl bg-[#171C24] hover:bg-[#1E2530] border border-[#232A35] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#E2A43B]" />
+                  <span>Export</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={archiveBusy}
+                  onClick={() => archiveInputRef.current?.click()}
+                  className="min-h-[42px] px-3.5 rounded-xl bg-[#171C24] hover:bg-[#1E2530] border border-[#232A35] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5 text-[#8C96A6]" />
+                  <span>Import</span>
+                </button>
+              </div>
+            </div>
+            {archiveNote && <div className="text-xs text-[#E2A43B]">{archiveNote}</div>}
           </div>
         </section>
 
@@ -451,7 +783,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="flex items-center gap-2.5">
               <Server className="w-4 h-4 text-[#8C96A6]" />
               <div>
-                <div className="text-sm font-semibold">Advanced & Self-Hosting</div>
+                <div className="text-sm font-semibold">Advanced &amp; Self-Hosting</div>
                 <div className="text-xs text-[#8C96A6]">
                   Server details, self-hosting commands, and app updates
                 </div>
@@ -468,7 +800,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="px-5 pb-5 pt-2 border-t border-[#232A35] space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
                 <div className="p-3 rounded-xl bg-[#090B0E] border border-[#232A35]">
-                  <div className="text-[#8C96A6]">Server</div>
+                  <div className="text-[#8C96A6]">Home Relay</div>
                   <div className="font-mono text-[#F3F5F8] truncate mt-0.5">
                     {getRelayHost(identity.homeRelayUrl)}
                   </div>
@@ -480,15 +812,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
                 <div className="p-3 rounded-xl bg-[#090B0E] border border-[#232A35]">
-                  <div className="text-[#8C96A6]">Call TURN</div>
+                  <div className="text-[#8C96A6]">Media Outbox</div>
                   <div className="font-medium text-[#F3F5F8] mt-0.5 truncate">
-                    {relayCaps?.turnCapReached
-                      ? 'Cap reached (Direct/Mesh)'
-                      : relayCaps?.turnEnabled
-                        ? relayCaps.turnCapGb === null
-                          ? 'Active · Unlimited'
-                          : `Active · ${relayCaps.turnUsedGb ?? 0}/${relayCaps.turnCapGb ?? 900} GB`
-                        : 'Direct / Mesh only'}
+                    {relayCaps?.mediaOutboxEnabled
+                      ? `${relayCaps.mediaOutboxProvider?.toUpperCase()} enabled`
+                      : 'Zero-storage P2P'}
                   </div>
                 </div>
               </div>
@@ -543,7 +871,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     className="min-h-[40px] px-3.5 rounded-xl bg-[#E85D5D]/10 border border-[#E85D5D]/30 text-xs font-semibold text-[#F8A5A5] flex items-center gap-1.5 cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span>Sign Out & Erase Device</span>
+                    <span>Sign Out &amp; Erase Device</span>
                   </button>
                 ) : (
                   <button

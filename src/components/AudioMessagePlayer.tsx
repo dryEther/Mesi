@@ -1,13 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Download, ExternalLink, Pause, Play } from 'lucide-react';
+import type { VoiceNoteMeta } from '../types/protocol';
 import { formatAudioDuration, formatMediaBytes } from '../utils/mediaHelpers';
 
 interface AudioMessagePlayerProps {
   src: string;
   fileName: string;
   size: number;
-  onOpenWith: () => Promise<void>;
-  onSave: () => Promise<void>;
+  voiceMeta?: VoiceNoteMeta;
+  compact?: boolean;
+  onOpenWith?: () => Promise<void>;
+  onSave?: () => Promise<void>;
 }
 
 const RATES = [1, 1.5, 2] as const;
@@ -16,13 +19,17 @@ export const AudioMessagePlayer: React.FC<AudioMessagePlayerProps> = ({
   src,
   fileName,
   size,
+  voiceMeta,
+  compact,
   onOpenWith,
   onSave,
 }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
+  const [duration, setDuration] = useState(() =>
+    voiceMeta?.durationMs ? voiceMeta.durationMs / 1000 : 0
+  );
   const [rateIndex, setRateIndex] = useState(0);
   const [playbackError, setPlaybackError] = useState(false);
 
@@ -81,7 +88,16 @@ export const AudioMessagePlayer: React.FC<AudioMessagePlayerProps> = ({
     }
   };
 
-  const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const seekToRatio = (ratio: number) => {
+    const audio = audioRef.current;
+    const total = duration > 0 ? duration : (voiceMeta?.durationMs || 0) / 1000;
+    if (!audio || total <= 0) return;
+    const next = Math.max(0, Math.min(total, ratio * total));
+    audio.currentTime = next;
+    setCurrentTime(next);
+  };
+
+  const handleSeekInput = (e: React.ChangeEvent<HTMLInputElement>) => {
     const next = Number(e.target.value);
     const audio = audioRef.current;
     if (audio && Number.isFinite(next)) {
@@ -98,10 +114,13 @@ export const AudioMessagePlayer: React.FC<AudioMessagePlayerProps> = ({
     }
   };
 
-  const maxDuration = duration > 0 ? duration : 100;
+  const totalDuration = duration > 0 ? duration : (voiceMeta?.durationMs || 0) / 1000;
+  const progressRatio = totalDuration > 0 ? Math.min(1, currentTime / totalDuration) : 0;
+  const peaks = voiceMeta?.waveformPeaks;
+  const isVoiceNote = Boolean(peaks && peaks.length > 0);
 
   return (
-    <div className="w-full min-w-[235px] sm:min-w-[272px] rounded-xl bg-[#090B0E]/75 border border-[#232A35] p-3 space-y-2.5">
+    <div className="w-full min-w-[235px] sm:min-w-[276px] rounded-xl bg-[#090B0E]/75 border border-[#232A35] p-3 space-y-2.5">
       <audio ref={audioRef} src={src} preload="metadata" />
 
       <div className="flex items-center gap-3">
@@ -116,59 +135,94 @@ export const AudioMessagePlayer: React.FC<AudioMessagePlayerProps> = ({
 
         <div className="min-w-0 flex-1 space-y-1.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-[#F3F5F8] truncate">{fileName}</span>
+            <span className="text-xs font-medium text-[#F3F5F8] truncate">
+              {isVoiceNote ? 'Voice note' : fileName}
+            </span>
             <button
               type="button"
               onClick={cycleRate}
-              className="px-1.5 py-0.5 rounded-md bg-[#171C24] border border-[#232A35] text-[11px] font-mono text-[#E2A43B] shrink-0 cursor-pointer"
+              className="px-1.5 py-0.5 rounded-md bg-[#171C24] border border-[#232A35] text-[11px] font-mono tabular-nums text-[#E2A43B] shrink-0 cursor-pointer"
               aria-label="Change playback speed"
             >
-              {RATES[rateIndex]}x
+              {RATES[rateIndex]}×
             </button>
           </div>
 
-          <input
-            type="range"
-            min={0}
-            max={maxDuration}
-            step={0.05}
-            value={Math.min(currentTime, maxDuration)}
-            onChange={handleSeek}
-            aria-label={`Seek ${fileName}`}
-            className="w-full h-1.5 accent-[#E2A43B] cursor-pointer"
-          />
+          {isVoiceNote && peaks ? (
+            <div
+              role="slider"
+              aria-label="Scrub voice note waveform"
+              aria-valuemin={0}
+              aria-valuemax={Math.round(totalDuration)}
+              aria-valuenow={Math.round(currentTime)}
+              tabIndex={0}
+              onClick={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const ratio = (e.clientX - rect.left) / Math.max(1, rect.width);
+                seekToRatio(ratio);
+              }}
+              className="h-8 w-full flex items-center gap-[2px] cursor-pointer select-none"
+            >
+              {peaks.map((pk, idx) => {
+                const barRatio = (idx + 0.5) / peaks.length;
+                const played = barRatio <= progressRatio;
+                return (
+                  <span
+                    key={idx}
+                    className={`flex-1 rounded-full transition-colors ${
+                      played ? 'bg-[#E2A43B]' : 'bg-[#2C3544] hover:bg-[#3D495D]'
+                    }`}
+                    style={{ height: `${Math.max(18, Math.min(100, pk))}%` }}
+                  />
+                );
+              })}
+            </div>
+          ) : (
+            <input
+              type="range"
+              min={0}
+              max={totalDuration > 0 ? totalDuration : 100}
+              step={0.05}
+              value={Math.min(currentTime, totalDuration > 0 ? totalDuration : 100)}
+              onChange={handleSeekInput}
+              aria-label={`Seek ${fileName}`}
+              className="w-full h-1.5 accent-[#E2A43B] cursor-pointer"
+            />
+          )}
 
-          <div className="flex items-center justify-between text-[11px] text-[#8C96A6] tabular-nums">
+          <div className="flex items-center justify-between text-[11px] text-[#8C96A6] font-mono tabular-nums">
             <span>
               {playbackError
-                ? 'Format unsupported in browser'
-                : `${formatAudioDuration(currentTime)} / ${formatAudioDuration(duration)}`}
+                ? 'Unsupported audio format'
+                : `${formatAudioDuration(currentTime)} / ${formatAudioDuration(totalDuration)}`}
             </span>
             <span>{formatMediaBytes(size)}</span>
           </div>
         </div>
       </div>
 
-      <div className="pt-2 border-t border-[#232A35]/80 flex items-center justify-end gap-2">
-        <button
-          type="button"
-          onClick={() => void onOpenWith()}
-          className="min-h-[36px] px-2.5 rounded-lg bg-[#171C24] hover:bg-[#1E2530] border border-[#232A35] text-[11px] font-medium text-[#F3F5F8] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-          aria-label={`Open ${fileName} with device apps`}
-        >
-          <ExternalLink className="w-3.5 h-3.5 text-[#E2A43B]" />
-          <span>Open With</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => void onSave()}
-          className="min-h-[36px] px-2.5 rounded-lg bg-[#171C24] hover:bg-[#1E2530] border border-[#232A35] text-[11px] font-medium text-[#C8D0DC] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-          aria-label={`Save ${fileName}`}
-        >
-          <Download className="w-3.5 h-3.5" />
-          <span>Save</span>
-        </button>
-      </div>
+      {!compact && onOpenWith && onSave && (
+        <div className="pt-2 border-t border-[#232A35]/80 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={() => void onOpenWith()}
+            className="min-h-[36px] px-2.5 rounded-lg bg-[#171C24] hover:bg-[#1E2530] border border-[#232A35] text-[11px] font-medium text-[#F3F5F8] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            aria-label={`Open ${fileName} with device apps`}
+          >
+            <ExternalLink className="w-3.5 h-3.5 text-[#E2A43B]" />
+            <span>Open With</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void onSave()}
+            className="min-h-[36px] px-2.5 rounded-lg bg-[#171C24] hover:bg-[#1E2530] border border-[#232A35] text-[11px] font-medium text-[#C8D0DC] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            aria-label={`Save ${fileName}`}
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Save</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 };

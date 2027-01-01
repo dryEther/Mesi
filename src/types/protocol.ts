@@ -1,3 +1,5 @@
+export const SAVED_VAULT_PEER_ID = '__saved_vault__';
+
 export interface UserPublicKeyBundle {
   ed25519PublicKey: string; // Base64 32 bytes
   mlDsa65PublicKey: string; // Base64 1952 bytes (FIPS 204 ML-DSA-65)
@@ -119,9 +121,22 @@ export type MediaTransferState =
   | 'downloaded'
   | 'failed';
 
+export interface VoiceNoteMeta {
+  durationMs: number;
+  waveformPeaks: number[]; // Normalized 0..100 amplitude peaks (32–48 bars)
+}
+
+export interface EncryptedOutboxRef {
+  blobId: string;
+  blobUrl: string;
+  fileKeyB64: string;
+  nonceB64: string;
+  provider: 'r2' | 's3' | 'fs';
+}
+
 /**
- * Sender-Hosted On-Demand Media Metadata (0 bytes stored on Cloudflare Workers!).
- * Full encrypted bytes live on the sender's device and stream P2P/TURN when requested.
+ * Sender-Hosted On-Demand Media Metadata (0 bytes stored on Cloudflare Workers by default!).
+ * Full encrypted bytes live on the sender's device and stream P2P / encrypted fallback when requested.
  */
 export interface MediaAttachmentMeta {
   fileId: string;
@@ -131,14 +146,81 @@ export interface MediaAttachmentMeta {
   sha256: string;
   thumbDataUrl?: string; // Tiny preview thumbnail for images (< 8 KB)
   transferState: MediaTransferState;
+  voiceMeta?: VoiceNoteMeta;
+  outboxRef?: EncryptedOutboxRef;
 }
 
+export interface MessageReplyRef {
+  messageId: string;
+  senderName: string;
+  preview: string;
+  kind?: MessageRecord['kind'];
+}
+
+export interface PollOption {
+  id: string;
+  text: string;
+}
+
+export interface PollState {
+  pollId: string;
+  question: string;
+  options: PollOption[];
+  multiSelect: boolean;
+  anonymous: boolean;
+  closed: boolean;
+  createdByUserId: string;
+  votes: Record<string, string[]>; // userId -> optionIds[]
+}
+
+export interface GroupMemberRef {
+  userId: string;
+  handle: string;
+  homeRelayUrl: string;
+  displayName: string;
+  avatarDataUrl?: string;
+  userPublicKeys?: UserPublicKeyBundle;
+  deliveryToken?: string;
+}
+
+export interface GroupRecord {
+  groupId: string; // e.g. "grp_<hex>"
+  name: string;
+  description?: string;
+  epoch: number;
+  epochKeyB64: string; // 256-bit AES-GCM group key rotated on member add/remove
+  adminUserIds: string[];
+  members: GroupMemberRef[];
+  muted?: boolean;
+  defaultBurnAfterSec?: number;
+  unreadCount: number;
+  lastMessagePreview?: string;
+  lastMessageAt?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/**
+ * Extended Sealed-Sender Inner Envelope Content.
+ * Real-time voice/video calling is formally deferred to future native clients
+ * (see docs/ARCHITECTURE_ROADMAP.md); legacy incoming call/probe envelopes are
+ * silently acknowledged and ignored so ratchets never desynchronize.
+ */
 export type DecryptedEnvelopeContent =
   | {
       kind: 'chat';
       messageId: string;
       text: string;
       timestamp: number;
+      replyTo?: MessageReplyRef;
+      burnAfterSec?: number;
+      silent?: boolean;
+      viewOnce?: boolean;
+      unlockAt?: number;
+      forwarded?: boolean;
+      groupId?: string;
+      groupEpoch?: number;
+      mentions?: string[]; // mentioned userIds or handles
     }
   | {
       kind: 'media_offer';
@@ -146,6 +228,14 @@ export type DecryptedEnvelopeContent =
       caption?: string;
       media: Omit<MediaAttachmentMeta, 'transferState'>;
       timestamp: number;
+      replyTo?: MessageReplyRef;
+      burnAfterSec?: number;
+      silent?: boolean;
+      viewOnce?: boolean;
+      unlockAt?: number;
+      forwarded?: boolean;
+      groupId?: string;
+      groupEpoch?: number;
     }
   | {
       kind: 'media_request';
@@ -212,74 +302,112 @@ export type DecryptedEnvelopeContent =
   | {
       kind: 'typing';
       isTyping: boolean;
+      groupId?: string;
       timestamp: number;
     }
   | {
-      kind: 'call_ring';
-      callId: string;
-      mode: 'audio' | 'video';
-      mediaKeyB64: string;
-      preferredPath?: 'mesh' | 'lan' | 'stun' | 'turn' | null;
+      kind: 'reaction';
+      messageId: string;
+      emoji: string;
+      action: 'add' | 'remove';
+      groupId?: string;
       timestamp: number;
     }
   | {
-      kind: 'call_accept';
-      callId: string;
+      kind: 'message_edit';
+      messageId: string;
+      newText: string;
+      groupId?: string;
       timestamp: number;
     }
   | {
-      kind: 'call_offer';
-      callId: string;
-      mode: 'audio' | 'video';
-      sdp: string;
-      mediaKeyB64: string;
-      isIceRestart?: boolean;
+      kind: 'message_delete';
+      messageId: string;
+      groupId?: string;
       timestamp: number;
     }
   | {
-      kind: 'call_answer';
-      callId: string;
-      sdp: string;
+      kind: 'timer_update';
+      burnAfterSec: number;
+      groupId?: string;
       timestamp: number;
     }
   | {
-      kind: 'call_ice';
-      callId: string;
-      candidate: RTCIceCandidateInit;
+      kind: 'view_once_opened';
+      messageId: string;
+      groupId?: string;
       timestamp: number;
     }
   | {
-      kind: 'call_ice_batch';
-      callId: string;
-      candidates: RTCIceCandidateInit[];
+      kind: 'checklist_toggle';
+      messageId: string;
+      itemIndex: number;
+      checked: boolean;
+      groupId?: string;
       timestamp: number;
     }
   | {
-      kind: 'call_end';
-      callId: string;
-      reason: 'hangup' | 'declined' | 'busy' | 'missed';
+      kind: 'poll_create';
+      messageId: string;
+      pollId: string;
+      question: string;
+      options: PollOption[];
+      multiSelect: boolean;
+      anonymous: boolean;
+      groupId?: string;
+      burnAfterSec?: number;
+      silent?: boolean;
       timestamp: number;
     }
   | {
-      kind: 'path_probe_offer';
-      probeId: string;
-      sdp: string;
-      turnEnabled: boolean;
-      callProto?: number;
+      kind: 'poll_vote';
+      messageId: string;
+      pollId: string;
+      optionIds: string[];
+      groupId?: string;
       timestamp: number;
     }
   | {
-      kind: 'path_probe_answer';
-      probeId: string;
-      sdp: string;
-      turnEnabled: boolean;
-      callProto?: number;
+      kind: 'poll_close';
+      messageId: string;
+      pollId: string;
+      groupId?: string;
       timestamp: number;
     }
   | {
-      kind: 'path_probe_ice';
-      probeId: string;
-      candidate: RTCIceCandidateInit;
+      kind: 'pin_update';
+      messageId: string;
+      pinned: boolean;
+      groupId?: string;
+      timestamp: number;
+    }
+  | {
+      kind: 'group_create';
+      groupId: string;
+      name: string;
+      description?: string;
+      epoch: number;
+      epochKeyB64: string;
+      adminUserIds: string[];
+      members: GroupMemberRef[];
+      burnAfterSec?: number;
+      timestamp: number;
+    }
+  | {
+      kind: 'group_update';
+      groupId: string;
+      name: string;
+      description?: string;
+      epoch: number;
+      epochKeyB64: string;
+      adminUserIds: string[];
+      members: GroupMemberRef[];
+      actionText: string;
+      timestamp: number;
+    }
+  | {
+      kind: 'group_leave';
+      groupId: string;
       timestamp: number;
     }
   | {
@@ -313,8 +441,8 @@ export interface SealedInnerPayload {
   senderUserPublicKeys: UserPublicKeyBundle;
   senderDeviceCert: DevicePublicKeyBundle;
   senderMailboxId: string;
-  senderDeliveryToken?: string; // Exchanged inside PQ-encrypted envelope so replies bypass public lookup
-  senderAvatarDataUrl?: string; // Included on initial handshake so contacts see your profile picture
+  senderDeliveryToken?: string;
+  senderAvatarDataUrl?: string;
   signature: string;
   content: DecryptedEnvelopeContent;
 }
@@ -336,8 +464,10 @@ export interface ContactRecord {
   safetyNumber: string;
   verified: boolean;
   keyChangedWarning?: boolean;
-  deliveryToken?: string; // Recipient's cryptographic access key (from QR/invite or verified reply)
+  deliveryToken?: string;
   devices: ContactDeviceRef[];
+  defaultBurnAfterSec?: number;
+  muted?: boolean;
   unreadCount: number;
   lastMessagePreview?: string;
   lastMessageAt?: number;
@@ -346,20 +476,41 @@ export interface ContactRecord {
 
 export type MessageStatus = 'queued' | 'stored' | 'delivered' | 'read' | 'failed';
 
+export interface MessageCryptoMeta {
+  cipher: string;
+  storedAt?: number;
+  deliveredAt?: number;
+  readAt?: number;
+  senderDeviceId?: string;
+}
+
 export interface MessageRecord {
   id: string;
-  peerUserId: string;
+  peerUserId: string; // Contact userId, groupId ("grp_..."), or SAVED_VAULT_PEER_ID
   senderUserId: string;
+  senderDisplayName?: string;
   direction: 'outgoing' | 'incoming';
-  kind: 'text' | 'media' | 'call_log';
+  kind: 'text' | 'media' | 'voice' | 'poll' | 'system';
   text: string;
   media?: MediaAttachmentMeta;
-  callMeta?: {
-    callId: string;
-    mode: 'audio' | 'video';
-    outcome: 'completed' | 'missed' | 'declined' | 'outgoing';
-    durationSec?: number;
-  };
+  replyTo?: MessageReplyRef;
+  reactions?: Record<string, string[]>; // emoji -> userIds[]
+  editedAt?: number;
+  deleted?: boolean;
+  forwarded?: boolean;
+  pinned?: boolean;
+  starred?: boolean;
+  silent?: boolean;
+  burnAfterSec?: number;
+  expiresAt?: number;
+  viewOnce?: boolean;
+  viewOnceOpenedAt?: number;
+  viewOnceConsumed?: boolean;
+  unlockAt?: number;
+  poll?: PollState;
+  checklistState?: Record<number, boolean>;
+  mentions?: string[];
+  cryptoMeta?: MessageCryptoMeta;
   status: MessageStatus;
   timestamp: number;
 }
@@ -370,24 +521,37 @@ export interface OutboxRecord {
   targetUserId: string;
   targetHandle: string;
   targetRelayUrl: string;
-  priority: 'normal' | 'call';
+  priority: 'normal';
   content: DecryptedEnvelopeContent;
   attempts: number;
   nextRetryAt: number;
   createdAt: number;
 }
 
-export interface CallLogRecord {
+export interface ScheduledMessageRecord {
   id: string;
-  peerUserId: string;
-  peerName: string;
-  peerFullHandle: string;
-  direction: 'incoming' | 'outgoing';
-  mode: 'audio' | 'video';
-  outcome: 'completed' | 'missed' | 'declined';
-  durationSec: number;
-  timestamp: number;
+  targetThreadId: string; // Contact userId or groupId
+  isGroup: boolean;
+  text: string;
+  sendAt: number;
+  silent?: boolean;
+  burnAfterSec?: number;
+  viewOnce?: boolean;
+  replyTo?: MessageReplyRef;
+  createdAt: number;
 }
+
+export interface VaultLockConfig {
+  enabled: boolean;
+  saltB64: string;
+  pinHashB64: string;
+  duressSaltB64?: string;
+  duressPinHashB64?: string;
+  autoLockMs: number; // 0 = immediate on hidden, 60000 = 1m, 300000 = 5m, 900000 = 15m, -1 = manual only
+  updatedAt: number;
+}
+
+export type MediaOutboxProvider = 'none' | 'r2' | 's3' | 'fs';
 
 export interface RelayCapabilities {
   url: string;
@@ -397,17 +561,18 @@ export interface RelayCapabilities {
   mode: 'open' | 'invite-only';
   pushEnabled: boolean;
   vapidPublicKey: string | null;
-  turnEnabled: boolean;
-  turnCallsOnly?: boolean;
-  turnCapGb?: number | null;
-  turnUsedGb?: number;
-  turnCapReached?: boolean;
   federatedForwarding: boolean;
   privateByDefault?: boolean;
   maxEnvelopeBytes: number;
   shards: number;
   reachable: boolean;
   latencyMs?: number;
+  // Optional host-controlled encrypted offline media outbox (off by default)
+  mediaOutboxEnabled?: boolean;
+  mediaOutboxProvider?: MediaOutboxProvider;
+  mediaOutboxMaxFileMb?: number;
+  mediaOutboxTtlHours?: number;
+  mediaOutboxMonthlyCapGb?: number | null;
 }
 
 export interface VaultBackupSnapshot {
@@ -427,6 +592,16 @@ export interface VaultBackupSnapshot {
     verified: boolean;
   }>;
   updatedAt: number;
+}
+
+export interface EncryptedVaultArchiveV1 {
+  format: 'meshvault-archive';
+  v: 1;
+  exportedAt: number;
+  saltB64: string;
+  iterations: number;
+  nonce: string;
+  ciphertext: string;
 }
 
 export interface InvitePayloadV2 {

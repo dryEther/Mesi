@@ -1,6 +1,7 @@
 import type {
   EncryptedBlobPayload,
   LocalDeviceSecrets,
+  MediaOutboxProvider,
   OneTimePrekeyPublic,
   RelayCapabilities,
   RemoteUserBundle,
@@ -31,6 +32,11 @@ function safeOrigin(relayUrl: string): string {
   return norm;
 }
 
+function parseOutboxProvider(raw: unknown): MediaOutboxProvider {
+  if (raw === 'r2' || raw === 's3' || raw === 'fs') return raw;
+  return 'none';
+}
+
 export async function fetchRelayCapabilities(relayUrl: string): Promise<RelayCapabilities> {
   const origin = safeOrigin(relayUrl);
   const start = performance.now();
@@ -49,12 +55,13 @@ export async function fetchRelayCapabilities(relayUrl: string): Promise<RelayCap
         mode: 'open',
         pushEnabled: false,
         vapidPublicKey: null,
-        turnEnabled: false,
         federatedForwarding: false,
         maxEnvelopeBytes: 262_144,
         shards: 1,
         reachable: true,
         latencyMs,
+        mediaOutboxEnabled: false,
+        mediaOutboxProvider: 'none',
       };
     }
 
@@ -66,22 +73,24 @@ export async function fetchRelayCapabilities(relayUrl: string): Promise<RelayCap
       mode: data.mode === 'invite-only' ? 'invite-only' : 'open',
       pushEnabled: Boolean(data.pushEnabled),
       vapidPublicKey: data.vapidPublicKey || null,
-      turnEnabled: Boolean(data.turnEnabled),
-      turnCallsOnly: data.turnCallsOnly !== false,
-      turnCapGb:
-        data.turnCapGb === null
-          ? null
-          : typeof data.turnCapGb === 'number'
-            ? data.turnCapGb
-            : undefined,
-      turnUsedGb: typeof data.turnUsedGb === 'number' ? data.turnUsedGb : 0,
-      turnCapReached: Boolean(data.turnCapReached),
       federatedForwarding: Boolean(data.federatedForwarding),
       privateByDefault: Boolean(data.privateByDefault),
       maxEnvelopeBytes: Number(data.maxEnvelopeBytes || 262_144),
       shards: Number(data.shards || 64),
       reachable: true,
       latencyMs,
+      mediaOutboxEnabled: Boolean(data.mediaOutboxEnabled),
+      mediaOutboxProvider: parseOutboxProvider(data.mediaOutboxProvider),
+      mediaOutboxMaxFileMb:
+        typeof data.mediaOutboxMaxFileMb === 'number' ? data.mediaOutboxMaxFileMb : 25,
+      mediaOutboxTtlHours:
+        typeof data.mediaOutboxTtlHours === 'number' ? data.mediaOutboxTtlHours : 168,
+      mediaOutboxMonthlyCapGb:
+        data.mediaOutboxMonthlyCapGb === null
+          ? null
+          : typeof data.mediaOutboxMonthlyCapGb === 'number'
+            ? data.mediaOutboxMonthlyCapGb
+            : undefined,
     };
   } catch {
     return {
@@ -92,11 +101,12 @@ export async function fetchRelayCapabilities(relayUrl: string): Promise<RelayCap
       mode: 'open',
       pushEnabled: false,
       vapidPublicKey: null,
-      turnEnabled: false,
       federatedForwarding: false,
       maxEnvelopeBytes: 262_144,
       shards: 0,
       reachable: false,
+      mediaOutboxEnabled: false,
+      mediaOutboxProvider: 'none',
     };
   }
 }
@@ -237,12 +247,6 @@ export async function uploadPrekeys(params: {
   return Number(data.remainingOneTimePrekeys ?? 0);
 }
 
-/**
- * Single-Worker Client Model:
- * Fetches a contact's signed public key bundle strictly through the user's OWN Home Worker.
- * If the contact lives on another federated Worker, our Home Worker fetches it server-to-server
- * (hiding our IP address while our device still verifies all Ed25519 + ML-DSA-65 signatures locally!).
- */
 export async function fetchUserBundleViaHomeRelay(params: {
   homeRelayUrl: string;
   targetRelayUrl: string;
@@ -284,12 +288,6 @@ export async function fetchUserBundleViaHomeRelay(params: {
   };
 }
 
-/**
- * Worker-to-Worker Federated Outbox Forwarding:
- * Hands the opaque Sealed Sender envelope strictly to the user's OWN Home Worker.
- * Our Home Worker delivers locally (same Worker) or forwards server-to-server to the
- * recipient's Worker B (with durable SQLite retry queue if Worker B is momentarily offline!).
- */
 export async function forwardEnvelopeViaHomeRelay(params: {
   homeRelayUrl: string;
   localDevice: LocalDeviceSecrets;
@@ -297,7 +295,7 @@ export async function forwardEnvelopeViaHomeRelay(params: {
   targetMailboxId: string;
   deliveryToken?: string;
   envelope: SealedSenderEnvelope;
-  priority: 'normal' | 'call';
+  priority?: 'normal';
   envelopeId: string;
 }): Promise<{ id: string; deliveredLive?: boolean; pushed?: boolean; queuedForFederation?: boolean }> {
   const homeOrigin = safeOrigin(params.homeRelayUrl);
@@ -319,7 +317,7 @@ export async function forwardEnvelopeViaHomeRelay(params: {
         targetMailboxId: params.targetMailboxId,
         deliveryToken: params.deliveryToken || '',
         envelopeId: params.envelopeId,
-        priority: params.priority,
+        priority: params.priority ?? 'normal',
         payload: JSON.stringify(params.envelope),
         ts,
         sig,
@@ -337,7 +335,7 @@ export async function forwardEnvelopeViaHomeRelay(params: {
 
 export interface IncomingRawEnvelope {
   id: string;
-  priority: 'normal' | 'call';
+  priority: 'normal';
   createdAt: number;
   payload: string;
 }
@@ -471,88 +469,11 @@ export async function downloadEncryptedVaultBackup(
   return resp.json();
 }
 
-export interface TurnCredentialsResponse {
-  turnConfigured: boolean;
-  turnBlockedReason?:
-    | 'calls_only'
-    | 'disabled_by_host'
-    | 'not_configured'
-    | 'monthly_cap_reached'
-    | 'rate_limited';
-  monthlyCapGb?: number | null;
-  monthlyUsedGb?: number;
-  provider: string;
-  ttl: number;
-  iceServers: RTCIceServer[];
-}
-
+// Used solely by SenderHostedMediaEngine for direct WebRTC DataChannel file transfers
 export const FREE_STUN_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.cloudflare.com:3478' },
   { urls: 'stun:stun.l.google.com:19302' },
 ];
-
-export async function fetchTurnCredentials(
-  homeRelayUrl: string,
-  device: LocalDeviceSecrets
-): Promise<TurnCredentialsResponse> {
-  const origin = safeOrigin(homeRelayUrl);
-  const ts = Date.now();
-  const sig = signEd25519Message(
-    `meshvault-turn-v2:${device.mailboxId}:${ts}`,
-    device.ed25519SecretKey
-  );
-  try {
-    const resp = await fetchWithTimeout(`${origin}/v1/turn-credentials`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        mailboxId: device.mailboxId,
-        purpose: 'call',
-        ts,
-        sig,
-      }),
-    });
-    if (resp.ok) return await resp.json();
-  } catch {
-    // Graceful STUN fallback
-  }
-  return {
-    turnConfigured: false,
-    turnBlockedReason: 'not_configured',
-    provider: 'stun-fallback',
-    ttl: 900,
-    iceServers: FREE_STUN_ICE_SERVERS,
-  };
-}
-
-export async function reportTurnUsageBytes(
-  homeRelayUrl: string,
-  device: LocalDeviceSecrets,
-  bytes: number
-): Promise<void> {
-  const safeBytes = Math.max(0, Math.floor(bytes));
-  if (safeBytes <= 0) return;
-  const origin = safeOrigin(homeRelayUrl);
-  const ts = Date.now();
-  const sig = signEd25519Message(
-    `meshvault-turn-usage-v2:${device.mailboxId}:${safeBytes}:${ts}`,
-    device.ed25519SecretKey
-  );
-  await fetchWithTimeout(
-    `${origin}/v1/turn-usage`,
-    {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        mailboxId: device.mailboxId,
-        bytes: safeBytes,
-        ts,
-        sig,
-      }),
-    },
-    6000
-  ).catch(() => {});
-}
 
 export function buildAuthenticatedWsUrl(
   homeRelayUrl: string,
