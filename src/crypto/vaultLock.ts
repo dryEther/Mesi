@@ -79,6 +79,23 @@ export async function wrapLocalDekWithPin(
 }
 
 /**
+ * Unwraps the raw 256-bit local DEK bytes using the Vault PIN.
+ * Callers MUST immediately zero the returned Uint8Array after wrapping or importing.
+ */
+export async function unwrapRawLocalDekWithPin(
+  wrapped: WrappedDekBlob,
+  pin: string
+): Promise<Uint8Array<ArrayBuffer>> {
+  const salt = fromBase64(wrapped.saltB64);
+  const nonce = fromBase64(wrapped.nonceB64);
+  const ct = fromBase64(wrapped.ciphertextB64);
+  const iterations = Math.max(100_000, Math.min(500_000, wrapped.iterations || WRAP_PBKDF2_ITERATIONS));
+  const kek = await derivePbkdf2AesKey(pin.trim(), salt, iterations);
+  const rawBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, kek, ct);
+  return new Uint8Array(rawBuf);
+}
+
+/**
  * Unwraps the local Database Encryption Key (DEK) in memory using the user's Vault PIN.
  * Returns a non-extractable AES-256-GCM CryptoKey that lives strictly in RAM.
  */
@@ -86,16 +103,15 @@ export async function unwrapLocalDekWithPin(
   wrapped: WrappedDekBlob,
   pin: string
 ): Promise<CryptoKey> {
-  const salt = fromBase64(wrapped.saltB64);
-  const nonce = fromBase64(wrapped.nonceB64);
-  const ct = fromBase64(wrapped.ciphertextB64);
-  const iterations = Math.max(100_000, Math.min(500_000, wrapped.iterations || WRAP_PBKDF2_ITERATIONS));
-  const kek = await derivePbkdf2AesKey(pin.trim(), salt, iterations);
-  const rawBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, kek, ct);
-  return crypto.subtle.importKey('raw', rawBuf, { name: 'AES-GCM', length: 256 }, false, [
-    'encrypt',
-    'decrypt',
-  ]);
+  const raw = await unwrapRawLocalDekWithPin(wrapped, pin);
+  try {
+    return await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM', length: 256 }, false, [
+      'encrypt',
+      'decrypt',
+    ]);
+  } finally {
+    raw.fill(0);
+  }
 }
 
 export async function createVaultLockConfig(params: {

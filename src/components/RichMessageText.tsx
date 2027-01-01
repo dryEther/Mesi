@@ -7,6 +7,7 @@ interface RichMessageTextProps {
   checklistState?: Record<number, boolean>;
   onToggleChecklist?: (itemIndex: number, checked: boolean) => void;
   highlightQuery?: string;
+  textSizeClass?: string;
 }
 
 const SpoilerSpan: React.FC<{ text: string }> = ({ text }) => {
@@ -191,6 +192,7 @@ export const RichMessageText: React.FC<RichMessageTextProps> = ({
   checklistState,
   onToggleChecklist,
   highlightQuery,
+  textSizeClass,
 }) => {
   if (!highlightQuery && isJumboEmojiOnly(text)) {
     return (
@@ -248,7 +250,7 @@ export const RichMessageText: React.FC<RichMessageTextProps> = ({
             <Square className="w-4 h-4 text-[var(--mv-text-muted)] group-hover:text-[var(--mv-text)] shrink-0 mt-0.5" />
           )}
           <span
-            className={`text-[15px] leading-relaxed break-words ${
+            className={`${textSizeClass || 'text-[15px] leading-relaxed'} break-words ${
               isChecked ? 'line-through text-[var(--mv-text-muted)]' : 'text-[var(--mv-text)]'
             }`}
           >
@@ -288,5 +290,5 @@ export const RichMessageText: React.FC<RichMessageTextProps> = ({
     i += 1;
   }
 
-  return <div className="text-[15px] leading-[1.55] space-y-0.5">{blocks}</div>;
+  return <div className={`${textSizeClass || 'text-[15px] leading-[1.55]'} space-y-0.5`}>{blocks}</div>;
 };

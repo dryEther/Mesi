@@ -1,0 +1,17 @@
+{
+  "name": "meshvault-relay-node",
+  "version": "2.4.0",
+  "private": true,
+  "description": "Standalone self-hosted Node.js + SQLite runner for the MeshVault Federated Relay",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "setup": "node setup.mjs",
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

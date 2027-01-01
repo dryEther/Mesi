@@ -1,0 +1,49 @@
+services:
+  relay:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: meshvault-relay
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PORT: "8787"
+      HOST: "0.0.0.0"
+      DATA_DIR: "/data"
+      TRUST_PROXY: "true"
+      RELAY_NAME: ${RELAY_NAME:-My MeshVault Relay}
+      RELAY_MODE: ${RELAY_MODE:-open}
+      RELAY_INVITE_CODE: ${RELAY_INVITE_CODE:-}
+      RELAY_ADMIN_SECRET: ${RELAY_ADMIN_SECRET:-}
+      MAILBOX_SHARDS: ${MAILBOX_SHARDS:-4}
+      TURN_MONTHLY_CAP_GB: ${TURN_MONTHLY_CAP_GB:-0}
+    ports:
+      - "${RELAY_PORT:-8787}:8787"
+    volumes:
+      - meshvault_relay_data:/data
+
+  # Optional: automatic Let's Encrypt HTTPS if you DO own a domain.
+  # Start with: docker compose --profile https up -d
+  caddy:
+    image: caddy:2-alpine
+    container_name: meshvault-relay-https
+    profiles: ["https"]
+    restart: unless-stopped
+    depends_on:
+      - relay
+    environment:
+      RELAY_DOMAIN: ${RELAY_DOMAIN:?Set RELAY_DOMAIN in .env to use the https profile}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - meshvault_caddy_data:/data
+      - meshvault_caddy_config:/config
+
+volumes:
+  meshvault_relay_data:
+  meshvault_caddy_data:
+  meshvault_caddy_config:

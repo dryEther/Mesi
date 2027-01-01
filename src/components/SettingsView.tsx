@@ -11,11 +11,14 @@ import {
   Download,
   Eye,
   EyeOff,
+  Fingerprint,
   FolderOpen,
   FolderSync,
   HardDrive,
+  Image as ImageIcon,
   KeyRound,
   Lock,
+  LogOut,
   Monitor,
   Moon,
   RefreshCw,
@@ -25,19 +28,24 @@ import {
   Smartphone,
   Sun,
   Trash2,
+  Type,
   Upload,
 } from 'lucide-react';
 import type {
   BackupSchedule,
   ContactRecord,
   EncryptedVaultArchiveV1,
+  LinkedDeviceSummary,
   LocalDeviceSecrets,
+  MessageTextSize,
   RelayCapabilities,
   UserIdentitySecrets,
   VaultLockConfig,
 } from '../types/protocol';
 import {
+  disableBiometricUnlock,
   disablePinWrappedVault,
+  enableBiometricUnlock,
   enableOrUpdatePinWrappedVault,
   encryptVaultBackupSnapshot,
   importFullVaultData,
@@ -45,6 +53,7 @@ import {
   type LocalAppSettings,
 } from '../storage/db';
 import { decryptVaultArchive } from '../crypto/vaultLock';
+import { isBiometricUnlockSupported } from '../crypto/biometricUnlock';
 import {
   disconnectBackupFolder,
   downloadEncryptedBackupFile,
@@ -56,6 +65,8 @@ import {
   type FolderPermissionStatus,
 } from '../storage/folderBackup';
 import {
+  listLinkedDevicesOnRelay,
+  revokeLinkedDeviceOnRelay,
   updateRelayPrivacySettings,
   uploadEncryptedVaultBackup,
 } from '../network/relayClient';
@@ -63,6 +74,11 @@ import { disableWebPushForDevice, enableWebPushForDevice } from '../network/push
 import { splitRecoveryWords } from '../crypto/seedPhrase';
 import { formatFullHandle, getRelayHost } from '../utils/inviteLink';
 import { cropAndCompressAvatar } from '../utils/mediaHelpers';
+import {
+  compressWallpaperImage,
+  getMessageTextSizeClass,
+  WALLPAPER_PRESETS,
+} from '../data/wallpapers';
 import type { ThemePreference } from '../hooks/useTheme';
 import { Avatar } from './Avatar';
 
@@ -87,7 +103,7 @@ interface SettingsViewProps {
   onArchiveImported: () => Promise<void>;
   onCheckAppUpdate: () => Promise<void>;
   updateCheckStatus: string;
-  onWipeVault: () => Promise<void>;
+  onWipeVault: (opts?: { releaseUsernameOnRelay?: boolean }) => Promise<void>;
 }
 
 const AUTO_LOCK_OPTIONS = [
@@ -155,6 +171,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [avatarBusy, setAvatarBusy] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [confirmWipe, setConfirmWipe] = useState(false);
+  const [releaseUsername, setReleaseUsername] = useState(false);
+  const [wipeBusy, setWipeBusy] = useState(false);
+  const [wipeError, setWipeError] = useState<string | null>(null);
 
   // Vault PIN & Theft Protection state
   const [showPinSetup, setShowPinSetup] = useState(false);
@@ -163,6 +182,68 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [autoLockMs, setAutoLockMs] = useState<number>(vaultLockConfig?.autoLockMs ?? 300_000);
   const [pinBusy, setPinBusy] = useState(false);
   const [pinNote, setPinNote] = useState<string | null>(null);
+
+  // Biometric unlock state
+  const [bioSupported, setBioSupported] = useState(false);
+  const [showBioPrompt, setShowBioPrompt] = useState(false);
+  const [bioCurrentPin, setBioCurrentPin] = useState('');
+  const [bioBusy, setBioBusy] = useState(false);
+  const [bioNote, setBioNote] = useState<string | null>(null);
+
+  // Linked Devices management state
+  const [linkedDevices, setLinkedDevices] = useState<LinkedDeviceSummary[]>([]);
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [devicesNote, setDevicesNote] = useState<string | null>(null);
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+
+  // Custom wallpaper upload ref
+  const wallpaperInputRef = useRef<HTMLInputElement | null>(null);
+  const [wallpaperBusy, setWallpaperBusy] = useState(false);
+  const [wallpaperNote, setWallpaperNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void isBiometricUnlockSupported().then((ok) => {
+      if (active) setBioSupported(ok);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const refreshLinkedDevices = async () => {
+    setDevicesLoading(true);
+    setDevicesNote(null);
+    try {
+      const res = await listLinkedDevicesOnRelay(identity);
+      if (res.unsupportedByRelay) {
+        setLinkedDevices([
+          {
+            mailboxId: localDevice.mailboxId,
+            deviceId: localDevice.deviceId,
+            label: localDevice.cert.label,
+            platform: localDevice.cert.os,
+            updatedAt: localDevice.cert.issuedAt,
+          },
+        ]);
+        setDevicesNote(
+          'Redeploy the latest relay worker to view and revoke other linked devices remotely.'
+        );
+      } else {
+        setLinkedDevices(res.devices);
+      }
+    } catch (err) {
+      setDevicesNote(err instanceof Error ? err.message : 'Could not load linked devices.');
+    } finally {
+      setDevicesLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void refreshLinkedDevices();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [identity.userId, identity.homeRelayUrl]);
 
   // Folder Backup & Archive Restore state
   const [folderStatus, setFolderStatus] = useState<FolderPermissionStatus>(
@@ -581,33 +662,139 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </button>
           </div>
 
-          <div className="pt-3 border-t border-[var(--mv-border)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="space-y-0.5">
-              <div className="text-sm font-semibold text-[var(--mv-text)] flex items-center gap-2">
-                <Smartphone className="w-4 h-4 text-[var(--mv-accent)]" />
-                <span>Use on Another Phone or Laptop</span>
+          <div className="pt-3 border-t border-[var(--mv-border)] space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="text-sm font-semibold text-[var(--mv-text)] flex items-center gap-2">
+                  <Smartphone className="w-4 h-4 text-[var(--mv-accent)]" />
+                  <span>Linked Devices</span>
+                </div>
+                <p className="text-xs text-[var(--mv-text-muted)]">
+                  Link another phone or laptop with a QR code, or revoke a lost device anytime.
+                </p>
               </div>
-              <p className="text-xs text-[var(--mv-text-muted)]">
-                Scan a quick QR code to sign into your account on a second device.
-              </p>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={devicesLoading}
+                  onClick={() => void refreshLinkedDevices()}
+                  aria-label="Refresh linked devices"
+                  className="min-h-[44px] min-w-[44px] rounded-xl bg-[var(--mv-surface-2)] hover:bg-[var(--mv-surface-hover)] text-[var(--mv-text-muted)] hover:text-[var(--mv-text)] inline-flex items-center justify-center cursor-pointer"
+                >
+                  <RefreshCw className={`w-4 h-4 ${devicesLoading ? 'animate-spin' : ''}`} />
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenLinkDevice}
+                  className="min-h-[44px] px-4 rounded-xl bg-[var(--mv-accent)] hover:bg-[var(--mv-accent-hover)] text-[var(--mv-accent-text)] text-xs font-semibold inline-flex items-center justify-center gap-2 transition active:scale-[0.98] cursor-pointer"
+                >
+                  <Smartphone className="w-4 h-4" />
+                  <span>Link Device</span>
+                </button>
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={onOpenLinkDevice}
-              className="min-h-[44px] px-4 rounded-xl bg-[var(--mv-accent)] hover:bg-[var(--mv-accent-hover)] text-[var(--mv-accent-text)] text-xs font-semibold inline-flex items-center justify-center gap-2 shrink-0 transition active:scale-[0.98] cursor-pointer"
-            >
-              <Smartphone className="w-4 h-4" />
-              <span>Link Device</span>
-            </button>
+
+            {devicesNote && (
+              <div className="text-xs text-[var(--mv-text-muted)] leading-relaxed">{devicesNote}</div>
+            )}
+
+            {linkedDevices.length > 0 && (
+              <div className="divide-y divide-[var(--mv-border)] rounded-xl bg-[var(--mv-bg)] border border-[var(--mv-border)] overflow-hidden">
+                {linkedDevices.map((dev) => {
+                  const isCurrent =
+                    dev.mailboxId.toLowerCase() === localDevice.mailboxId.toLowerCase();
+                  const isConfirming = confirmRevokeId === dev.mailboxId;
+                  const isRevoking = revokingId === dev.mailboxId;
+                  return (
+                    <div
+                      key={dev.mailboxId}
+                      className="px-3.5 py-3 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[var(--mv-text)] truncate">
+                          {dev.label || (isCurrent ? localDevice.cert.label : `Device ${dev.deviceId.slice(0, 6)}`)}
+                          {isCurrent ? ' · This device' : ''}
+                        </div>
+                        <div className="text-[11px] text-[var(--mv-text-muted)] truncate">
+                          {(dev.platform || (isCurrent ? localDevice.cert.os : 'Linked device'))} · Active{' '}
+                          {formatBackupTime(dev.updatedAt)}
+                        </div>
+                      </div>
+                      {!isCurrent && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {isConfirming ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isRevoking}
+                                onClick={async () => {
+                                  setRevokingId(dev.mailboxId);
+                                  setDevicesNote(null);
+                                  try {
+                                    const res = await revokeLinkedDeviceOnRelay(
+                                      identity,
+                                      dev.mailboxId
+                                    );
+                                    if (res.unsupportedByRelay) {
+                                      setDevicesNote(
+                                        'This relay server needs to be updated to support single-device revocation.'
+                                      );
+                                    } else {
+                                      setLinkedDevices(res.devices);
+                                      setDevicesNote(
+                                        'Device revoked. Its mailbox was purged and it will wipe automatically.'
+                                      );
+                                    }
+                                  } catch (err) {
+                                    setDevicesNote(
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Could not revoke device.'
+                                    );
+                                  } finally {
+                                    setRevokingId(null);
+                                    setConfirmRevokeId(null);
+                                  }
+                                }}
+                                className="min-h-[36px] px-3 rounded-lg bg-[var(--mv-danger)] text-white text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+                              >
+                                {isRevoking ? 'Revoking…' : 'Confirm'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isRevoking}
+                                onClick={() => setConfirmRevokeId(null)}
+                                className="min-h-[36px] px-2.5 rounded-lg bg-[var(--mv-surface-2)] text-[var(--mv-text)] text-[11px] font-medium cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRevokeId(dev.mailboxId)}
+                              className="min-h-[36px] px-3 rounded-lg bg-[var(--mv-danger-soft)] text-[var(--mv-danger)] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <LogOut className="w-3.5 h-3.5" />
+                              <span>Revoke</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </section>
 
-        {/* Appearance (Follow System / Light / Dark) */}
-        <section className="rounded-2xl bg-[var(--mv-surface)] border border-[var(--mv-border)] p-4 sm:p-5 space-y-3">
+        {/* Appearance (Theme, Text Size & Chat Wallpaper) */}
+        <section className="rounded-2xl bg-[var(--mv-surface)] border border-[var(--mv-border)] p-4 sm:p-5 space-y-4">
           <div className="space-y-0.5">
             <div className="text-sm font-semibold text-[var(--mv-text)]">Appearance</div>
             <p className="text-xs text-[var(--mv-text-muted)]">
-              Follows your phone or computer theme automatically, or pick your favorite.
+              Theme, message text size, and custom chat wallpapers.
             </p>
           </div>
           <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-[var(--mv-surface-2)]">
@@ -636,6 +823,167 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               );
             })}
           </div>
+
+          {/* Message Text Size */}
+          <div className="pt-3 border-t border-[var(--mv-border)] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-[var(--mv-text)] flex items-center gap-1.5">
+                <Type className="w-3.5 h-3.5 text-[var(--mv-accent)]" />
+                <span>Message Text Size</span>
+              </div>
+              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--mv-surface-2)]">
+                {(
+                  [
+                    { id: 'small', label: 'Small' },
+                    { id: 'medium', label: 'Normal' },
+                    { id: 'large', label: 'Large' },
+                  ] as Array<{ id: MessageTextSize; label: string }>
+                ).map(({ id, label }) => {
+                  const active = (settings.textSize || 'medium') === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => void onUpdateSettings({ ...settings, textSize: id })}
+                      className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                        active
+                          ? 'bg-[var(--mv-surface)] text-[var(--mv-text)] shadow-sm'
+                          : 'text-[var(--mv-text-muted)] hover:text-[var(--mv-text)]'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[var(--mv-bg)] border border-[var(--mv-border)] p-3 flex justify-end">
+              <div
+                className={`px-3.5 py-2 rounded-2xl rounded-br-md bg-[var(--mv-bubble-me)] border border-[var(--mv-bubble-me-border)] text-[var(--mv-text)] ${getMessageTextSizeClass(
+                  settings.textSize || 'medium'
+                )}`}
+              >
+                Preview: Messages look clear and comfortable at this size.
+              </div>
+            </div>
+          </div>
+
+          {/* Chat Wallpaper */}
+          <div className="pt-3 border-t border-[var(--mv-border)] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-[var(--mv-text)] flex items-center gap-1.5">
+                <ImageIcon className="w-3.5 h-3.5 text-[var(--mv-accent)]" />
+                <span>Chat Wallpaper</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  ref={wallpaperInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file) return;
+                    setWallpaperBusy(true);
+                    setWallpaperNote(null);
+                    try {
+                      const dataUrl = await compressWallpaperImage(file);
+                      await onUpdateSettings({
+                        ...settings,
+                        chatWallpaper: 'custom',
+                        customWallpaperDataUrl: dataUrl,
+                      });
+                      setWallpaperNote('Custom photo wallpaper saved.');
+                    } catch (err) {
+                      setWallpaperNote(
+                        err instanceof Error ? err.message : 'Could not set wallpaper photo.'
+                      );
+                    } finally {
+                      setWallpaperBusy(false);
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={wallpaperBusy}
+                  onClick={() => wallpaperInputRef.current?.click()}
+                  className="min-h-[34px] px-3 rounded-lg bg-[var(--mv-surface-2)] hover:bg-[var(--mv-surface-hover)] text-xs font-semibold text-[var(--mv-text)] inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>{wallpaperBusy ? 'Saving…' : 'Custom Photo'}</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+              {WALLPAPER_PRESETS.map((preset) => {
+                const active = (settings.chatWallpaper || 'default') === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() =>
+                      void onUpdateSettings({ ...settings, chatWallpaper: preset.id })
+                    }
+                    className={`rounded-xl p-1.5 border text-left transition cursor-pointer ${
+                      active
+                        ? 'border-[var(--mv-accent)] ring-1 ring-[var(--mv-accent)]'
+                        : 'border-[var(--mv-border)] hover:border-[var(--mv-text-subtle)]'
+                    }`}
+                  >
+                    <div
+                      className="h-12 rounded-lg border border-[var(--mv-border)]/60"
+                      style={preset.swatchStyle}
+                    />
+                    <div className="mt-1.5 text-[11px] font-medium text-[var(--mv-text)] truncate text-center">
+                      {preset.name}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {settings.customWallpaperDataUrl && (
+              <div className="flex items-center justify-between gap-2 text-xs text-[var(--mv-text-muted)]">
+                <span>
+                  {settings.chatWallpaper === 'custom'
+                    ? 'Using your custom photo wallpaper'
+                    : 'Custom photo saved'}
+                </span>
+                <div className="flex items-center gap-2">
+                  {settings.chatWallpaper !== 'custom' && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void onUpdateSettings({ ...settings, chatWallpaper: 'custom' })
+                      }
+                      className="text-[var(--mv-accent)] font-semibold cursor-pointer"
+                    >
+                      Use Photo
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void onUpdateSettings({
+                        ...settings,
+                        chatWallpaper: 'default',
+                        customWallpaperDataUrl: undefined,
+                      })
+                    }
+                    className="text-[var(--mv-danger)] font-medium cursor-pointer"
+                  >
+                    Remove
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {wallpaperNote && (
+              <div className="text-xs text-[var(--mv-accent)]">{wallpaperNote}</div>
+            )}
+          </div>
         </section>
 
         {/* Vault PIN & Device-Theft Protection */}
@@ -654,7 +1002,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   ? `Local storage locked with your PIN · Auto-lock: ${
                       AUTO_LOCK_OPTIONS.find((o) => o.ms === vaultLockConfig.autoLockMs)?.label ||
                       '5 min'
-                    }${vaultLockConfig.duressPinHashB64 ? ' · Emergency Wipe armed' : ''}`
+                    }${vaultLockConfig.biometric?.enabled ? ' · Biometrics on' : ''}${
+                      vaultLockConfig.duressPinHashB64 ? ' · Emergency Wipe armed' : ''
+                    }`
                   : 'Locks your local database encryption key with a PIN so messages stay unreadable if your device is stolen.'}
               </p>
             </div>
@@ -682,6 +1032,108 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="flex items-center gap-2 text-xs text-[var(--mv-success)]">
               <ShieldCheck className="w-4 h-4 shrink-0" />
               <span>Encryption key clears from memory whenever locked or closed.</span>
+            </div>
+          )}
+
+          {/* Face ID / Fingerprint Biometric Unlock */}
+          {vaultLockConfig?.enabled && vaultLockConfig.wrappedDek && (
+            <div className="pt-3 border-t border-[var(--mv-border)] space-y-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="text-xs font-semibold text-[var(--mv-text)] flex items-center gap-1.5">
+                    <Fingerprint className="w-4 h-4 text-[var(--mv-accent)]" />
+                    <span>Face ID / Fingerprint Unlock</span>
+                  </div>
+                  <p className="text-[11px] text-[var(--mv-text-muted)] leading-relaxed">
+                    {vaultLockConfig.biometric?.enabled
+                      ? 'Enabled. Unlock quickly with biometrics, or use your Vault PIN anytime.'
+                      : bioSupported
+                        ? 'Unlock your encrypted vault with Face ID, Touch ID, or Fingerprint instead of typing your PIN every time.'
+                        : 'Set up a device screen lock (Face ID, Touch ID, or Fingerprint) to use biometric unlock in this browser.'}
+                  </p>
+                </div>
+
+                {vaultLockConfig.biometric?.enabled ? (
+                  <button
+                    type="button"
+                    disabled={bioBusy}
+                    onClick={async () => {
+                      setBioBusy(true);
+                      setBioNote(null);
+                      try {
+                        const updated = await disableBiometricUnlock();
+                        await onUpdateVaultLock(updated);
+                        setBioNote('Biometric unlock disabled. Your Vault PIN remains active.');
+                      } finally {
+                        setBioBusy(false);
+                      }
+                    }}
+                    className="min-h-[40px] px-3.5 rounded-xl bg-[var(--mv-surface-2)] hover:bg-[var(--mv-surface-hover)] text-xs font-semibold text-[var(--mv-text)] shrink-0 cursor-pointer"
+                  >
+                    {bioBusy ? 'Turning off…' : 'Turn Off'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!bioSupported || bioBusy}
+                    onClick={() => {
+                      setShowBioPrompt((v) => !v);
+                      setBioNote(null);
+                    }}
+                    className="min-h-[40px] px-3.5 rounded-xl bg-[var(--mv-accent)] hover:bg-[var(--mv-accent-hover)] disabled:opacity-45 text-[var(--mv-accent-text)] text-xs font-semibold shrink-0 cursor-pointer"
+                  >
+                    Enable
+                  </button>
+                )}
+              </div>
+
+              {showBioPrompt && !vaultLockConfig.biometric?.enabled && (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!bioCurrentPin.trim() || bioBusy) return;
+                    setBioBusy(true);
+                    setBioNote(null);
+                    try {
+                      const updated = await enableBiometricUnlock({
+                        currentPin: bioCurrentPin,
+                        userId: identity.userId,
+                        displayName: identity.displayName,
+                      });
+                      await onUpdateVaultLock(updated);
+                      setBioCurrentPin('');
+                      setShowBioPrompt(false);
+                      setBioNote('Face ID / Fingerprint unlock is now enabled.');
+                    } catch (err) {
+                      setBioNote(
+                        err instanceof Error
+                          ? err.message
+                          : 'Could not enable biometric unlock.'
+                      );
+                    } finally {
+                      setBioBusy(false);
+                    }
+                  }}
+                  className="flex flex-col sm:flex-row gap-2 pt-1"
+                >
+                  <input
+                    type="password"
+                    value={bioCurrentPin}
+                    onChange={(e) => setBioCurrentPin(e.target.value)}
+                    placeholder="Enter current Vault PIN to confirm"
+                    className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-[var(--mv-bg)] border border-[var(--mv-border)] focus:border-[var(--mv-accent)] outline-none text-sm font-mono text-[var(--mv-text)]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={bioBusy || !bioCurrentPin.trim()}
+                    className="min-h-[44px] px-4 rounded-xl bg-[var(--mv-accent)] hover:bg-[var(--mv-accent-hover)] disabled:opacity-50 text-[var(--mv-accent-text)] text-xs font-semibold shrink-0 cursor-pointer"
+                  >
+                    {bioBusy ? 'Verifying…' : 'Set Up Biometrics'}
+                  </button>
+                </form>
+              )}
+
+              {bioNote && <div className="text-xs text-[var(--mv-accent)]">{bioNote}</div>}
             </div>
           )}
 
@@ -1308,27 +1760,110 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {!confirmWipe ? (
             <button
               type="button"
-              onClick={() => setConfirmWipe(true)}
+              onClick={() => {
+                setConfirmWipe(true);
+                setReleaseUsername(false);
+                setWipeError(null);
+              }}
               className="min-h-[42px] px-4 rounded-xl bg-[var(--mv-danger-soft)] text-[var(--mv-danger)] text-xs font-semibold cursor-pointer"
             >
               Sign Out &amp; Erase Device
             </button>
           ) : (
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void onWipeVault()}
-                className="min-h-[42px] px-4 rounded-xl bg-[var(--mv-danger)] text-white text-xs font-semibold cursor-pointer"
+            <div className="space-y-3">
+              <label
+                className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition-colors ${
+                  releaseUsername
+                    ? 'bg-[var(--mv-danger-soft)] border-[var(--mv-danger)]/40'
+                    : 'bg-[var(--mv-surface-2)] border-[var(--mv-border)]'
+                }`}
               >
-                Yes, Erase Everything Here
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmWipe(false)}
-                className="min-h-[42px] px-4 rounded-xl bg-[var(--mv-surface-2)] text-[var(--mv-text)] text-xs font-medium cursor-pointer"
-              >
-                Cancel
-              </button>
+                <input
+                  type="checkbox"
+                  checked={releaseUsername}
+                  disabled={wipeBusy}
+                  onChange={(e) => {
+                    setReleaseUsername(e.target.checked);
+                    setWipeError(null);
+                  }}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded accent-[var(--mv-danger)] cursor-pointer"
+                />
+                <div className="space-y-1 min-w-0">
+                  <div className="text-xs font-semibold text-[var(--mv-text)]">
+                    Also permanently release <span className="text-[var(--mv-danger)]">@{identity.handle}</span> &amp; delete all linked devices
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-[var(--mv-text-muted)]">
+                    {releaseUsername
+                      ? `Permanently deletes your account and every linked device on ${getRelayHost(identity.homeRelayUrl)}, wipes your server backup, and frees @${identity.handle} so someone else can claim it. Any other signed-in devices under this account will be automatically signed out and erased.`
+                      : `Leave unchecked to erase only this device and keep @${identity.handle} reserved so you can sign back in later with your 12-word recovery phrase.`}
+                  </p>
+                </div>
+              </label>
+
+              {wipeError && (
+                <div className="rounded-xl bg-[var(--mv-danger-soft)] border border-[var(--mv-danger)]/35 p-3 space-y-2">
+                  <p className="text-xs text-[var(--mv-danger)] leading-relaxed">{wipeError}</p>
+                  <button
+                    type="button"
+                    disabled={wipeBusy}
+                    onClick={async () => {
+                      setWipeBusy(true);
+                      setWipeError(null);
+                      try {
+                        await onWipeVault({ releaseUsernameOnRelay: false });
+                      } finally {
+                        setWipeBusy(false);
+                      }
+                    }}
+                    className="min-h-[38px] px-3 rounded-lg bg-[var(--mv-surface)] border border-[var(--mv-danger)]/40 text-[var(--mv-danger)] text-xs font-semibold cursor-pointer"
+                  >
+                    Erase This Device Anyway (Keep Username)
+                  </button>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={wipeBusy}
+                  onClick={async () => {
+                    setWipeBusy(true);
+                    setWipeError(null);
+                    try {
+                      await onWipeVault({ releaseUsernameOnRelay: releaseUsername });
+                    } catch (err) {
+                      setWipeError(
+                        err instanceof Error
+                          ? err.message
+                          : 'Could not reach the relay to release your username.'
+                      );
+                    } finally {
+                      setWipeBusy(false);
+                    }
+                  }}
+                  className="min-h-[44px] px-4 rounded-xl bg-[var(--mv-danger)] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                >
+                  {wipeBusy
+                    ? releaseUsername
+                      ? `Releasing @${identity.handle}…`
+                      : 'Erasing…'
+                    : releaseUsername
+                      ? `Delete Account & Release @${identity.handle}`
+                      : 'Yes, Erase Everything Here'}
+                </button>
+                <button
+                  type="button"
+                  disabled={wipeBusy}
+                  onClick={() => {
+                    setConfirmWipe(false);
+                    setReleaseUsername(false);
+                    setWipeError(null);
+                  }}
+                  className="min-h-[44px] px-4 rounded-xl bg-[var(--mv-surface-2)] text-[var(--mv-text)] text-xs font-medium cursor-pointer disabled:opacity-60"
+                >
+                  Cancel
+                </button>
+              </div>
             </div>
           )}
         </section>

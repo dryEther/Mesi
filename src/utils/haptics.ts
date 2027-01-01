@@ -46,3 +46,20 @@ export function hapticSwipeReply(): void {
 export function hapticSelection(): void {
   triggerPattern([8]);
 }
+
+/** General-purpose tactile feedback helper */
+export function triggerHaptic(
+  style: 'light' | 'medium' | 'heavy' | 'success' | 'warning' = 'light'
+): void {
+  if (style === 'success') {
+    triggerPattern([10, 24, 16]);
+  } else if (style === 'warning') {
+    triggerPattern([18, 30, 18]);
+  } else if (style === 'heavy') {
+    triggerPattern([18, 28, 18]);
+  } else if (style === 'medium') {
+    triggerPattern([14]);
+  } else {
+    triggerPattern([8]);
+  }
+}

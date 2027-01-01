@@ -7,6 +7,7 @@ import {
   BarChart3,
   BellOff,
   Bookmark,
+  Camera,
   Check,
   CheckCheck,
   ChevronDown,
@@ -44,8 +45,10 @@ import {
 } from 'lucide-react';
 import {
   SAVED_VAULT_PEER_ID,
+  type ChatWallpaperId,
   type MessageRecord,
   type MessageReplyRef,
+  type MessageTextSize,
   type ScheduledMessageRecord,
   type VoiceNoteMeta,
 } from '../types/protocol';
@@ -76,6 +79,8 @@ import { MessageActionSheet } from './MessageActionSheet';
 import { MessageInfoModal } from './MessageInfoModal';
 import { ExpressionPicker } from './ExpressionPicker';
 import { StickerGraphic } from './StickerGraphic';
+import { CameraCaptureModal } from './CameraCaptureModal';
+import { getChatWallpaperStyle, getMessageTextSizeClass } from '../data/wallpapers';
 import {
   formatStickerAwarePreview,
   parseExpressionToken,
@@ -107,7 +112,7 @@ interface ChatThreadProps {
     opts?: SendMessageOptions;
   }) => Promise<void>;
   onCancelScheduled: (id: string) => Promise<void>;
-  onSendFile: (file: File, opts?: SendMessageOptions) => Promise<void>;
+  onSendFile: (file: File, opts?: SendMessageOptions, caption?: string) => Promise<void>;
   onSendVoiceNote: (
     blob: Blob,
     mimeType: string,
@@ -136,6 +141,9 @@ interface ChatThreadProps {
   onNotifyTyping: (isTyping: boolean) => void;
   onRequestMedia: (msg: MessageRecord, force?: boolean) => Promise<void>;
   onInspectHeaderInfo: () => void;
+  chatWallpaper?: ChatWallpaperId;
+  customWallpaperDataUrl?: string;
+  textSize?: MessageTextSize;
 }
 
 const BURN_OPTIONS = [
@@ -208,6 +216,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   onNotifyTyping,
   onRequestMedia,
   onInspectHeaderInfo,
+  chatWallpaper = 'default',
+  customWallpaperDataUrl,
+  textSize = 'medium',
 }) => {
   const threadId =
     target.kind === 'saved_vault'
@@ -228,6 +239,12 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [localMediaUrls, setLocalMediaUrls] = useState<Record<string, string>>({});
   const [viewerImage, setViewerImage] = useState<ViewerImageItem | null>(null);
+  const [showCameraModal, setShowCameraModal] = useState(false);
+  const wallpaperStyle = useMemo(
+    () => getChatWallpaperStyle(chatWallpaper, customWallpaperDataUrl),
+    [chatWallpaper, customWallpaperDataUrl]
+  );
+  const messageTextSizeClass = getMessageTextSizeClass(textSize);
 
   // Interactive messaging states
   const [recordingVoice, setRecordingVoice] = useState(false);
@@ -1028,6 +1045,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
+        style={wallpaperStyle}
         className="flex-1 overflow-y-auto px-3 sm:px-6 py-4 space-y-2.5"
       >
         <div className="max-w-xs mx-auto my-2 py-2 px-3 rounded-xl bg-[var(--mv-surface)] border border-[var(--mv-border)] text-center">
@@ -1596,6 +1614,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                             <RichMessageText
                               text={msg.text}
                               checklistState={msg.checklistState}
+                              textSizeClass={messageTextSizeClass}
                               onToggleChecklist={(itemIdx, checked) =>
                                 void onToggleChecklist(msg.id, itemIdx, checked)
                               }
@@ -1807,6 +1826,22 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               className="w-11 h-11 rounded-xl bg-[var(--mv-surface-2)] hover:bg-[var(--mv-surface-hover)] border border-[var(--mv-border)] text-[var(--mv-accent)] inline-flex items-center justify-center transition-transform active:scale-90 cursor-pointer"
             >
               <Paperclip className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                hapticSelection();
+                setShowToolsBar(false);
+                setShowExpressionPicker(false);
+                setShowCameraModal(true);
+              }}
+              disabled={preparingFile}
+              aria-label="Take photo with camera"
+              title="Take Photo"
+              className="w-11 h-11 rounded-xl bg-[var(--mv-surface-2)] hover:bg-[var(--mv-surface-hover)] border border-[var(--mv-border)] text-[var(--mv-accent)] inline-flex items-center justify-center transition-transform active:scale-90 cursor-pointer"
+            >
+              <Camera className="w-4 h-4" />
             </button>
 
             <button
@@ -2175,6 +2210,39 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           onSave={() =>
             handleSaveFile(viewerImage.fileId, viewerImage.fileName, viewerImage.mimeType)
           }
+        />
+      )}
+
+      {showCameraModal && (
+        <CameraCaptureModal
+          recipientName={
+            target.kind === 'saved_vault'
+              ? 'Saved Vault'
+              : target.kind === 'group'
+                ? target.group.name
+                : target.contact.displayName
+          }
+          onSendPhoto={async (file, captionText, cameraOpts) => {
+            setPreparingFile(true);
+            setUploadError(null);
+            try {
+              const baseOpts = buildCurrentSendOpts();
+              await onSendFile(
+                file,
+                {
+                  ...baseOpts,
+                  viewOnce: cameraOpts.viewOnce || baseOpts.viewOnce || undefined,
+                },
+                captionText || undefined
+              );
+              resetComposerModifiers();
+            } catch (err) {
+              setUploadError(err instanceof Error ? err.message : 'Failed to send photo');
+            } finally {
+              setPreparingFile(false);
+            }
+          }}
+          onClose={() => setShowCameraModal(false)}
         />
       )}
     </div>

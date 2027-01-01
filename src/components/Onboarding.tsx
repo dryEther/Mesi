@@ -71,6 +71,8 @@ interface OnboardingProps {
     relayCaps: RelayCapabilities | null
   ) => void;
   onOpenHelp?: () => void;
+  notice?: string | null;
+  onDismissNotice?: () => void;
 }
 
 function suggestHandleFromName(name: string): string {
@@ -82,7 +84,12 @@ function suggestHandleFromName(name: string): string {
     .slice(0, 24);
 }
 
-export const Onboarding: React.FC<OnboardingProps> = ({ onComplete, onOpenHelp }) => {
+export const Onboarding: React.FC<OnboardingProps> = ({
+  onComplete,
+  onOpenHelp,
+  notice,
+  onDismissNotice,
+}) => {
   const [mode, setMode] = useState<'create' | 'signin'>('create');
   const [signInMethod, setSignInMethod] = useState<'phrase' | 'backup' | 'qr'>('phrase');
 
@@ -598,6 +605,22 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onComplete, onOpenHelp }
             </p>
           </div>
         </div>
+
+        {notice && (
+          <div className="rounded-2xl bg-[var(--mv-danger-soft)] border border-[var(--mv-danger)]/35 p-3.5 flex items-start gap-2.5 text-xs text-[var(--mv-danger)]">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="flex-1 leading-relaxed">{notice}</div>
+            {onDismissNotice && (
+              <button
+                type="button"
+                onClick={onDismissNotice}
+                className="text-[11px] font-semibold underline shrink-0 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Main Card */}
         <form

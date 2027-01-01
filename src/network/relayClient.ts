@@ -1,5 +1,6 @@
 import type {
   EncryptedBlobPayload,
+  LinkedDeviceSummary,
   LocalDeviceSecrets,
   MediaOutboxProvider,
   OneTimePrekeyPublic,
@@ -219,6 +220,154 @@ export async function updateRelayPrivacySettings(params: {
   return Boolean(data.discoverable);
 }
 
+export interface DeleteAccountRelayResult {
+  released: boolean;
+  alreadyReleased?: boolean;
+  unsupportedByRelay?: boolean;
+}
+
+export async function deleteAccountOnRelay(
+  identity: UserIdentitySecrets
+): Promise<DeleteAccountRelayResult> {
+  const origin = safeOrigin(identity.homeRelayUrl);
+  const ts = Date.now();
+  const handle = identity.handle.trim().toLowerCase();
+  const userId = identity.userId.trim().toLowerCase();
+  const sig = signEd25519Message(
+    `meshvault-delete-account-v2:${userId}:${handle}:${ts}`,
+    identity.ed25519SecretKey
+  );
+
+  const resp = await fetchWithTimeout(`${origin}/v1/account/delete`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      userId,
+      handle,
+      ts,
+      sig,
+    }),
+  });
+
+  if (resp.status === 404) {
+    const err = await resp.json().catch(() => ({}));
+    if (err.error === 'account_not_found') {
+      return { released: true, alreadyReleased: true };
+    }
+    return { released: false, unsupportedByRelay: true };
+  }
+
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({}));
+    throw new Error(
+      err.error === 'invalid_signature'
+        ? 'Could not verify your account key with the relay.'
+        : `Could not release @${handle} on the relay (${err.error || resp.status}).`
+    );
+  }
+
+  const data = await resp.json().catch(() => ({}));
+  return {
+    released: true,
+    alreadyReleased: Boolean(data.alreadyReleased),
+  };
+}
+
+/**
+ * Fail-safe check used by linked devices after receiving a 401 on mailbox poll.
+ * Distinguishes between full account deletion vs single-device revocation.
+ */
+export async function checkAccountOrDeviceStatusOnRelay(
+  identity: UserIdentitySecrets,
+  localMailboxId: string
+): Promise<'active' | 'device_revoked' | 'account_deleted'> {
+  try {
+    const origin = safeOrigin(identity.homeRelayUrl);
+    const headers: Record<string, string> = {};
+    if (identity.accessKey) {
+      headers['x-mv-access-key'] = identity.accessKey;
+    }
+    const resp = await fetchWithTimeout(
+      `${origin}/v1/bundle/${encodeURIComponent(identity.userId)}`,
+      { method: 'GET', headers },
+      8_000
+    );
+    if (resp.status === 404) {
+      const err = await resp.json().catch(() => ({}));
+      return err.error === 'user_not_found' ? 'account_deleted' : 'active';
+    }
+    if (resp.ok) {
+      const data = await resp.json().catch(() => null);
+      if (data && Array.isArray(data.devices)) {
+        const lowerLocal = localMailboxId.toLowerCase();
+        const stillPresent = data.devices.some(
+          (d: { mailboxId?: string }) => String(d?.mailboxId || '').toLowerCase() === lowerLocal
+        );
+        if (!stillPresent) {
+          return 'device_revoked';
+        }
+      }
+    }
+    return 'active';
+  } catch {
+    return 'active';
+  }
+}
+
+export async function listLinkedDevicesOnRelay(
+  identity: UserIdentitySecrets
+): Promise<{ devices: LinkedDeviceSummary[]; unsupportedByRelay?: boolean }> {
+  const origin = safeOrigin(identity.homeRelayUrl);
+  const ts = Date.now();
+  const userId = identity.userId.trim().toLowerCase();
+  const sig = signEd25519Message(
+    `meshvault-list-devices-v2:${userId}:${ts}`,
+    identity.ed25519SecretKey
+  );
+  const resp = await fetchWithTimeout(`${origin}/v1/devices/list`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ userId, ts, sig }),
+  });
+  if (resp.status === 404) {
+    return { devices: [], unsupportedByRelay: true };
+  }
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({}));
+    throw new Error(err.error || `Could not load linked devices (${resp.status}).`);
+  }
+  const data = await resp.json();
+  return { devices: Array.isArray(data.devices) ? data.devices : [] };
+}
+
+export async function revokeLinkedDeviceOnRelay(
+  identity: UserIdentitySecrets,
+  targetMailboxId: string
+): Promise<{ devices: LinkedDeviceSummary[]; unsupportedByRelay?: boolean }> {
+  const origin = safeOrigin(identity.homeRelayUrl);
+  const ts = Date.now();
+  const userId = identity.userId.trim().toLowerCase();
+  const target = targetMailboxId.trim().toLowerCase();
+  const sig = signEd25519Message(
+    `meshvault-revoke-device-v2:${userId}:${target}:${ts}`,
+    identity.ed25519SecretKey
+  );
+  const resp = await fetchWithTimeout(`${origin}/v1/devices/revoke`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ userId, targetMailboxId: target, ts, sig }),
+  });
+  if (resp.status === 404) {
+    return { devices: [], unsupportedByRelay: true };
+  }
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({}));
+    throw new Error(err.error || `Could not revoke device (${resp.status}).`);
+  }
+  const data = await resp.json();
+  return { devices: Array.isArray(data.devices) ? data.devices : [] };
+}
+
 export async function uploadPrekeys(params: {
   homeRelayUrl: string;
   device: LocalDeviceSecrets;
@@ -340,6 +489,15 @@ export interface IncomingRawEnvelope {
   payload: string;
 }
 
+export class MailboxAuthError extends Error {
+  public readonly status: number;
+  constructor(status: number) {
+    super(`Mailbox poll unauthorized (${status})`);
+    this.name = 'MailboxAuthError';
+    this.status = status;
+  }
+}
+
 export async function pollMailbox(
   homeRelayUrl: string,
   device: LocalDeviceSecrets
@@ -354,6 +512,7 @@ export async function pollMailbox(
     method: 'GET',
     headers: { 'x-mv-ts': String(ts), 'x-mv-sig': sig },
   });
+  if (resp.status === 401) throw new MailboxAuthError(401);
   if (!resp.ok) throw new Error(`Mailbox poll failed (${resp.status})`);
   return resp.json();
 }

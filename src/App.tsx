@@ -1,11 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
+  BellOff,
   Bookmark,
   BookOpen,
+  ChevronDown,
+  ChevronRight,
   Flame,
   FolderSync,
   Lock,
   MessageSquare,
+  Pin,
   Plus,
   Search,
   Settings,
@@ -68,7 +73,11 @@ import {
 } from './storage/folderBackup';
 import { deriveRootMaterialFromPhrase } from './crypto/seedPhrase';
 import { randomBytes, toHex } from './crypto/pqIdentity';
-import { fetchRelayCapabilities, updateRelayPrivacySettings } from './network/relayClient';
+import {
+  deleteAccountOnRelay,
+  fetchRelayCapabilities,
+  updateRelayPrivacySettings,
+} from './network/relayClient';
 import { createEncryptedBlobStore } from './network/encryptedBlobStore';
 import {
   FederatedSyncEngine,
@@ -99,6 +108,7 @@ import { VaultLockScreen } from './components/VaultLockScreen';
 import { LinkDeviceModal } from './components/LinkDeviceModal';
 import { HelpGuideModal, type HelpQuickAction } from './components/HelpGuideModal';
 import { Avatar } from './components/Avatar';
+import { SwipeableChatRow } from './components/SwipeableChatRow';
 import { formatStickerAwarePreview } from './data/stickers';
 
 type NavTab = 'chats' | 'contacts' | 'starred' | 'settings';
@@ -146,6 +156,7 @@ export function App() {
   const [savedVaultMeta, setSavedVaultMeta] = useState<{ preview?: string; lastAt?: number }>({});
 
   const [searchTerm, setSearchTerm] = useState('');
+  const [showArchivedChats, setShowArchivedChats] = useState(false);
   const [globalMessageHits, setGlobalMessageHits] = useState<MessageRecord[]>([]);
 
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
@@ -176,6 +187,7 @@ export function App() {
   const [mediaProgress, setMediaProgress] = useState<Record<string, number>>({});
   const [mediaErrors, setMediaErrors] = useState<Record<string, string>>({});
   const [toastError, setToastError] = useState<string | null>(null);
+  const [accountDeletedNotice, setAccountDeletedNotice] = useState<string | null>(null);
 
   const syncEngineRef = useRef<FederatedSyncEngine | null>(null);
   const mediaEngineRef = useRef<SenderHostedMediaEngine | null>(null);
@@ -572,6 +584,14 @@ export function App() {
       onMediaSignal: (contact, signal) => {
         void mediaEngineRef.current?.handleSignal(contact, signal);
       },
+      onAccountDeletedRemotely: (reason) => {
+        setAccountDeletedNotice(
+          reason === 'device_revoked'
+            ? `This device was revoked from @${identity.handle} on another linked device, so its local vault has been erased.`
+            : `Your account @${identity.handle} was permanently deleted from another device, so all linked devices (including this one) have been erased.`
+        );
+        void handleWipeVault({ releaseUsernameOnRelay: false });
+      },
     });
 
     const mediaEngine = new SenderHostedMediaEngine({
@@ -950,7 +970,7 @@ export function App() {
     await reloadScheduled();
   };
 
-  const handleSendFile = async (file: File, opts?: SendMessageOptions) => {
+  const handleSendFile = async (file: File, opts?: SendMessageOptions, caption?: string) => {
     if (!activeTarget || !syncEngineRef.current || !mediaEngineRef.current) return;
     try {
       const outboxStore = getActiveOutboxStore();
@@ -958,7 +978,7 @@ export function App() {
         outboxStore,
         outboxTtlHours: relayCaps?.mediaOutboxTtlHours,
       });
-      await syncEngineRef.current.sendMediaOfferMessage(activeTarget, prepared, undefined, opts);
+      await syncEngineRef.current.sendMediaOfferMessage(activeTarget, prepared, caption, opts);
       await reloadActiveMessages(activeThreadId);
       if (activeTarget.kind === 'contact') await reloadContacts();
       if (activeTarget.kind === 'group') await reloadGroups();
@@ -1208,7 +1228,18 @@ export function App() {
     }
   };
 
-  const handleWipeVault = async () => {
+  const handleWipeVault = async (opts?: { releaseUsernameOnRelay?: boolean }) => {
+    if (opts?.releaseUsernameOnRelay && identity) {
+      const result = await deleteAccountOnRelay(identity);
+      if (!result.released) {
+        if (result.unsupportedByRelay) {
+          throw new Error(
+            `This relay server has not been updated yet to release @${identity.handle}. Redeploy the latest relay worker, or erase this device only below.`
+          );
+        }
+        throw new Error(`Could not release @${identity.handle} on the relay.`);
+      }
+    }
     mediaEngineRef.current?.stopAll();
     syncEngineRef.current?.stop();
     await wipeEntireVault();
@@ -1288,13 +1319,127 @@ export function App() {
     }
   };
 
-  type ThreadListItem =
-    | { kind: 'contact'; id: string; contact: ContactRecord; sortAt: number; unread: number }
-    | { kind: 'group'; id: string; group: GroupRecord; sortAt: number; unread: number };
+  const handleTogglePinThread = useCallback(
+    async (kind: 'contact' | 'group', id: string) => {
+      try {
+        if (kind === 'contact') {
+          const target = contactsRef.current.find((c) => c.userId === id);
+          if (!target) return;
+          const nextPinned = !target.pinned;
+          await saveContact({
+            ...target,
+            pinned: nextPinned,
+            pinnedAt: nextPinned ? Date.now() : undefined,
+            archived: nextPinned ? false : target.archived,
+          });
+          await reloadContacts();
+        } else {
+          const target = groupsRef.current.find((g) => g.groupId === id);
+          if (!target) return;
+          const nextPinned = !target.pinned;
+          await saveGroup({
+            ...target,
+            pinned: nextPinned,
+            pinnedAt: nextPinned ? Date.now() : undefined,
+            archived: nextPinned ? false : target.archived,
+          });
+          await reloadGroups();
+        }
+        backupDirtyRef.current = true;
+      } catch (err) {
+        showError(err);
+      }
+    },
+    [reloadContacts, reloadGroups, showError]
+  );
 
-  const conversationItems = useMemo<ThreadListItem[]>(() => {
+  const handleToggleMuteThread = useCallback(
+    async (kind: 'contact' | 'group', id: string) => {
+      try {
+        if (kind === 'contact') {
+          const target = contactsRef.current.find((c) => c.userId === id);
+          if (!target) return;
+          await saveContact({ ...target, muted: !target.muted });
+          await reloadContacts();
+        } else {
+          const target = groupsRef.current.find((g) => g.groupId === id);
+          if (!target) return;
+          await saveGroup({ ...target, muted: !target.muted });
+          await reloadGroups();
+        }
+        backupDirtyRef.current = true;
+      } catch (err) {
+        showError(err);
+      }
+    },
+    [reloadContacts, reloadGroups, showError]
+  );
+
+  const handleToggleArchiveThread = useCallback(
+    async (kind: 'contact' | 'group', id: string) => {
+      try {
+        if (kind === 'contact') {
+          const target = contactsRef.current.find((c) => c.userId === id);
+          if (!target) return;
+          const nextArchived = !target.archived;
+          await saveContact({
+            ...target,
+            archived: nextArchived,
+            pinned: nextArchived ? false : target.pinned,
+            pinnedAt: nextArchived ? undefined : target.pinnedAt,
+          });
+          await reloadContacts();
+        } else {
+          const target = groupsRef.current.find((g) => g.groupId === id);
+          if (!target) return;
+          const nextArchived = !target.archived;
+          await saveGroup({
+            ...target,
+            archived: nextArchived,
+            pinned: nextArchived ? false : target.pinned,
+            pinnedAt: nextArchived ? undefined : target.pinnedAt,
+          });
+          await reloadGroups();
+        }
+        backupDirtyRef.current = true;
+      } catch (err) {
+        showError(err);
+      }
+    },
+    [reloadContacts, reloadGroups, showError]
+  );
+
+  type ThreadListItem =
+    | {
+        kind: 'contact';
+        id: string;
+        contact: ContactRecord;
+        sortAt: number;
+        unread: number;
+        pinned: boolean;
+        pinnedAt: number;
+        muted: boolean;
+        archived: boolean;
+      }
+    | {
+        kind: 'group';
+        id: string;
+        group: GroupRecord;
+        sortAt: number;
+        unread: number;
+        pinned: boolean;
+        pinnedAt: number;
+        muted: boolean;
+        archived: boolean;
+      };
+
+  const { conversationItems, archivedItems } = useMemo<{
+    conversationItems: ThreadListItem[];
+    archivedItems: ThreadListItem[];
+  }>(() => {
     const q = searchTerm.trim().toLowerCase();
-    const list: ThreadListItem[] = [];
+    const active: ThreadListItem[] = [];
+    const archived: ThreadListItem[] = [];
 
     for (const c of contacts) {
       if (chatFilter === 'groups') continue;
@@ -1307,13 +1452,22 @@ export function App() {
       ) {
         continue;
       }
-      list.push({
+      const item: ThreadListItem = {
         kind: 'contact',
         id: c.userId,
         contact: c,
         sortAt: c.lastMessageAt || c.createdAt,
         unread: c.unreadCount,
-      });
+        pinned: Boolean(c.pinned),
+        pinnedAt: c.pinnedAt || 0,
+        muted: Boolean(c.muted),
+        archived: Boolean(c.archived),
+      };
+      if (item.archived && !q) {
+        archived.push(item);
+      } else {
+        active.push(item);
+      }
     }
 
     for (const g of groups) {
@@ -1325,23 +1479,46 @@ export function App() {
       ) {
         continue;
       }
-      list.push({
+      const item: ThreadListItem = {
         kind: 'group',
         id: g.groupId,
         group: g,
         sortAt: g.lastMessageAt || g.createdAt,
         unread: g.unreadCount,
-      });
+        pinned: Boolean(g.pinned),
+        pinnedAt: g.pinnedAt || 0,
+        muted: Boolean(g.muted),
+        archived: Boolean(g.archived),
+      };
+      if (item.archived && !q) {
+        archived.push(item);
+      } else {
+        active.push(item);
+      }
     }
 
-    return list.sort((a, b) => b.sortAt - a.sortAt);
+    active.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      if (a.pinned && b.pinned && a.pinnedAt !== b.pinnedAt) {
+        return b.pinnedAt - a.pinnedAt;
+      }
+      return b.sortAt - a.sortAt;
+    });
+    archived.sort((a, b) => b.sortAt - a.sortAt);
+
+    return { conversationItems: active, archivedItems: archived };
   }, [chatFilter, contacts, groups, searchTerm]);
 
   const totalUnread = useMemo(
     () =>
-      contacts.reduce((sum, c) => sum + c.unreadCount, 0) +
-      groups.reduce((sum, g) => sum + g.unreadCount, 0),
+      contacts.reduce((sum, c) => sum + (!c.archived && !c.muted ? c.unreadCount : 0), 0) +
+      groups.reduce((sum, g) => sum + (!g.archived && !g.muted ? g.unreadCount : 0), 0),
     [contacts, groups]
+  );
+
+  const archivedUnread = useMemo(
+    () => archivedItems.reduce((sum, item) => sum + item.unread, 0),
+    [archivedItems]
   );
 
   const threadLabelById = useCallback(
@@ -1399,7 +1576,7 @@ export function App() {
           await hydrateUnlockedVault();
           setVaultLocked(false);
         }}
-        onDuressWipe={handleWipeVault}
+        onDuressWipe={() => handleWipeVault({ releaseUsernameOnRelay: false })}
       />
     );
   }
@@ -1409,8 +1586,13 @@ export function App() {
     return (
       <>
         <Onboarding
-          onComplete={handleOnboardingComplete}
+          onComplete={(id, dev, caps) => {
+            setAccountDeletedNotice(null);
+            void handleOnboardingComplete(id, dev, caps);
+          }}
           onOpenHelp={() => setShowHelpGuide(true)}
+          notice={accountDeletedNotice}
+          onDismissNotice={() => setAccountDeletedNotice(null)}
         />
         {showHelpGuide && <HelpGuideModal onClose={() => setShowHelpGuide(false)} />}
       </>
@@ -1826,7 +2008,7 @@ export function App() {
                   )}
 
                   {/* Conversations (1:1 Contacts + Private Groups) */}
-                  {conversationItems.length === 0 ? (
+                  {conversationItems.length === 0 && archivedItems.length === 0 ? (
                     <div className="p-8 text-center space-y-3">
                       <p className="text-sm text-[var(--mv-text-muted)]">
                         {searchTerm
@@ -1858,124 +2040,323 @@ export function App() {
                       ) : null}
                     </div>
                   ) : (
-                    <div className="divide-y divide-[var(--mv-border)]/60">
-                      {conversationItems.map((item) => {
-                        const isSelected = activeThreadId === item.id;
-                        const typing = typingByThread[item.id];
-                        const draftText = drafts[item.id];
+                    <div>
+                      {conversationItems.length > 0 && (
+                        <div className="divide-y divide-[var(--mv-border)]/60">
+                          {conversationItems.map((item) => {
+                            const isSelected = activeThreadId === item.id;
+                            const typing = typingByThread[item.id];
+                            const draftText = drafts[item.id];
 
-                        if (item.kind === 'group') {
-                          const g = item.group;
-                          return (
-                            <button
-                              key={g.groupId}
-                              type="button"
-                              onClick={() => setActiveThreadId(g.groupId)}
-                              className={`w-full px-4 py-3.5 min-h-[68px] flex items-center gap-3 text-left transition cursor-pointer ${
-                                isSelected
-                                  ? 'bg-[var(--mv-surface-2)]'
-                                  : 'hover:bg-[var(--mv-surface)]'
-                              }`}
-                            >
-                              <div className="w-11 h-11 rounded-full bg-[var(--mv-surface-2)] border border-[var(--mv-border)] flex items-center justify-center shrink-0">
-                                <Users className="w-4 h-4 text-[var(--mv-accent)]" />
-                              </div>
-                              <div className="flex-1 min-w-0">
-                                <div className="flex items-center justify-between gap-2">
-                                  <div className="flex items-center gap-1.5 min-w-0">
-                                    <span className="text-sm font-semibold text-[var(--mv-text)] truncate">
-                                      {g.name}
-                                    </span>
-                                    {g.defaultBurnAfterSec ? (
-                                      <Flame className="w-3.5 h-3.5 text-[var(--mv-danger)] shrink-0" />
-                                    ) : null}
+                            if (item.kind === 'group') {
+                              const g = item.group;
+                              return (
+                                <SwipeableChatRow
+                                  key={g.groupId}
+                                  pinned={item.pinned}
+                                  muted={item.muted}
+                                  archived={item.archived}
+                                  onTogglePin={() => void handleTogglePinThread('group', g.groupId)}
+                                  onToggleMute={() => void handleToggleMuteThread('group', g.groupId)}
+                                  onToggleArchive={() =>
+                                    void handleToggleArchiveThread('group', g.groupId)
+                                  }
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveThreadId(g.groupId)}
+                                    className={`w-full px-4 py-3.5 min-h-[68px] flex items-center gap-3 text-left transition cursor-pointer ${
+                                      isSelected
+                                        ? 'bg-[var(--mv-surface-2)]'
+                                        : 'hover:bg-[var(--mv-surface)]'
+                                    }`}
+                                  >
+                                    <div className="w-11 h-11 rounded-full bg-[var(--mv-surface-2)] border border-[var(--mv-border)] flex items-center justify-center shrink-0">
+                                      <Users className="w-4 h-4 text-[var(--mv-accent)]" />
+                                    </div>
+                                    <div className="flex-1 min-w-0">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div className="flex items-center gap-1.5 min-w-0">
+                                          <span className="text-sm font-semibold text-[var(--mv-text)] truncate">
+                                            {g.name}
+                                          </span>
+                                          {g.defaultBurnAfterSec ? (
+                                            <Flame className="w-3.5 h-3.5 text-[var(--mv-danger)] shrink-0" />
+                                          ) : null}
+                                        </div>
+                                        <div className="flex items-center gap-1.5 shrink-0">
+                                          {item.muted && (
+                                            <BellOff
+                                              className="w-3.5 h-3.5 text-[var(--mv-text-subtle)]"
+                                              aria-label="Muted"
+                                            />
+                                          )}
+                                          {item.pinned && (
+                                            <Pin
+                                              className="w-3.5 h-3.5 text-[var(--mv-accent)]"
+                                              aria-label="Pinned"
+                                            />
+                                          )}
+                                          <span className="text-[11px] text-[var(--mv-text-subtle)] font-mono tabular-nums">
+                                            {formatShortTime(g.lastMessageAt)}
+                                          </span>
+                                        </div>
+                                      </div>
+                                      <div className="flex items-center justify-between gap-2 mt-0.5">
+                                        <p className="text-xs text-[var(--mv-text-muted)] truncate">
+                                          {typing ? (
+                                            <span className="text-[var(--mv-accent)]">
+                                              {typing} typing…
+                                            </span>
+                                          ) : draftText ? (
+                                            <span className="text-[var(--mv-accent)]">
+                                              Draft: {draftText}
+                                            </span>
+                                          ) : (
+                                            g.lastMessagePreview || `${g.members.length} members`
+                                          )}
+                                        </p>
+                                        {g.unreadCount > 0 && (
+                                          <span
+                                            className={`min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-bold flex items-center justify-center shrink-0 ${
+                                              item.muted
+                                                ? 'bg-[var(--mv-surface-3)] text-[var(--mv-text-muted)]'
+                                                : 'bg-[var(--mv-accent)] text-[var(--mv-accent-text)]'
+                                            }`}
+                                          >
+                                            {g.unreadCount}
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+                                  </button>
+                                </SwipeableChatRow>
+                              );
+                            }
+
+                            const c = item.contact;
+                            return (
+                              <SwipeableChatRow
+                                key={c.userId}
+                                pinned={item.pinned}
+                                muted={item.muted}
+                                archived={item.archived}
+                                onTogglePin={() => void handleTogglePinThread('contact', c.userId)}
+                                onToggleMute={() => void handleToggleMuteThread('contact', c.userId)}
+                                onToggleArchive={() =>
+                                  void handleToggleArchiveThread('contact', c.userId)
+                                }
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveThreadId(c.userId)}
+                                  className={`w-full px-4 py-3.5 min-h-[68px] flex items-center gap-3 text-left transition cursor-pointer ${
+                                    isSelected
+                                      ? 'bg-[var(--mv-surface-2)]'
+                                      : 'hover:bg-[var(--mv-surface)]'
+                                  }`}
+                                >
+                                  <Avatar name={c.displayName} avatarDataUrl={c.avatarDataUrl} size="md" />
+                                  <div className="flex-1 min-w-0">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        <span className="text-sm font-semibold text-[var(--mv-text)] truncate">
+                                          {c.displayName}
+                                        </span>
+                                        {c.verified && (
+                                          <ShieldCheck className="w-3.5 h-3.5 text-[var(--mv-success)] shrink-0" />
+                                        )}
+                                        {c.defaultBurnAfterSec ? (
+                                          <span
+                                            title={`Disappearing: ${formatBurnDurationLabel(c.defaultBurnAfterSec)}`}
+                                            className="inline-flex shrink-0"
+                                          >
+                                            <Flame className="w-3.5 h-3.5 text-[var(--mv-danger)]" />
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                      <div className="flex items-center gap-1.5 shrink-0">
+                                        {item.muted && (
+                                          <BellOff
+                                            className="w-3.5 h-3.5 text-[var(--mv-text-subtle)]"
+                                            aria-label="Muted"
+                                          />
+                                        )}
+                                        {item.pinned && (
+                                          <Pin
+                                            className="w-3.5 h-3.5 text-[var(--mv-accent)]"
+                                            aria-label="Pinned"
+                                          />
+                                        )}
+                                        <span className="text-[11px] text-[var(--mv-text-subtle)] font-mono tabular-nums">
+                                          {formatShortTime(c.lastMessageAt)}
+                                        </span>
+                                      </div>
+                                    </div>
+                                    <div className="flex items-center justify-between gap-2 mt-0.5">
+                                      <p className="text-xs text-[var(--mv-text-muted)] truncate">
+                                        {typing ? (
+                                          <span className="text-[var(--mv-accent)]">Typing…</span>
+                                        ) : draftText ? (
+                                          <span className="text-[var(--mv-accent)]">
+                                            Draft: {draftText}
+                                          </span>
+                                        ) : (
+                                          c.lastMessagePreview || `@${c.handle}`
+                                        )}
+                                      </p>
+                                      {c.unreadCount > 0 && (
+                                        <span
+                                          className={`min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-bold flex items-center justify-center shrink-0 ${
+                                            item.muted
+                                              ? 'bg-[var(--mv-surface-3)] text-[var(--mv-text-muted)]'
+                                              : 'bg-[var(--mv-accent)] text-[var(--mv-accent-text)]'
+                                          }`}
+                                        >
+                                          {c.unreadCount}
+                                        </span>
+                                      )}
+                                    </div>
                                   </div>
-                                  <span className="text-[11px] text-[var(--mv-text-subtle)] font-mono tabular-nums shrink-0">
-                                    {formatShortTime(g.lastMessageAt)}
-                                  </span>
-                                </div>
-                                <div className="flex items-center justify-between gap-2 mt-0.5">
-                                  <p className="text-xs text-[var(--mv-text-muted)] truncate">
-                                    {typing ? (
-                                      <span className="text-[var(--mv-accent)]">
-                                        {typing} typing…
-                                      </span>
-                                    ) : draftText ? (
-                                      <span className="text-[var(--mv-accent)]">
-                                        Draft: {draftText}
-                                      </span>
-                                    ) : (
-                                      g.lastMessagePreview || `${g.members.length} members`
-                                    )}
-                                  </p>
-                                  {g.unreadCount > 0 && (
-                                    <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[var(--mv-accent)] text-[var(--mv-accent-text)] text-[11px] font-bold flex items-center justify-center shrink-0">
-                                      {g.unreadCount}
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
-                            </button>
-                          );
-                        }
+                                </button>
+                              </SwipeableChatRow>
+                            );
+                          })}
+                        </div>
+                      )}
 
-                        const c = item.contact;
-                        return (
+                      {/* Collapsible Archived Threads Section */}
+                      {archivedItems.length > 0 && (
+                        <div className="border-t border-[var(--mv-border)]">
                           <button
-                            key={c.userId}
                             type="button"
-                            onClick={() => setActiveThreadId(c.userId)}
-                            className={`w-full px-4 py-3.5 min-h-[68px] flex items-center gap-3 text-left transition cursor-pointer ${
-                              isSelected
-                                ? 'bg-[var(--mv-surface-2)]'
-                                : 'hover:bg-[var(--mv-surface)]'
-                            }`}
+                            onClick={() => setShowArchivedChats((v) => !v)}
+                            className="w-full px-4 py-3 min-h-[48px] flex items-center justify-between gap-2 text-left hover:bg-[var(--mv-surface)] transition cursor-pointer"
                           >
-                            <Avatar name={c.displayName} avatarDataUrl={c.avatarDataUrl} size="md" />
-                            <div className="flex-1 min-w-0">
-                              <div className="flex items-center justify-between gap-2">
-                                <div className="flex items-center gap-1.5 min-w-0">
-                                  <span className="text-sm font-semibold text-[var(--mv-text)] truncate">
-                                    {c.displayName}
-                                  </span>
-                                  {c.verified && (
-                                    <ShieldCheck className="w-3.5 h-3.5 text-[var(--mv-success)] shrink-0" />
-                                  )}
-                                  {c.defaultBurnAfterSec ? (
-                                    <span
-                                      title={`Disappearing: ${formatBurnDurationLabel(c.defaultBurnAfterSec)}`}
-                                      className="inline-flex shrink-0"
-                                    >
-                                      <Flame className="w-3.5 h-3.5 text-[var(--mv-danger)]" />
-                                    </span>
-                                  ) : null}
-                                </div>
-                                <span className="text-[11px] text-[var(--mv-text-subtle)] font-mono tabular-nums shrink-0">
-                                  {formatShortTime(c.lastMessageAt)}
+                            <div className="flex items-center gap-2.5">
+                              <Archive className="w-4 h-4 text-[var(--mv-text-muted)]" />
+                              <span className="text-xs font-semibold text-[var(--mv-text-secondary)]">
+                                Archived ({archivedItems.length})
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              {archivedUnread > 0 && (
+                                <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[var(--mv-surface-3)] text-[var(--mv-text-muted)] text-[11px] font-bold flex items-center justify-center">
+                                  {archivedUnread}
                                 </span>
-                              </div>
-                              <div className="flex items-center justify-between gap-2 mt-0.5">
-                                <p className="text-xs text-[var(--mv-text-muted)] truncate">
-                                  {typing ? (
-                                    <span className="text-[var(--mv-accent)]">Typing…</span>
-                                  ) : draftText ? (
-                                    <span className="text-[var(--mv-accent)]">
-                                      Draft: {draftText}
-                                    </span>
-                                  ) : (
-                                    c.lastMessagePreview || `@${c.handle}`
-                                  )}
-                                </p>
-                                {c.unreadCount > 0 && (
-                                  <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[var(--mv-accent)] text-[var(--mv-accent-text)] text-[11px] font-bold flex items-center justify-center shrink-0">
-                                    {c.unreadCount}
-                                  </span>
-                                )}
-                              </div>
+                              )}
+                              {showArchivedChats ? (
+                                <ChevronDown className="w-4 h-4 text-[var(--mv-text-subtle)]" />
+                              ) : (
+                                <ChevronRight className="w-4 h-4 text-[var(--mv-text-subtle)]" />
+                              )}
                             </div>
                           </button>
-                        );
-                      })}
+
+                          {showArchivedChats && (
+                            <div className="divide-y divide-[var(--mv-border)]/60 bg-[var(--mv-surface)]/40">
+                              {archivedItems.map((item) => {
+                                const isSelected = activeThreadId === item.id;
+                                if (item.kind === 'group') {
+                                  const g = item.group;
+                                  return (
+                                    <SwipeableChatRow
+                                      key={g.groupId}
+                                      pinned={item.pinned}
+                                      muted={item.muted}
+                                      archived
+                                      onTogglePin={() =>
+                                        void handleTogglePinThread('group', g.groupId)
+                                      }
+                                      onToggleMute={() =>
+                                        void handleToggleMuteThread('group', g.groupId)
+                                      }
+                                      onToggleArchive={() =>
+                                        void handleToggleArchiveThread('group', g.groupId)
+                                      }
+                                    >
+                                      <button
+                                        type="button"
+                                        onClick={() => setActiveThreadId(g.groupId)}
+                                        className={`w-full px-4 py-3 min-h-[64px] flex items-center gap-3 text-left transition cursor-pointer ${
+                                          isSelected
+                                            ? 'bg-[var(--mv-surface-2)]'
+                                            : 'hover:bg-[var(--mv-surface)]'
+                                        }`}
+                                      >
+                                        <div className="w-10 h-10 rounded-full bg-[var(--mv-surface-2)] border border-[var(--mv-border)] flex items-center justify-center shrink-0">
+                                          <Users className="w-4 h-4 text-[var(--mv-text-muted)]" />
+                                        </div>
+                                        <div className="flex-1 min-w-0">
+                                          <div className="flex items-center justify-between gap-2">
+                                            <span className="text-sm font-semibold text-[var(--mv-text)] truncate">
+                                              {g.name}
+                                            </span>
+                                            <span className="text-[11px] text-[var(--mv-text-subtle)] font-mono tabular-nums shrink-0">
+                                              {formatShortTime(g.lastMessageAt)}
+                                            </span>
+                                          </div>
+                                          <p className="text-xs text-[var(--mv-text-muted)] truncate mt-0.5">
+                                            {g.lastMessagePreview || `${g.members.length} members`}
+                                          </p>
+                                        </div>
+                                      </button>
+                                    </SwipeableChatRow>
+                                  );
+                                }
+
+                                const c = item.contact;
+                                return (
+                                  <SwipeableChatRow
+                                    key={c.userId}
+                                    pinned={item.pinned}
+                                    muted={item.muted}
+                                    archived
+                                    onTogglePin={() =>
+                                      void handleTogglePinThread('contact', c.userId)
+                                    }
+                                    onToggleMute={() =>
+                                      void handleToggleMuteThread('contact', c.userId)
+                                    }
+                                    onToggleArchive={() =>
+                                      void handleToggleArchiveThread('contact', c.userId)
+                                    }
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => setActiveThreadId(c.userId)}
+                                      className={`w-full px-4 py-3 min-h-[64px] flex items-center gap-3 text-left transition cursor-pointer ${
+                                        isSelected
+                                          ? 'bg-[var(--mv-surface-2)]'
+                                          : 'hover:bg-[var(--mv-surface)]'
+                                      }`}
+                                    >
+                                      <Avatar
+                                        name={c.displayName}
+                                        avatarDataUrl={c.avatarDataUrl}
+                                        size="sm"
+                                      />
+                                      <div className="flex-1 min-w-0">
+                                        <div className="flex items-center justify-between gap-2">
+                                          <span className="text-sm font-semibold text-[var(--mv-text)] truncate">
+                                            {c.displayName}
+                                          </span>
+                                          <span className="text-[11px] text-[var(--mv-text-subtle)] font-mono tabular-nums shrink-0">
+                                            {formatShortTime(c.lastMessageAt)}
+                                          </span>
+                                        </div>
+                                        <p className="text-xs text-[var(--mv-text-muted)] truncate mt-0.5">
+                                          {c.lastMessagePreview || `@${c.handle}`}
+                                        </p>
+                                      </div>
+                                    </button>
+                                  </SwipeableChatRow>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -2149,6 +2530,9 @@ export function App() {
               scheduledMessages={activeScheduled}
               draft={activeThreadId ? drafts[activeThreadId] || '' : ''}
               onDraftChange={handleDraftChange}
+              chatWallpaper={settings.chatWallpaper}
+              customWallpaperDataUrl={settings.customWallpaperDataUrl}
+              textSize={settings.textSize}
               typingLabel={activeTypingLabel}
               mediaProgress={mediaProgress}
               mediaErrors={mediaErrors}

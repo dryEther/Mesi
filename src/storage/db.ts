@@ -1,5 +1,6 @@
 import Dexie, { type Table } from 'dexie';
 import type {
+  ChatWallpaperId,
   ContactRecord,
   EncryptedBlobPayload,
   FolderBackupConfig,
@@ -8,6 +9,7 @@ import type {
   MediaTransferState,
   MessageRecord,
   MessageStatus,
+  MessageTextSize,
   OneTimePrekeySecrets,
   OutboxRecord,
   RatchetSessionState,
@@ -30,12 +32,14 @@ import {
 import {
   createVaultLockConfig,
   unwrapLocalDekWithPin,
+  unwrapRawLocalDekWithPin,
   verifyVaultPin,
   wrapLocalDekWithPin,
 } from '../crypto/vaultLock';
+import { enrollBiometricForVault, unlockDekWithBiometric } from '../crypto/biometricUnlock';
 
 interface KeyStoreRow {
-  id: 'master';
+  id: 'master' | 'biometric-wrap';
   key: CryptoKey;
 }
 
@@ -249,6 +253,7 @@ export async function enableOrUpdatePinWrappedVault(params: {
 
   await rekeyAllEncryptedTables(oldKey, newKey);
   await db.keyStore.delete('master');
+  await db.keyStore.delete('biometric-wrap');
   await db.kv.delete('vaultLock');
   await db.lockMeta.put({ id: 'lock', config: lockConfig });
   cachedMasterKey = newKey;
@@ -264,9 +269,77 @@ export async function disablePinWrappedVault(): Promise<void> {
   const newKey = await generateNonExportableMasterKey();
   await rekeyAllEncryptedTables(oldKey, newKey);
   await db.keyStore.put({ id: 'master', key: newKey });
+  await db.keyStore.delete('biometric-wrap');
   await db.lockMeta.delete('lock');
   await db.kv.delete('vaultLock');
   cachedMasterKey = newKey;
+}
+
+/**
+ * Enrolls Face ID / Touch ID / Fingerprint to unlock the existing PIN-encrypted vault.
+ * Requires the current Vault PIN once to unwrap and re-wrap the local DEK securely.
+ */
+export async function enableBiometricUnlock(params: {
+  currentPin: string;
+  userId: string;
+  displayName: string;
+}): Promise<VaultLockConfig> {
+  const lockRow = await db.lockMeta.get('lock');
+  if (!lockRow?.config?.enabled || !lockRow.config.wrappedDek) {
+    throw new Error('Enable a Vault PIN first before turning on biometric unlock.');
+  }
+  const verdict = await verifyVaultPin(lockRow.config, params.currentPin);
+  if (verdict !== 'unlock') {
+    throw new Error('Incorrect current Vault PIN.');
+  }
+  const rawDek = await unwrapRawLocalDekWithPin(lockRow.config.wrappedDek, params.currentPin);
+  try {
+    const enrolled = await enrollBiometricForVault({
+      userId: params.userId,
+      displayName: params.displayName,
+      rawDek,
+    });
+    if (enrolled.platformWrapKey) {
+      await db.keyStore.put({ id: 'biometric-wrap', key: enrolled.platformWrapKey });
+    } else {
+      await db.keyStore.delete('biometric-wrap');
+    }
+    const updated: VaultLockConfig = {
+      ...lockRow.config,
+      biometric: enrolled.meta,
+      updatedAt: Date.now(),
+    };
+    await db.lockMeta.put({ id: 'lock', config: updated });
+    return updated;
+  } finally {
+    rawDek.fill(0);
+  }
+}
+
+export async function disableBiometricUnlock(): Promise<VaultLockConfig | null> {
+  await db.keyStore.delete('biometric-wrap');
+  const lockRow = await db.lockMeta.get('lock');
+  if (!lockRow?.config) return null;
+  const updated: VaultLockConfig = {
+    ...lockRow.config,
+    biometric: undefined,
+    updatedAt: Date.now(),
+  };
+  await db.lockMeta.put({ id: 'lock', config: updated });
+  return updated;
+}
+
+/**
+ * Unlocks the local vault using Face ID / Touch ID / Fingerprint and caches the DEK in RAM.
+ */
+export async function unlockLocalVaultWithBiometric(config: VaultLockConfig): Promise<boolean> {
+  if (!config.biometric?.enabled) return false;
+  const dek = await unlockDekWithBiometric(config.biometric, async () => {
+    const row = await db.keyStore.get('biometric-wrap');
+    return row?.key ?? null;
+  });
+  cachedMasterKey = dek;
+  return true;
 }
 
 /**
@@ -332,6 +405,9 @@ export interface LocalAppSettings {
   lastBackupAt?: number;
   folderBackup: FolderBackupConfig;
   customRelays: string[];
+  chatWallpaper: ChatWallpaperId;
+  customWallpaperDataUrl?: string;
+  textSize: MessageTextSize;
 }
 
 export const DEFAULT_APP_SETTINGS: LocalAppSettings = {
@@ -342,6 +418,8 @@ export const DEFAULT_APP_SETTINGS: LocalAppSettings = {
   useEncryptedMediaOutbox: false,
   folderBackup: { ...DEFAULT_FOLDER_BACKUP },
   customRelays: [],
+  chatWallpaper: 'default',
+  textSize: 'medium',
 };
 
 export async function saveIdentity(identity: UserIdentitySecrets): Promise<void> {

@@ -1,0 +1,7 @@
+# Local secrets & SQLite runtime state (never commit these)
+**/.env
+node/node_modules/
+node/data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

@@ -556,7 +556,7 @@ export default {
 
       return json({
         service: 'meshvault-federated-relay',
-        version: '2.3.0',
+        version: '2.4.0',
         name: env.RELAY_NAME || 'MeshVault Federated Relay',
         mode: env.RELAY_INVITE_CODE ? 'invite-only' : env.RELAY_MODE || 'open',
         pushEnabled: Boolean(vapidPublicKey),
@@ -568,6 +568,8 @@ export default {
         turnCapReached,
         federatedForwarding: true,
         privateByDefault: true,
+        accountDeletionSupported: true,
+        deviceRevocationSupported: true,
         maxEnvelopeBytes: MAX_ENVELOPE_BYTES,
         shards: Number(env.MAILBOX_SHARDS || 64),
       });
@@ -639,6 +641,8 @@ export default {
             userPublicKeys: body.userPublicKeys,
             mailboxId,
             deviceId: body.device?.deviceId || mailboxId,
+            deviceLabel: String(body.device?.label || '').slice(0, 48),
+            devicePlatform: String(body.device?.platform || '').slice(0, 32),
             discoverable,
             accessKeyHash,
           }),
@@ -712,6 +716,223 @@ export default {
       }
 
       return json({ ok: true, discoverable: Boolean(discoverable) });
+    }
+
+    // 3c. Authenticated Account Deletion — permanently releases @handle & purges server backup + device mailboxes
+    if (request.method === 'POST' && path === '/v1/account/delete') {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ error: 'invalid_json' }, 400);
+      }
+      const userId = String(body.userId || '').trim().toLowerCase();
+      const handle = String(body.handle || '').trim().toLowerCase();
+      const ts = Number(body.ts || 0);
+      const sig = String(body.sig || '');
+
+      if (
+        !USER_ID_REGEX.test(userId) ||
+        !HANDLE_REGEX.test(handle) ||
+        !sig ||
+        Math.abs(Date.now() - ts) > AUTH_WINDOW_MS
+      ) {
+        return json({ error: 'unauthorized' }, 401);
+      }
+
+      const dirResp = await getDirectoryStub(env).fetch(
+        new Request('https://internal/dir/delete-account', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ userId, handle, ts, sig }),
+        })
+      );
+      if (!dirResp.ok) return dirResp;
+      const dirData = await dirResp.json();
+
+      let purgedMailboxes = 0;
+      for (const devRef of dirData.mailboxes || []) {
+        if (devRef?.mailboxId && MAILBOX_REGEX.test(String(devRef.mailboxId))) {
+          const mResp = await getMailboxStub(env, String(devRef.mailboxId)).fetch(
+            new Request('https://internal/mbx/purge', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ mailboxId: String(devRef.mailboxId).toLowerCase(), userId }),
+            })
+          );
+          if (mResp.ok) purgedMailboxes += 1;
+        }
+      }
+
+      return json({
+        ok: true,
+        releasedHandle: handle,
+        alreadyReleased: Boolean(dirData.alreadyReleased),
+        purgedMailboxes,
+      });
+    }
+
+    // 3c2. Authenticated Linked Devices List — returns all devices registered under this userId
+    if (request.method === 'POST' && path === '/v1/devices/list') {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ error: 'invalid_json' }, 400);
+      }
+      const userId = String(body.userId || '').trim().toLowerCase();
+      const ts = Number(body.ts || 0);
+      const sig = String(body.sig || '');
+      if (!USER_ID_REGEX.test(userId) || !sig || Math.abs(Date.now() - ts) > AUTH_WINDOW_MS) {
+        return json({ error: 'unauthorized' }, 401);
+      }
+      return getDirectoryStub(env).fetch(
+        new Request('https://internal/dir/list-devices', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ userId, ts, sig }),
+        })
+      );
+    }
+
+    // 3c3. Authenticated Single-Device Revocation — removes one lost/stolen device without deleting the account
+    if (request.method === 'POST' && path === '/v1/devices/revoke') {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ error: 'invalid_json' }, 400);
+      }
+      const userId = String(body.userId || '').trim().toLowerCase();
+      const targetMailboxId = String(body.targetMailboxId || '').trim().toLowerCase();
+      const ts = Number(body.ts || 0);
+      const sig = String(body.sig || '');
+      if (
+        !USER_ID_REGEX.test(userId) ||
+        !MAILBOX_REGEX.test(targetMailboxId) ||
+        !sig ||
+        Math.abs(Date.now() - ts) > AUTH_WINDOW_MS
+      ) {
+        return json({ error: 'unauthorized' }, 401);
+      }
+
+      const dirResp = await getDirectoryStub(env).fetch(
+        new Request('https://internal/dir/revoke-device', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ userId, targetMailboxId, ts, sig }),
+        })
+      );
+      if (!dirResp.ok) return dirResp;
+      const dirData = await dirResp.json();
+
+      await getMailboxStub(env, targetMailboxId).fetch(
+        new Request('https://internal/mbx/purge-single', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mailboxId: targetMailboxId, userId }),
+        })
+      );
+
+      return json({
+        ok: true,
+        revokedMailboxId: targetMailboxId,
+        devices: dirData.devices || [],
+      });
+    }
+
+    // 3d. Relay Operator Full Reset — clears all claimed usernames, backups, and mailbox shards
+    // Disabled by default unless RELAY_ADMIN_SECRET (>= 16 chars) is configured via `wrangler secret put`.
+    if (request.method === 'POST' && path === '/v1/admin/reset') {
+      const configuredSecret = String(env.RELAY_ADMIN_SECRET || '').trim();
+      if (!configuredSecret || configuredSecret.length < 16) {
+        return json({ error: 'admin_reset_disabled' }, 503);
+      }
+
+      const authHeader = String(request.headers.get('authorization') || '');
+      const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+        ? authHeader.slice(7).trim()
+        : '';
+      const headerToken = String(request.headers.get('x-mv-admin-secret') || '').trim();
+      const providedSecret = bearerToken || headerToken;
+
+      if (!timingSafeEqualStr(providedSecret, configuredSecret)) {
+        return json({ error: 'forbidden' }, 403);
+      }
+
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ error: 'invalid_json' }, 400);
+      }
+      if (body?.confirm !== 'RESET_ALL_USERNAMES') {
+        return json(
+          { error: 'confirmation_required', expected: 'RESET_ALL_USERNAMES' },
+          400
+        );
+      }
+
+      const totalShards = Math.max(1, Math.min(4096, Number(env.MAILBOX_SHARDS || 64)));
+      const dirResp = await getDirectoryStub(env).fetch(
+        new Request('https://internal/dir/admin-reset', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ resetVapid: body.resetVapid === true }),
+        })
+      );
+      if (!dirResp.ok) return dirResp;
+      const dirResult = await dirResp.json();
+
+      // Purge active mailbox shards (staying safely under Cloudflare's 50 subrequests/request free-tier limit).
+      const shardNames = new Set();
+      if (body.allShards === true) {
+        const start = Math.max(0, Math.floor(Number(body.shardStart || 0)));
+        const limit = Math.max(1, Math.min(40, Math.floor(Number(body.shardLimit || 40))));
+        const end = Math.min(totalShards, start + limit);
+        for (let i = start; i < end; i++) {
+          shardNames.add(`mbx:${i.toString(16).padStart(3, '0')}`);
+        }
+        const cleared = [];
+        for (const name of shardNames) {
+          const r = await env.RELAY_HUB.get(env.RELAY_HUB.idFromName(name)).fetch(
+            new Request('https://internal/mbx/admin-reset', { method: 'POST' })
+          );
+          if (r.ok) cleared.push(name);
+        }
+        return json({
+          ok: true,
+          deletedHandles: dirResult.deletedHandles || 0,
+          deletedBackups: dirResult.deletedBackups || 0,
+          clearedShards: cleared.length,
+          complete: end >= totalShards,
+          nextShardStart: end < totalShards ? end : null,
+        });
+      }
+
+      for (const mbxId of dirResult.mailboxIds || []) {
+        if (typeof mbxId === 'string' && MAILBOX_REGEX.test(mbxId)) {
+          shardNames.add(getMailboxShardName(mbxId, env));
+        }
+      }
+      const uniqueShards = Array.from(shardNames);
+      const batch = uniqueShards.slice(0, 40);
+      let clearedShards = 0;
+      for (const name of batch) {
+        const r = await env.RELAY_HUB.get(env.RELAY_HUB.idFromName(name)).fetch(
+          new Request('https://internal/mbx/admin-reset', { method: 'POST' })
+        );
+        if (r.ok) clearedShards += 1;
+      }
+
+      return json({
+        ok: true,
+        deletedHandles: dirResult.deletedHandles || 0,
+        deletedBackups: dirResult.deletedBackups || 0,
+        clearedShards,
+        remainingActiveShards: Math.max(0, uniqueShards.length - batch.length),
+        complete: uniqueShards.length <= batch.length,
+      });
     }
 
     // 4. Replenish one-time PQ prekeys or rotate signed prekey
@@ -1485,6 +1706,9 @@ export class RelayHub {
         // Socket closed immediately
       }
 
+      if (typeof globalThis.__mvCreateWsUpgradeResponse === 'function') {
+        return globalThis.__mvCreateWsUpgradeResponse(client);
+      }
       return new Response(null, { status: 101, webSocket: client });
     }
 
@@ -1629,6 +1853,8 @@ export class RelayHub {
         filtered.unshift({
           mailboxId: data.mailboxId,
           deviceId: data.deviceId,
+          label: data.deviceLabel || undefined,
+          platform: data.devicePlatform || undefined,
           updatedAt: now,
         });
         const nextHash = accessKeyHash || existing.access_key_hash || '';
@@ -1649,7 +1875,15 @@ export class RelayHub {
         data.userId,
         data.displayName,
         JSON.stringify(data.userPublicKeys),
-        JSON.stringify([{ mailboxId: data.mailboxId, deviceId: data.deviceId, updatedAt: now }]),
+        JSON.stringify([
+          {
+            mailboxId: data.mailboxId,
+            deviceId: data.deviceId,
+            label: data.deviceLabel || undefined,
+            platform: data.devicePlatform || undefined,
+            updatedAt: now,
+          },
+        ]),
         discoverable,
         accessKeyHash,
         now
@@ -1691,6 +1925,171 @@ export class RelayHub {
         discoverable: Boolean(discoverable),
         accessKeyHash: nextHash,
         mailboxes: JSON.parse(row.mailboxes_json || '[]'),
+      });
+    }
+
+    if (path === '/dir/delete-account') {
+      const body = await request.json();
+      const userId = String(body.userId || '').toLowerCase();
+      const handle = String(body.handle || '').toLowerCase();
+      const ts = Number(body.ts || 0);
+      const sig = String(body.sig || '');
+
+      if (Math.abs(Date.now() - ts) > AUTH_WINDOW_MS) {
+        return json({ error: 'timestamp_expired' }, 401);
+      }
+
+      const row = this.sql
+        .exec('SELECT * FROM handles WHERE user_id = ? AND handle = ?', userId, handle)
+        .toArray()[0];
+
+      if (!row) {
+        // Fallback: if handle was already released, still allow removing a leftover backup if signed by root key
+        const backupRow = this.sql
+          .exec('SELECT root_ed_pub FROM vault_backups WHERE user_id = ?', userId)
+          .toArray()[0];
+        if (backupRow?.root_ed_pub) {
+          const validBackupSig = await verifyEd25519(
+            `meshvault-delete-account-v2:${userId}:${handle}:${ts}`,
+            sig,
+            backupRow.root_ed_pub
+          );
+          if (!validBackupSig) return json({ error: 'invalid_signature' }, 401);
+          this.sql.exec('DELETE FROM vault_backups WHERE user_id = ?', userId);
+          return json({ ok: true, handle, alreadyReleased: true, mailboxes: [] });
+        }
+        return json({ error: 'account_not_found' }, 404);
+      }
+
+      const userPubKeys = JSON.parse(row.user_pub_keys);
+      const valid = await verifyEd25519(
+        `meshvault-delete-account-v2:${userId}:${handle}:${ts}`,
+        sig,
+        userPubKeys.ed25519PublicKey
+      );
+      if (!valid) return json({ error: 'invalid_signature' }, 401);
+
+      // Collect every linked device mailbox registered under this userId
+      const allUserRows = this.sql
+        .exec('SELECT mailboxes_json FROM handles WHERE user_id = ?', userId)
+        .toArray();
+      const seenMailboxes = new Set();
+      const mailboxes = [];
+      for (const r of allUserRows) {
+        try {
+          const list = JSON.parse(r.mailboxes_json || '[]');
+          for (const item of list) {
+            const mbx = String(item?.mailboxId || '').toLowerCase();
+            if (mbx && !seenMailboxes.has(mbx)) {
+              seenMailboxes.add(mbx);
+              mailboxes.push({ ...item, mailboxId: mbx });
+            }
+          }
+        } catch {
+          // Ignore malformed JSON
+        }
+      }
+
+      this.sql.exec('DELETE FROM handles WHERE user_id = ?', userId);
+      this.sql.exec('DELETE FROM vault_backups WHERE user_id = ?', userId);
+
+      return json({
+        ok: true,
+        handle,
+        alreadyReleased: false,
+        mailboxes,
+      });
+    }
+
+    if (path === '/dir/list-devices') {
+      const body = await request.json();
+      const userId = String(body.userId || '').toLowerCase();
+      const ts = Number(body.ts || 0);
+      const sig = String(body.sig || '');
+      if (Math.abs(Date.now() - ts) > AUTH_WINDOW_MS) {
+        return json({ error: 'timestamp_expired' }, 401);
+      }
+      const row = this.sql
+        .exec('SELECT * FROM handles WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1', userId)
+        .toArray()[0];
+      if (!row) return json({ error: 'user_not_found' }, 404);
+
+      const userPubKeys = JSON.parse(row.user_pub_keys);
+      const valid = await verifyEd25519(
+        `meshvault-list-devices-v2:${userId}:${ts}`,
+        sig,
+        userPubKeys.ed25519PublicKey
+      );
+      if (!valid) return json({ error: 'invalid_signature' }, 401);
+
+      const devices = JSON.parse(row.mailboxes_json || '[]');
+      return json({ ok: true, devices });
+    }
+
+    if (path === '/dir/revoke-device') {
+      const body = await request.json();
+      const userId = String(body.userId || '').toLowerCase();
+      const targetMailboxId = String(body.targetMailboxId || '').toLowerCase();
+      const ts = Number(body.ts || 0);
+      const sig = String(body.sig || '');
+      if (Math.abs(Date.now() - ts) > AUTH_WINDOW_MS) {
+        return json({ error: 'timestamp_expired' }, 401);
+      }
+      const row = this.sql
+        .exec('SELECT * FROM handles WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1', userId)
+        .toArray()[0];
+      if (!row) return json({ error: 'user_not_found' }, 404);
+
+      const userPubKeys = JSON.parse(row.user_pub_keys);
+      const valid = await verifyEd25519(
+        `meshvault-revoke-device-v2:${userId}:${targetMailboxId}:${ts}`,
+        sig,
+        userPubKeys.ed25519PublicKey
+      );
+      if (!valid) return json({ error: 'invalid_signature' }, 401);
+
+      const current = JSON.parse(row.mailboxes_json || '[]');
+      const remaining = current.filter(
+        (m) => String(m?.mailboxId || '').toLowerCase() !== targetMailboxId
+      );
+      this.sql.exec(
+        'UPDATE handles SET mailboxes_json = ?, updated_at = ? WHERE user_id = ?',
+        JSON.stringify(remaining),
+        Date.now(),
+        userId
+      );
+      return json({ ok: true, devices: remaining });
+    }
+
+    if (path === '/dir/admin-reset') {
+      const body = await request.json().catch(() => ({}));
+      const handleRows = this.sql.exec('SELECT mailboxes_json FROM handles').toArray();
+      const backupCountRow = this.sql.exec('SELECT COUNT(*) as c FROM vault_backups').toArray()[0];
+      const mailboxIds = [];
+      for (const r of handleRows) {
+        try {
+          const list = JSON.parse(r.mailboxes_json || '[]');
+          for (const item of list) {
+            if (item?.mailboxId) mailboxIds.push(String(item.mailboxId).toLowerCase());
+          }
+        } catch {
+          // Ignore malformed row
+        }
+      }
+
+      this.sql.exec('DELETE FROM handles');
+      this.sql.exec('DELETE FROM vault_backups');
+      this.sql.exec('DELETE FROM rate_limits');
+      if (body.resetVapid === true) {
+        this.sql.exec('DELETE FROM worker_config');
+        this.cachedVapid = null;
+      }
+
+      return json({
+        ok: true,
+        deletedHandles: handleRows.length,
+        deletedBackups: Number(backupCountRow?.c || 0),
+        mailboxIds,
       });
     }
 
@@ -2175,6 +2574,102 @@ export class RelayHub {
       const dev = await this.verifyMailboxAuth(body.mailboxId, body.message, body.sig);
       if (!dev) return json({ error: 'unauthorized' }, 401);
       return json({ ok: true, userId: dev.user_id });
+    }
+
+    if (path === '/mbx/purge') {
+      const body = await request.json();
+      const mailboxId = String(body.mailboxId || '').toLowerCase();
+      const userId = String(body.userId || '').toLowerCase();
+      if (!MAILBOX_REGEX.test(mailboxId) || !USER_ID_REGEX.test(userId)) {
+        return json({ error: 'invalid_identifiers' }, 400);
+      }
+
+      // Collect this mailbox plus any other devices belonging to userId on this shard
+      const shardUserRows = this.sql
+        .exec('SELECT mailbox_id FROM devices WHERE user_id = ?', userId)
+        .toArray();
+      const targetMailboxes = new Set([mailboxId]);
+      for (const r of shardUserRows) {
+        if (r?.mailbox_id) targetMailboxes.add(String(r.mailbox_id).toLowerCase());
+      }
+
+      const deleteNotice = JSON.stringify({
+        op: 'account_deleted',
+        reason: 'account_deleted',
+        ts: Date.now(),
+      });
+
+      for (const mbx of targetMailboxes) {
+        this.sql.exec('DELETE FROM devices WHERE mailbox_id = ? AND user_id = ?', mbx, userId);
+        this.sql.exec('DELETE FROM one_time_prekeys WHERE mailbox_id = ?', mbx);
+        this.sql.exec('DELETE FROM envelopes WHERE mailbox_id = ?', mbx);
+        this.sql.exec('DELETE FROM push_subs WHERE mailbox_id = ?', mbx);
+
+        for (const ws of this.ctx.getWebSockets(mbx)) {
+          try {
+            ws.send(deleteNotice);
+          } catch {
+            // Ignore send failure on closing socket
+          }
+          try {
+            ws.close(4100, 'account_deleted');
+          } catch {
+            // Ignore closed socket
+          }
+        }
+      }
+      return json({ ok: true, purgedCount: targetMailboxes.size });
+    }
+
+    if (path === '/mbx/purge-single') {
+      const body = await request.json();
+      const mailboxId = String(body.mailboxId || '').toLowerCase();
+      const userId = String(body.userId || '').toLowerCase();
+      if (!MAILBOX_REGEX.test(mailboxId) || !USER_ID_REGEX.test(userId)) {
+        return json({ error: 'invalid_identifiers' }, 400);
+      }
+
+      this.sql.exec('DELETE FROM devices WHERE mailbox_id = ? AND user_id = ?', mailboxId, userId);
+      this.sql.exec('DELETE FROM one_time_prekeys WHERE mailbox_id = ?', mailboxId);
+      this.sql.exec('DELETE FROM envelopes WHERE mailbox_id = ?', mailboxId);
+      this.sql.exec('DELETE FROM push_subs WHERE mailbox_id = ?', mailboxId);
+
+      const revokeNotice = JSON.stringify({
+        op: 'device_revoked',
+        reason: 'device_revoked',
+        ts: Date.now(),
+      });
+      for (const ws of this.ctx.getWebSockets(mailboxId)) {
+        try {
+          ws.send(revokeNotice);
+        } catch {
+          // Ignore send failure
+        }
+        try {
+          ws.close(4101, 'device_revoked');
+        } catch {
+          // Ignore closed socket
+        }
+      }
+      return json({ ok: true });
+    }
+
+    if (path === '/mbx/admin-reset') {
+      this.sql.exec('DELETE FROM devices');
+      this.sql.exec('DELETE FROM one_time_prekeys');
+      this.sql.exec('DELETE FROM envelopes');
+      this.sql.exec('DELETE FROM push_subs');
+      this.sql.exec('DELETE FROM federation_outbox');
+      this.sql.exec('DELETE FROM rate_limits');
+
+      for (const ws of this.ctx.getWebSockets()) {
+        try {
+          ws.close(1000, 'relay_reset');
+        } catch {
+          // Ignore closed socket
+        }
+      }
+      return json({ ok: true });
     }
 
     return json({ error: 'not_found' }, 404);

@@ -192,6 +192,9 @@ export interface GroupRecord {
   adminUserIds: string[];
   members: GroupMemberRef[];
   muted?: boolean;
+  pinned?: boolean;
+  pinnedAt?: number;
+  archived?: boolean;
   defaultBurnAfterSec?: number;
   unreadCount: number;
   lastMessagePreview?: string;
@@ -468,6 +471,9 @@ export interface ContactRecord {
   devices: ContactDeviceRef[];
   defaultBurnAfterSec?: number;
   muted?: boolean;
+  pinned?: boolean;
+  pinnedAt?: number;
+  archived?: boolean;
   unreadCount: number;
   lastMessagePreview?: string;
   lastMessageAt?: number;
@@ -548,6 +554,19 @@ export interface WrappedDekBlob {
   iterations: number;
 }
 
+export interface BiometricLockMeta {
+  enabled: boolean;
+  mode: 'prf' | 'platform-key';
+  credentialIdB64: string;
+  prfSaltB64?: string;
+  spkiPublicKeyB64?: string;
+  wrappedDek: {
+    nonceB64: string;
+    ciphertextB64: string;
+  };
+  enrolledAt: number;
+}
+
 export interface VaultLockConfig {
   enabled: boolean;
   saltB64: string;
@@ -556,11 +575,32 @@ export interface VaultLockConfig {
   duressPinHashB64?: string;
   /** AES-256-GCM wrapped local database encryption key (present when PIN-locked at rest) */
   wrappedDek?: WrappedDekBlob;
+  /** Optional Face ID / Touch ID / Fingerprint unlock metadata */
+  biometric?: BiometricLockMeta;
   /** Optional non-sensitive display name shown on lock screen so user knows whose vault it is */
   displayNameHint?: string;
   autoLockMs: number; // 0 = immediate on hidden, 60000 = 1m, 300000 = 5m, 900000 = 15m, -1 = manual only
   updatedAt: number;
 }
+
+export interface LinkedDeviceSummary {
+  mailboxId: string;
+  deviceId: string;
+  label?: string;
+  platform?: string;
+  updatedAt: number;
+}
+
+export type ChatWallpaperId =
+  | 'default'
+  | 'subtle-grid'
+  | 'soft-aurora'
+  | 'warm-linen'
+  | 'midnight-slate'
+  | 'deep-pine'
+  | 'custom';
+
+export type MessageTextSize = 'small' | 'medium' | 'large';
 
 export type BackupSchedule = '6h' | '24h' | '7d';
 

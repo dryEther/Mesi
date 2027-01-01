@@ -57,8 +57,10 @@ import {
 import {
   ackEnvelopesHttp,
   buildAuthenticatedWsUrl,
+  checkAccountOrDeviceStatusOnRelay,
   fetchUserBundleViaHomeRelay,
   forwardEnvelopeViaHomeRelay,
+  MailboxAuthError,
   pollMailbox,
   uploadPrekeys,
   type IncomingRawEnvelope,
@@ -96,6 +98,7 @@ export interface SyncEngineCallbacks {
   onThreadUpdated: (threadId: string) => void;
   onTypingChanged: (threadId: string, isTyping: boolean, senderName?: string) => void;
   onMediaSignal: (senderContact: ContactRecord, signal: MediaSignal) => void;
+  onAccountDeletedRemotely?: (reason: 'account_deleted' | 'device_revoked') => void;
 }
 
 export function formatBurnDurationLabel(sec?: number): string {
@@ -121,6 +124,7 @@ export class FederatedSyncEngine {
   private flushingOutbox = false;
   private needsReflush = false;
   private wsOpenedAt = 0;
+  private remoteDeletionHandled = false;
 
   private processedEnvelopeIds = new Set<string>();
   private inboundQueue: Promise<void> = Promise.resolve();
@@ -327,6 +331,14 @@ export class FederatedSyncEngine {
     socket.onmessage = (event) => {
       try {
         const frame = JSON.parse(typeof event.data === 'string' ? event.data : '');
+        if (frame.op === 'account_deleted') {
+          this.triggerRemoteAccountDeletion('account_deleted');
+          return;
+        }
+        if (frame.op === 'device_revoked') {
+          this.triggerRemoteAccountDeletion('device_revoked');
+          return;
+        }
         if (frame.op === 'envelope' && frame.id && frame.payload) {
           this.enqueueInbound(
             {
@@ -345,14 +357,29 @@ export class FederatedSyncEngine {
 
     socket.onerror = () => {};
 
-    socket.onclose = () => {
+    socket.onclose = (event) => {
       if (this.ws === socket) this.ws = null;
       if (this.pingTimer !== null) {
         window.clearInterval(this.pingTimer);
         this.pingTimer = null;
       }
+      if (event.code === 4100 || event.reason === 'account_deleted') {
+        this.triggerRemoteAccountDeletion('account_deleted');
+        return;
+      }
+      if (event.code === 4101 || event.reason === 'device_revoked') {
+        this.triggerRemoteAccountDeletion('device_revoked');
+        return;
+      }
       if (!this.stopped) this.scheduleReconnect();
     };
+  }
+
+  private triggerRemoteAccountDeletion(reason: 'account_deleted' | 'device_revoked'): void {
+    if (this.remoteDeletionHandled) return;
+    this.remoteDeletionHandled = true;
+    this.stop();
+    this.callbacks.onAccountDeletedRemotely?.(reason);
   }
 
   private scheduleReconnect(): void {
@@ -381,7 +408,16 @@ export class FederatedSyncEngine {
       if (res.remainingOneTimePrekeys < 10) {
         void this.replenishOneTimePrekeys();
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof MailboxAuthError && !this.stopped && !this.remoteDeletionHandled) {
+        const status = await checkAccountOrDeviceStatusOnRelay(
+          this.identity,
+          this.localDevice.mailboxId
+        );
+        if (status === 'account_deleted' || status === 'device_revoked') {
+          this.triggerRemoteAccountDeletion(status);
+        }
+      }
       // Transient offline / wake error
     }
   }
