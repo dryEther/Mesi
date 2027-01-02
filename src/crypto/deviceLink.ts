@@ -107,7 +107,7 @@ export async function decryptDeviceLinkToken(
 ): Promise<DeviceLinkPayloadV1> {
   const trimmed = rawToken.trim();
   if (!trimmed.startsWith(LINK_PREFIX)) {
-    throw new Error('This QR code is not a valid MeshVault device link.');
+    throw new Error('This QR code is not a valid Silo device link.');
   }
 
   let envelope: DeviceLinkEnvelopeV1;

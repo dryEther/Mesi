@@ -106,11 +106,11 @@ export async function enrollBiometricForVault(params: {
   const creationOptions = {
     publicKey: {
       challenge,
-      rp: { name: 'MeshVault' },
+      rp: { name: 'Silo' },
       user: {
         id: userIdBytes,
-        name: params.displayName || 'MeshVault User',
-        displayName: params.displayName || 'MeshVault User',
+        name: params.displayName || 'Silo User',
+        displayName: params.displayName || 'Silo User',
       },
       pubKeyCredParams: [
         { type: 'public-key' as const, alg: -7 }, // ES256 (P-256)

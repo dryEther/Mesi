@@ -1,5 +1,6 @@
 import Dexie, { type Table } from 'dexie';
 import type {
+  AccentColorId,
   ChatWallpaperId,
   ContactRecord,
   EncryptedBlobPayload,
@@ -408,6 +409,9 @@ export interface LocalAppSettings {
   chatWallpaper: ChatWallpaperId;
   customWallpaperDataUrl?: string;
   textSize: MessageTextSize;
+  accentColor: AccentColorId;
+  customAccentHex?: string;
+  bubbleRadius: number;
 }
 
 export const DEFAULT_APP_SETTINGS: LocalAppSettings = {
@@ -420,6 +424,9 @@ export const DEFAULT_APP_SETTINGS: LocalAppSettings = {
   customRelays: [],
   chatWallpaper: 'default',
   textSize: 'medium',
+  accentColor: 'amber',
+  customAccentHex: '#2563eb',
+  bubbleRadius: 16,
 };
 
 export async function saveIdentity(identity: UserIdentitySecrets): Promise<void> {

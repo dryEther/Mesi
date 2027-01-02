@@ -602,6 +602,16 @@ export type ChatWallpaperId =
 
 export type MessageTextSize = 'small' | 'medium' | 'large';
 
+export type AccentColorId =
+  | 'amber'
+  | 'emerald'
+  | 'ocean'
+  | 'indigo'
+  | 'violet'
+  | 'rose'
+  | 'teal'
+  | 'custom';
+
 export type BackupSchedule = '6h' | '24h' | '7d';
 
 export interface FolderBackupConfig {

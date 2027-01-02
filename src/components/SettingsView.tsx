@@ -4,6 +4,7 @@ import {
   BookOpen,
   Camera,
   Check,
+  CheckCheck,
   ChevronDown,
   ChevronUp,
   CloudUpload,
@@ -21,7 +22,9 @@ import {
   LogOut,
   Monitor,
   Moon,
+  Palette,
   RefreshCw,
+  RotateCcw,
   Server,
   ShieldAlert,
   ShieldCheck,
@@ -76,9 +79,22 @@ import { formatFullHandle, getRelayHost } from '../utils/inviteLink';
 import { cropAndCompressAvatar } from '../utils/mediaHelpers';
 import {
   compressWallpaperImage,
+  getChatWallpaperStyle,
   getMessageTextSizeClass,
   WALLPAPER_PRESETS,
 } from '../data/wallpapers';
+import {
+  ACCENT_PRESETS,
+  BUBBLE_RADIUS_PRESETS,
+  clampBubbleRadius,
+  DEFAULT_ACCENT_COLOR,
+  DEFAULT_BUBBLE_RADIUS,
+  DEFAULT_CUSTOM_ACCENT_HEX,
+  MAX_BUBBLE_RADIUS,
+  MIN_BUBBLE_RADIUS,
+  normalizeHexColor,
+} from '../data/appearance';
+import { triggerHaptic } from '../utils/haptics';
 import type { ThemePreference } from '../hooks/useTheme';
 import { Avatar } from './Avatar';
 
@@ -859,7 +875,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
             <div className="rounded-xl bg-[var(--mv-bg)] border border-[var(--mv-border)] p-3 flex justify-end">
               <div
-                className={`px-3.5 py-2 rounded-2xl rounded-br-md bg-[var(--mv-bubble-me)] border border-[var(--mv-bubble-me-border)] text-[var(--mv-text)] ${getMessageTextSizeClass(
+                className={`px-3.5 py-2 rounded-[var(--mv-bubble-radius)] rounded-br-[var(--mv-bubble-tail-radius)] bg-[var(--mv-bubble-me)] border border-[var(--mv-bubble-me-border)] text-[var(--mv-text)] ${getMessageTextSizeClass(
                   settings.textSize || 'medium'
                 )}`}
               >
@@ -985,6 +1001,235 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
           </div>
         </section>
+
+        {/* Chat Style: Custom Color Accents & Bubble Corner Radii */}
+        {(() => {
+          const activeAccent = settings.accentColor || DEFAULT_ACCENT_COLOR;
+          const activeCustomHex = normalizeHexColor(
+            settings.customAccentHex || DEFAULT_CUSTOM_ACCENT_HEX
+          );
+          const activeRadius = clampBubbleRadius(settings.bubbleRadius ?? DEFAULT_BUBBLE_RADIUS);
+          const isCustomized =
+            activeAccent !== DEFAULT_ACCENT_COLOR || activeRadius !== DEFAULT_BUBBLE_RADIUS;
+
+          return (
+            <section className="rounded-2xl bg-[var(--mv-surface)] border border-[var(--mv-border)] p-4 sm:p-5 space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="text-sm font-semibold text-[var(--mv-text)] flex items-center gap-1.5">
+                    <Palette className="w-4 h-4 text-[var(--mv-accent)]" />
+                    <span>Chat Style &amp; Accent</span>
+                  </div>
+                  <p className="text-xs text-[var(--mv-text-muted)]">
+                    Customize your accent color and message bubble corner radius.
+                  </p>
+                </div>
+                {isCustomized && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic('light');
+                      void onUpdateSettings({
+                        ...settings,
+                        accentColor: DEFAULT_ACCENT_COLOR,
+                        bubbleRadius: DEFAULT_BUBBLE_RADIUS,
+                      });
+                    }}
+                    className="min-h-[34px] px-2.5 rounded-lg bg-[var(--mv-surface-2)] hover:bg-[var(--mv-surface-hover)] text-xs font-semibold text-[var(--mv-text-muted)] hover:text-[var(--mv-text)] inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Reset</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Live Two-Bubble Chat Preview */}
+              <div
+                className="rounded-xl border border-[var(--mv-border)] p-3.5 space-y-2.5 overflow-hidden"
+                style={getChatWallpaperStyle(
+                  settings.chatWallpaper || 'default',
+                  settings.customWallpaperDataUrl
+                )}
+              >
+                <div className="flex justify-start">
+                  <div
+                    className={`max-w-[82%] px-3.5 py-2 rounded-[var(--mv-bubble-radius)] rounded-bl-[var(--mv-bubble-tail-radius)] bg-[var(--mv-bubble-peer)] border border-[var(--mv-bubble-peer-border)] text-[var(--mv-text)] shadow-xs transition-[border-radius] duration-150 ${getMessageTextSizeClass(
+                      settings.textSize || 'medium'
+                    )}`}
+                  >
+                    <p>Hey! How does this corner shape feel?</p>
+                    <div className="mt-0.5 text-[10px] text-[var(--mv-text-subtle)] font-mono">
+                      10:24 AM
+                    </div>
+                  </div>
+                </div>
+                <div className="flex justify-end">
+                  <div
+                    className={`max-w-[82%] px-3.5 py-2 rounded-[var(--mv-bubble-radius)] rounded-br-[var(--mv-bubble-tail-radius)] bg-[var(--mv-bubble-me)] border border-[var(--mv-bubble-me-border)] text-[var(--mv-text)] shadow-xs transition-[border-radius,background-color,border-color] duration-150 ${getMessageTextSizeClass(
+                      settings.textSize || 'medium'
+                    )}`}
+                  >
+                    <p>Super crisp — love the new accent tint!</p>
+                    <div className="mt-0.5 flex items-center justify-end gap-1 text-[10px] text-[var(--mv-text-subtle)] font-mono">
+                      <span>10:25 AM</span>
+                      <CheckCheck className="w-3.5 h-3.5 text-[var(--mv-accent)]" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Color Accent Picker */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[var(--mv-text)]">Accent Color</span>
+                  <span className="text-[11px] font-mono text-[var(--mv-text-muted)] uppercase">
+                    {activeAccent === 'custom'
+                      ? activeCustomHex
+                      : ACCENT_PRESETS.find((p) => p.id === activeAccent)?.name || 'Amber'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-4 sm:grid-cols-8 gap-2">
+                  {ACCENT_PRESETS.map((preset) => {
+                    const selected = activeAccent === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        aria-label={`Accent color: ${preset.name}`}
+                        aria-pressed={selected}
+                        onClick={() => {
+                          triggerHaptic('light');
+                          void onUpdateSettings({ ...settings, accentColor: preset.id });
+                        }}
+                        className={`min-h-[58px] rounded-xl p-1.5 border flex flex-col items-center justify-center gap-1 transition cursor-pointer ${
+                          selected
+                            ? 'border-[var(--mv-accent)] bg-[var(--mv-accent-soft)]'
+                            : 'border-[var(--mv-border)] bg-[var(--mv-bg)]/50 hover:border-[var(--mv-text-subtle)]'
+                        }`}
+                      >
+                        <span
+                          className="w-6 h-6 rounded-full flex items-center justify-center shadow-xs border border-black/10"
+                          style={{ backgroundColor: preset.swatchHex }}
+                        >
+                          {selected && <Check className="w-3.5 h-3.5 text-white stroke-[3]" />}
+                        </span>
+                        <span className="text-[10px] font-medium text-[var(--mv-text-secondary)] truncate max-w-full">
+                          {preset.name}
+                        </span>
+                      </button>
+                    );
+                  })}
+
+                  {/* Custom Hex Color Picker */}
+                  <label
+                    aria-label="Pick custom accent color"
+                    className={`relative min-h-[58px] rounded-xl p-1.5 border flex flex-col items-center justify-center gap-1 transition cursor-pointer ${
+                      activeAccent === 'custom'
+                        ? 'border-[var(--mv-accent)] bg-[var(--mv-accent-soft)]'
+                        : 'border-[var(--mv-border)] bg-[var(--mv-bg)]/50 hover:border-[var(--mv-text-subtle)]'
+                    }`}
+                  >
+                    <input
+                      type="color"
+                      value={activeCustomHex}
+                      onChange={(e) => {
+                        const nextHex = normalizeHexColor(e.target.value);
+                        void onUpdateSettings({
+                          ...settings,
+                          accentColor: 'custom',
+                          customAccentHex: nextHex,
+                        });
+                      }}
+                      className="sr-only"
+                    />
+                    <span
+                      className="w-6 h-6 rounded-full flex items-center justify-center shadow-xs border border-black/15"
+                      style={{
+                        background:
+                          activeAccent === 'custom'
+                            ? activeCustomHex
+                            : 'conic-gradient(#f43f5e, #f59e0b, #10b981, #0ea5e9, #6366f1, #ec4899, #f43f5e)',
+                      }}
+                    >
+                      {activeAccent === 'custom' && (
+                        <Check className="w-3.5 h-3.5 text-white drop-shadow stroke-[3]" />
+                      )}
+                    </span>
+                    <span className="text-[10px] font-medium text-[var(--mv-text-secondary)]">
+                      Custom
+                    </span>
+                  </label>
+                </div>
+              </div>
+
+              {/* Bubble Corner Radius */}
+              <div className="pt-3 border-t border-[var(--mv-border)] space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[var(--mv-text)]">
+                    Bubble Corner Radius
+                  </span>
+                  <span className="text-xs font-mono tabular-nums text-[var(--mv-accent)] font-semibold">
+                    {activeRadius}px
+                  </span>
+                </div>
+
+                {/* Preset Buttons */}
+                <div className="grid grid-cols-4 gap-1.5 p-1 rounded-xl bg-[var(--mv-surface-2)]">
+                  {BUBBLE_RADIUS_PRESETS.map((preset) => {
+                    const selected = activeRadius === preset.px;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => {
+                          triggerHaptic('light');
+                          void onUpdateSettings({ ...settings, bubbleRadius: preset.px });
+                        }}
+                        className={`min-h-[38px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                          selected
+                            ? 'bg-[var(--mv-surface)] text-[var(--mv-text)] shadow-sm'
+                            : 'text-[var(--mv-text-muted)] hover:text-[var(--mv-text)]'
+                        }`}
+                      >
+                        <span
+                          className="w-3.5 h-3.5 border-2 border-current opacity-80 shrink-0"
+                          style={{
+                            borderRadius: `${Math.min(7, Math.max(2, Math.round(preset.px / 3)))}px`,
+                          }}
+                        />
+                        <span>{preset.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Precision Slider */}
+                <div className="flex items-center gap-3">
+                  <span className="text-[11px] font-mono text-[var(--mv-text-subtle)] shrink-0">
+                    {MIN_BUBBLE_RADIUS}px
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="Bubble corner radius in pixels"
+                    min={MIN_BUBBLE_RADIUS}
+                    max={MAX_BUBBLE_RADIUS}
+                    step={1}
+                    value={activeRadius}
+                    onChange={(e) => {
+                      const nextRadius = clampBubbleRadius(Number(e.target.value));
+                      void onUpdateSettings({ ...settings, bubbleRadius: nextRadius });
+                    }}
+                    className="flex-1 h-2 rounded-lg appearance-none bg-[var(--mv-surface-2)] accent-[var(--mv-accent)] cursor-pointer"
+                  />
+                  <span className="text-[11px] font-mono text-[var(--mv-text-subtle)] shrink-0">
+                    {MAX_BUBBLE_RADIUS}px
+                  </span>
+                </div>
+              </div>
+            </section>
+          );
+        })()}
 
         {/* Vault PIN & Device-Theft Protection */}
         <section
@@ -1534,7 +1779,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <span>Push Notifications</span>
               </div>
               <p className="text-xs text-[var(--mv-text-muted)]">
-                Get notified about new messages even when MeshVault is closed.
+                Get notified about new messages even when Silo is closed.
               </p>
               {pushNote && <p className="text-xs text-[var(--mv-accent)] pt-1">{pushNote}</p>}
             </div>

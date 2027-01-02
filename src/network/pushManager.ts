@@ -47,7 +47,7 @@ export async function enableWebPushForDevice(params: {
   if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
     return {
       enabled: false,
-      reason: 'Web Push is not supported in this browser context. Install MeshVault to your Home Screen first.',
+      reason: 'Web Push is not supported in this browser context. Install Silo to your Home Screen first.',
     };
   }
 

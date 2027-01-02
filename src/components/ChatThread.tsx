@@ -1174,14 +1174,14 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                         triggerReact(msg.id, '❤️');
                       }
                     }}
-                    className={`rounded-2xl space-y-1.5 transition-all ${
+                    className={`rounded-[var(--mv-bubble-radius)] space-y-1.5 transition-all ${
                       isFramelessExpression && !isTimeLocked && !isViewOnceActive
                         ? 'px-1.5 py-1 bg-transparent border border-transparent text-[var(--mv-text)]'
                         : parsedExpression?.kind === 'gif' && !isTimeLocked && !isViewOnceActive
                           ? 'p-1.5 bg-[var(--mv-surface)] border border-[var(--mv-border)] text-[var(--mv-text)]'
                           : isMe
-                            ? 'px-3.5 py-2.5 bg-[var(--mv-bubble-me)] border border-[var(--mv-bubble-me-border)] text-[var(--mv-text)] rounded-br-md'
-                            : 'px-3.5 py-2.5 bg-[var(--mv-bubble-peer)] border border-[var(--mv-bubble-peer-border)] text-[var(--mv-text)] rounded-bl-md'
+                            ? 'px-3.5 py-2.5 bg-[var(--mv-bubble-me)] border border-[var(--mv-bubble-me-border)] text-[var(--mv-text)] rounded-br-[var(--mv-bubble-tail-radius)]'
+                            : 'px-3.5 py-2.5 bg-[var(--mv-bubble-peer)] border border-[var(--mv-bubble-peer-border)] text-[var(--mv-text)] rounded-bl-[var(--mv-bubble-tail-radius)]'
                     } ${
                       isFlashed
                         ? 'ring-2 ring-[var(--mv-accent)]'
@@ -1340,7 +1340,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                                       url: localUrl,
                                     })
                                   }
-                                  className="group/img relative block rounded-xl overflow-hidden border border-[var(--mv-border)] focus:outline-none focus:ring-2 focus:ring-[var(--mv-accent)] cursor-pointer"
+                                  className="group/img relative block rounded-[max(6px,calc(var(--mv-bubble-radius)-4px))] overflow-hidden border border-[var(--mv-border)] focus:outline-none focus:ring-2 focus:ring-[var(--mv-accent)] cursor-pointer"
                                   aria-label={`View image ${media.fileName}`}
                                 >
                                     <img

@@ -219,7 +219,7 @@ export async function decryptVaultArchive<T>(
   archive: EncryptedVaultArchiveV1
 ): Promise<T> {
   if (!archive || archive.format !== 'meshvault-archive' || archive.v !== 1) {
-    throw new Error('This file is not a valid MeshVault backup (.mvault).');
+    throw new Error('This file is not a valid Silo backup (.mvault).');
   }
   const salt = fromBase64(archive.saltB64);
   const nonce = fromBase64(archive.nonce);

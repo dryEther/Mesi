@@ -422,7 +422,7 @@ export const AddContactSheet: React.FC<AddContactSheetProps> = ({
                 <div className="p-2.5 rounded-2xl bg-white border border-[var(--mv-border)]">
                   <img
                     src={myQrDataUrl}
-                    alt="Your MeshVault QR code"
+                    alt="Your Silo QR code"
                     className="w-44 h-44 rounded-lg"
                   />
                 </div>

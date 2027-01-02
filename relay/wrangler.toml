@@ -6,7 +6,7 @@ compatibility_date = "2026-01-01"
 # "open" allows anyone to register a handle; "invite-only" requires RELAY_INVITE_CODE secret
 RELAY_MODE = "open"
 # Display name shown to users connecting to this federated node
-RELAY_NAME = "MeshVault Federated Relay"
+RELAY_NAME = "Silo Federated Relay"
 # Number of SQLite Durable Object shards for horizontal mailbox scaling (16, 64, 256, or 1024)
 MAILBOX_SHARDS = "64"
 # Optional calls-only TURN monthly hard cap in GB:

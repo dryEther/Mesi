@@ -1,6 +1,6 @@
-# MeshVault Self-Hosted Relay — Minimal Node 22 Alpine Image
+# Silo Self-Hosted Relay — Minimal Node 22 Alpine Image
 # Build context must be the "relay/" directory:
-#   docker build -f relay/docker/Dockerfile -t meshvault-relay relay/
+#   docker build -f relay/docker/Dockerfile -t silo-relay relay/
 
 FROM node:22-alpine
 

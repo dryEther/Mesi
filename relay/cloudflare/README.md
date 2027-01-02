@@ -1,6 +1,6 @@
-# MeshVault Relay — Cloudflare Workers (Free Public HTTPS, No Domain Needed)
+# Silo Relay — Cloudflare Workers (Free Public HTTPS, No Domain Needed)
 
-The fastest way to put a **free, always-on, public** MeshVault relay online with **zero servers to manage** and **no domain to buy**.
+The fastest way to put a **free, always-on, public** Silo relay online with **zero servers to manage** and **no domain to buy**.
 
 Cloudflare gives every free account an automatic HTTPS address like:
 `https://mesi-relay.<your-subdomain>.workers.dev`
@@ -28,7 +28,7 @@ At the end of the output, Cloudflare prints your live HTTPS URL:
 ```text
 https://mesi-relay.<your-subdomain>.workers.dev
 ```
-Copy that URL and paste it into MeshVault when creating or switching a relay. That's it! Push notification keys and the encrypted SQLite store are created automatically on first boot.
+Copy that URL and paste it into Silo when creating or switching a relay. That's it! Push notification keys and the encrypted SQLite store are created automatically on first boot.
 
 ---
 

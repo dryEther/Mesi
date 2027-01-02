@@ -3,7 +3,7 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
-    container_name: meshvault-relay
+    container_name: silo-relay
     restart: unless-stopped
     env_file:
       - path: .env
@@ -13,7 +13,7 @@ services:
       HOST: "0.0.0.0"
       DATA_DIR: "/data"
       TRUST_PROXY: "true"
-      RELAY_NAME: ${RELAY_NAME:-My MeshVault Relay}
+      RELAY_NAME: ${RELAY_NAME:-My Silo Relay}
       RELAY_MODE: ${RELAY_MODE:-open}
       RELAY_INVITE_CODE: ${RELAY_INVITE_CODE:-}
       RELAY_ADMIN_SECRET: ${RELAY_ADMIN_SECRET:-}
@@ -22,13 +22,13 @@ services:
     ports:
       - "${RELAY_PORT:-8787}:8787"
     volumes:
-      - meshvault_relay_data:/data
+      - silo_relay_data:/data
 
   # Optional: automatic Let's Encrypt HTTPS if you DO own a domain.
   # Start with: docker compose --profile https up -d
   caddy:
     image: caddy:2-alpine
-    container_name: meshvault-relay-https
+    container_name: silo-relay-https
     profiles: ["https"]
     restart: unless-stopped
     depends_on:
@@ -40,10 +40,10 @@ services:
       - "443:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - meshvault_caddy_data:/data
-      - meshvault_caddy_config:/config
+      - silo_caddy_data:/data
+      - silo_caddy_config:/config
 
 volumes:
-  meshvault_relay_data:
-  meshvault_caddy_data:
-  meshvault_caddy_config:
+  silo_relay_data:
+  silo_caddy_data:
+  silo_caddy_config:

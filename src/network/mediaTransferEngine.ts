@@ -315,7 +315,7 @@ export class SenderHostedMediaEngine {
           messageId,
           opts?.isAutoLive
             ? 'Sender went offline before the file could stream. Tap Download once they are back online.'
-            : 'Sender is currently offline or their app is closed. Ask them to open MeshVault, then tap Retry.'
+            : 'Sender is currently offline or their app is closed. Ask them to open Silo, then tap Retry.'
         );
         this.onMediaUpdated(latest.peerUserId, messageId);
       })();

@@ -25,6 +25,8 @@
   --mv-bubble-me-border: rgba(184, 115, 11, 0.28);
   --mv-bubble-peer: #ffffff;
   --mv-bubble-peer-border: #dce2ec;
+  --mv-bubble-radius: 16px;
+  --mv-bubble-tail-radius: 6px;
   --mv-success: #15803d;
   --mv-success-soft: rgba(21, 128, 61, 0.1);
   --mv-danger: #dc2626;

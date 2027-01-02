@@ -1,10 +1,10 @@
-# MeshVault Relay — Tailscale Deployment (Private Tailnet OR Free Public HTTPS)
+# Silo Relay — Tailscale Deployment (Private Tailnet OR Free Public HTTPS)
 
-Run your own MeshVault relay on a **home computer, old laptop, Raspberry Pi, or mini PC** with **automatic, browser-trusted HTTPS** (`https://meshvault-relay.<your-tailnet>.ts.net`) — **no domain to buy, no router port forwarding, and no SSL certificates to renew**.
+Run your own Silo relay on a **home computer, old laptop, Raspberry Pi, or mini PC** with **automatic, browser-trusted HTTPS** (`https://silo-relay.<your-tailnet>.ts.net`) — **no domain to buy, no router port forwarding, and no SSL certificates to renew**.
 
 ### Pick Your Privacy Mode
 - **Private Tailnet-Only (`serve-private.json` / `private`)**: Only devices logged into your Tailscale account (or shared with family/friends via Tailscale) can even see the relay. Completely invisible to the public internet.
-- **Free Public Internet (`serve-public.json` / `public`)**: Uses **Tailscale Funnel** so anyone you invite on the public internet can connect to `https://meshvault-relay.<your-tailnet>.ts.net` over HTTPS without installing Tailscale on their phone!
+- **Free Public Internet (`serve-public.json` / `public`)**: Uses **Tailscale Funnel** so anyone you invite on the public internet can connect to `https://silo-relay.<your-tailnet>.ts.net` over HTTPS without installing Tailscale on their phone!
 
 ---
 
@@ -33,9 +33,9 @@ Run your own MeshVault relay on a **home computer, old laptop, Raspberry Pi, or 
    ```
 4. Find your live HTTPS URL:
    ```bash
-   docker exec meshvault-tailscale tailscale serve status
+   docker exec silo-tailscale tailscale serve status
    ```
-   Copy the `https://meshvault-relay.<your-tailnet>.ts.net` URL shown and paste it into MeshVault!
+   Copy the `https://silo-relay.<your-tailnet>.ts.net` URL shown and paste it into Silo!
 
 > **Security bonus:** In this Docker setup, the relay only listens on `127.0.0.1` inside Tailscale's private container network—it never opens any port on your home router or local Wi-Fi.
 

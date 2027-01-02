@@ -1,4 +1,4 @@
-name: Deploy MeshVault to GitHub Pages
+name: Deploy Silo to GitHub Pages
 
 on:
   push:

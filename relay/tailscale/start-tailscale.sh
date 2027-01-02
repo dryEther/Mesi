@@ -40,7 +40,7 @@ echo ""
 echo "Active Tailscale HTTPS status:"
 tailscale serve status || true
 echo ""
-echo "Starting MeshVault Relay on 127.0.0.1:$PORT..."
+echo "Starting Silo Relay on 127.0.0.1:$PORT..."
 echo "(Press Ctrl+C to stop the relay.)"
 echo ""
 

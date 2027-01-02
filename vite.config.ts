@@ -28,10 +28,10 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: base,
-          name: 'MeshVault — Federated Post-Quantum Messenger',
-          short_name: 'MeshVault',
+          name: 'Silo — Private Encrypted Messenger',
+          short_name: 'Silo',
           description:
-            'Enterprise zero-knowledge post-quantum federated messenger with locked-phone Web Push, blind dropboxes, and TURN-encrypted calls.',
+            'Private end-to-end encrypted messenger with voice notes, disappearing messages, private groups, and theft-protected local storage.',
           theme_color: '#090B0E',
           background_color: '#090B0E',
           display: 'standalone',

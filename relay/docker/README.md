@@ -1,6 +1,6 @@
-# MeshVault Relay — One-Command Docker Deployment
+# Silo Relay — One-Command Docker Deployment
 
-Start a complete, persistent MeshVault relay in **one command** on any machine with Docker (Mac, Windows Docker Desktop, Linux VPS, Raspberry Pi, Synology, Unraid, or Coolify).
+Start a complete, persistent Silo relay in **one command** on any machine with Docker (Mac, Windows Docker Desktop, Linux VPS, Raspberry Pi, Synology, Unraid, or Coolify).
 
 ---
 
@@ -41,9 +41,9 @@ curl http://127.0.0.1:8787/v1/info
 
 ## Getting HTTPS for Phones
 
-MeshVault requires an `https://` address on phones and installed apps:
+Silo requires an `https://` address on phones and installed apps:
 
-- **No domain? Use Tailscale (recommended!):** See [`../tailscale/README.md`](../tailscale/README.md) for a plug-and-play Docker Compose setup that gives you a free `https://meshvault-relay.<your-tailnet>.ts.net` URL (either private to your Tailnet or open to the public internet).
+- **No domain? Use Tailscale (recommended!):** See [`../tailscale/README.md`](../tailscale/README.md) for a plug-and-play Docker Compose setup that gives you a free `https://silo-relay.<your-tailnet>.ts.net` URL (either private to your Tailnet or open to the public internet).
 - **Have your own domain?** Point your domain's DNS A record to this server, set `RELAY_DOMAIN=relay.yourdomain.com` in `.env`, and run:
   ```bash
   docker compose --profile https up -d

@@ -1,8 +1,8 @@
-# MeshVault Architecture & Roadmap
+# Silo Architecture & Roadmap
 
 ## 1. Zero-Storage Baseline & Post-Quantum Messaging Architecture
 
-MeshVault is a zero-knowledge, post-quantum federated messenger designed for **100% reliable asynchronous delivery** across every browser, mobile PWA, Wi-Fi router, cellular CGNAT, and independent relay server:
+Silo is a zero-knowledge, post-quantum federated messenger designed for **100% reliable asynchronous delivery** across every browser, mobile PWA, Wi-Fi router, cellular CGNAT, and independent relay server:
 
 - **Messages & Rich Interactive Envelopes:** End-to-end encrypted with Hybrid Post-Quantum **PQXDH + Double Ratchet** (`X25519 + ML-KEM-768`, `Ed25519 + ML-DSA-65`) inside Sealed Sender envelopes. Envelopes rest briefly in a sharded blind SQLite dropbox only until the recipient device ACKs receipt, then are immediately deleted.
 - **Zero-Knowledge Innovation Layer (Client-Executed):** Voice notes with live waveform scrubbing, quoted replies, emoji reactions, message edits, cryptographic Delete-for-Everyone tombstones, read-triggered disappearing burn timers, hold-to-reveal View-Once secrets, silent whispers, inline `||spoilers||`, time-locked dead-drop capsules, federated cross-relay encrypted groups (epoch key rotation), `@mentions`, zero-knowledge polls, XSS-safe Markdown/code blocks/interactive checklists, Note-to-Self **Saved Vault**, and local full-text search all execute strictly on-device inside sealed PQ envelopes—relays never see metadata, group rosters, polls, or search queries.
@@ -24,7 +24,7 @@ Live packet-level WebRTC diagnostics across real mobile and desktop devices reve
 3. **Locked-Screen Ringing & Background Keepalive Limits:** Web Push cannot ring a locked iPhone or Android device with native full-screen call UI or keep an audio/ICE session alive in the background without OS-level **CallKit / PushKit (iOS)** and **Telecom ConnectionService (Android)**.
 
 ### Preserved Federated Relay Contract for Future Native Clients
-The MeshVault Federated Relay v2 protocol retains full forward compatibility so future native apps (e.g., built with Swift/Kotlin/Flutter/Rust via Antigravity) can implement rock-solid calling on the **exact same user accounts and relays**:
+The Silo Federated Relay v2 protocol retains full forward compatibility so future native apps (e.g., built with Swift/Kotlin/Flutter/Rust via Antigravity) can implement rock-solid calling on the **exact same user accounts and relays**:
 
 - **Native Transport Advantages:** Native apps can bind directly to Tailscale/ZeroTier/NetBird `utun`/`tun0` sockets, run `libwebrtc` with full host/LAN/mesh interface visibility, integrate Apple CallKit/PushKit and Android Telecom, and optionally connect to host-operated `coturn` or Cloudflare Realtime TURN.
 - **Preserved Relay Endpoints & Envelopes:**
@@ -44,7 +44,7 @@ The MeshVault Federated Relay v2 protocol retains full forward compatibility so 
 
 ## 4. Optional Relay-Hosted Encrypted Media Outbox & Vendor-Agnostic Self-Hosting
 
-Mobile OSes suspend locked PWAs within seconds, preventing background P2P file pulls. To support convenient offline media pulls **without compromising the zero-storage baseline**, MeshVault defines an **opt-in, host-controlled encrypted media outbox** behind a pluggable storage adapter:
+Mobile OSes suspend locked PWAs within seconds, preventing background P2P file pulls. To support convenient offline media pulls **without compromising the zero-storage baseline**, Silo defines an **opt-in, host-controlled encrypted media outbox** behind a pluggable storage adapter:
 
 - **Off by default — Host & User Opt-In:** Public relays keep `mediaOutboxEnabled: false` (`none` adapter). Private/family/team relays can advertise:
   ```json

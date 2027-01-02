@@ -12,7 +12,7 @@ import {
   saveBackupDirectoryHandle,
 } from './db';
 
-const BACKUP_FILE_PREFIX = 'meshvault-backup-';
+const BACKUP_FILE_PREFIX = 'silo-backup-';
 const BACKUP_FILE_EXT = '.mvault';
 
 type PermissionStateCompat = 'granted' | 'denied' | 'prompt';

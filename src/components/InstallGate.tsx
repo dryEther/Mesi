@@ -6,10 +6,10 @@ import {
   KeyRound,
   Lock,
   Share,
-  ShieldCheck,
   Smartphone,
 } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { SiloLogo } from './SiloLogo';
 
 interface InstallGateProps {
   onBypassPreview?: () => void;
@@ -30,7 +30,7 @@ export const InstallGate: React.FC<InstallGateProps> = ({
     try {
       const outcome = await install();
       if (outcome === 'accepted') {
-        setInstallFeedback('Installing MeshVault… open it from your Home Screen once ready.');
+        setInstallFeedback('Installing Silo… open it from your Home Screen once ready.');
       } else if (outcome === 'dismissed') {
         setInstallFeedback('Installation canceled. You can install anytime from your browser menu.');
       } else {
@@ -48,14 +48,14 @@ export const InstallGate: React.FC<InstallGateProps> = ({
       <div className="w-full max-w-md mx-auto space-y-6">
         <div className="text-center space-y-3">
           <div className="w-16 h-16 mx-auto rounded-3xl bg-[var(--mv-surface)] border border-[var(--mv-border)] flex items-center justify-center shadow-sm">
-            <ShieldCheck className="w-8 h-8 text-[var(--mv-accent)]" />
+            <SiloLogo className="w-9 h-9 text-[var(--mv-text)]" />
           </div>
           <div className="space-y-1.5">
-            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight">Install MeshVault</h1>
+            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight">Install Silo</h1>
             <p className="text-sm text-[var(--mv-text-muted)] leading-relaxed">
               {hasPendingInvite
-                ? 'A friend invited you to chat privately. Install MeshVault for full-screen messaging and instant alerts.'
-                : 'Add MeshVault to your Home Screen for full-screen private chats, theft-locked storage, and instant notifications.'}
+                ? 'A friend invited you to chat privately. Install Silo for full-screen messaging and instant alerts.'
+                : 'Add Silo to your Home Screen for full-screen private chats, theft-locked storage, and instant notifications.'}
             </p>
           </div>
         </div>
@@ -99,7 +99,7 @@ export const InstallGate: React.FC<InstallGateProps> = ({
               className="w-full min-h-[52px] rounded-2xl bg-[var(--mv-accent)] hover:bg-[var(--mv-accent-hover)] text-[var(--mv-accent-text)] font-semibold text-sm flex items-center justify-center gap-2 transition active:scale-[0.98] cursor-pointer"
             >
               <Download className="w-4 h-4" />
-              <span>{installing ? 'Installing…' : 'Install MeshVault App'}</span>
+              <span>{installing ? 'Installing…' : 'Install Silo App'}</span>
             </button>
           ) : isIOS ? (
             <div className="rounded-2xl bg-[var(--mv-surface)] border border-[var(--mv-border)] p-4 space-y-2 text-xs text-[var(--mv-text-secondary)]">
@@ -112,7 +112,7 @@ export const InstallGate: React.FC<InstallGateProps> = ({
                 <br />
                 2. Scroll down and tap <strong>Add to Home Screen</strong>.
                 <br />
-                3. Open MeshVault from your Home Screen.
+                3. Open Silo from your Home Screen.
               </p>
             </div>
           ) : (

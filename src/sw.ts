@@ -146,7 +146,7 @@ self.addEventListener('push', (event) => {
           renotify?: boolean;
           vibrate?: number[];
         } = {
-          body: 'New post-quantum encrypted message waiting in your vault',
+          body: 'New private message waiting in Silo',
           icon: './icons/pwa-192x192.png',
           badge: './icons/pwa-192x192.png',
           tag: 'mv-new-message',
@@ -154,7 +154,7 @@ self.addEventListener('push', (event) => {
           vibrate: [120, 60, 120],
           data: { type: 'msg', url: './?wake=msg' },
         };
-        await self.registration.showNotification('MeshVault', options);
+        await self.registration.showNotification('Silo', options);
       }
     })()
   );

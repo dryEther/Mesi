@@ -35,7 +35,7 @@ const GUIDE_ARTICLES: GuideArticle[] = [
   {
     id: 'getting-started',
     category: 'Getting Started',
-    title: 'How MeshVault keeps your messages private',
+    title: 'How Silo keeps your messages private',
     summary:
       'Every message, voice note, photo, and group chat is locked on your device before it leaves. Only you and the people you message can read them.',
     steps: [
@@ -68,9 +68,9 @@ const GUIDE_ARTICLES: GuideArticle[] = [
       'Setting a Vault PIN locks the encryption key that protects your locally stored messages so nobody can read them — even if they steal your phone or inspect device storage.',
     steps: [
       'Open Settings -> Vault PIN & Theft Protection and tap Set PIN.',
-      'Choose a Vault PIN (4+ digits or a passphrase) and pick how fast MeshVault should auto-lock when idle or hidden.',
-      'Once enabled, locking or closing MeshVault clears your decryption key from memory immediately. Everything stored on the device stays scrambled until you type your PIN.',
-      'Optional Emergency Wipe PIN: Set a second decoy PIN. If anyone ever forces you to unlock MeshVault, entering the Emergency Wipe PIN silently erases all local chats and opens a clean, empty app.',
+      'Choose a Vault PIN (4+ digits or a passphrase) and pick how fast Silo should auto-lock when idle or hidden.',
+      'Once enabled, locking or closing Silo clears your decryption key from memory immediately. Everything stored on the device stays scrambled until you type your PIN.',
+      'Optional Emergency Wipe PIN: Set a second decoy PIN. If anyone ever forces you to unlock Silo, entering the Emergency Wipe PIN silently erases all local chats and opens a clean, empty app.',
     ],
     tip: 'Always write down your 12-word recovery phrase before enabling an Emergency Wipe PIN so you can restore your account later on a safe device.',
     action: { id: 'vault-pin', label: 'Set Up Vault PIN' },
@@ -83,10 +83,10 @@ const GUIDE_ARTICLES: GuideArticle[] = [
       'Keep rolling encrypted backup files (.mvault) automatically saved in any folder on your computer or phone — including folders synced by Google Drive, iCloud Drive, OneDrive, or Syncthing.',
     steps: [
       'Open Settings -> Encrypted Backups and tap Choose Backup Folder.',
-      'Select any folder you want MeshVault to save backups into and pick your schedule (Every 6 hours, Daily, or Weekly).',
-      'MeshVault automatically encrypts your chats, contacts, and groups into timestamped .mvault files and keeps the latest copies while removing older ones automatically.',
+      'Select any folder you want Silo to save backups into and pick your schedule (Every 6 hours, Daily, or Weekly).',
+      'Silo automatically encrypts your chats, contacts, and groups into timestamped .mvault files and keeps the latest copies while removing older ones automatically.',
       'By default, backups unlock automatically with your account’s 12-word recovery phrase so you never have to remember an extra password. You can also set a custom backup password if you prefer.',
-      'Using iPhone / Safari? Mobile Safari does not let web apps write directly to folders yet — tap Save Backup File anytime and MeshVault will gently remind you when a backup is due.',
+      'Using iPhone / Safari? Mobile Safari does not let web apps write directly to folders yet — tap Save Backup File anytime and Silo will gently remind you when a backup is due.',
     ],
     action: { id: 'backups', label: 'Open Backup Settings' },
   },
@@ -95,7 +95,7 @@ const GUIDE_ARTICLES: GuideArticle[] = [
     category: 'Multiple Devices',
     title: 'Reinstalling the app or signing in on another device',
     summary:
-      'If you delete and reinstall MeshVault—or add a second phone or laptop—you can sign right back into your exact account using your 12-word recovery phrase, a .mvault backup file, or a QR code.',
+      'If you delete and reinstall Silo—or add a second phone or laptop—you can sign right back into your exact account using your 12-word recovery phrase, a .mvault backup file, or a QR code.',
     steps: [
       'Deleted & reinstalled on your only device (12-Word Phrase): Tap Sign In -> 12 Words, enter your @username and 12-word recovery phrase. Your keys re-derive locally, the relay verifies your public key matches @username, and your encrypted contact list restores automatically.',
       'Restore full chat history from a backup file: Tap Sign In -> Backup, pick your latest .mvault file, and enter its password (or 12 words) to restore your account, contacts, groups, and chat history in one step.',
@@ -123,7 +123,7 @@ const GUIDE_ARTICLES: GuideArticle[] = [
     title: 'Common questions & quick fixes',
     summary: 'Quick answers if notifications, file downloads, or backups need attention.',
     steps: [
-      'Not getting alerts when the app is closed? Install MeshVault to your Home Screen first, then turn on Push Notifications in Settings.',
+      'Not getting alerts when the app is closed? Install Silo to your Home Screen first, then turn on Push Notifications in Settings.',
       'Forgot your Vault PIN? Because your local data is truly locked with your PIN, nobody can bypass it. Wipe the app, sign back in with your 12-word recovery phrase, and import your latest .mvault backup.',
       'Backup folder asks for permission after restarting? Browsers sometimes require one tap after a reboot — just tap Allow Backup Folder in Settings to resume automatic saves.',
       'Want your own private family or team server? Open Settings -> Advanced -> Server & Self-Hosting to connect to a private server URL.',
@@ -177,7 +177,7 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({ onClose, onQuick
               </div>
               <div className="min-w-0">
                 <h2 className="text-base font-bold text-[var(--mv-text)] truncate">
-                  MeshVault User Guide
+                  Silo User Guide
                 </h2>
                 <p className="text-xs text-[var(--mv-text-muted)] truncate">
                   Plain-English help for everyday privacy, backups &amp; devices

@@ -1,5 +1,5 @@
 /**
- * MeshVault v2.1 — Zero-Setup Federated Blind Relay (Cloudflare Worker + SQLite Durable Objects)
+ * Silo v2.4 — Zero-Setup Federated Blind Relay (Cloudflare Worker + SQLite Durable Objects)
  *
  * Enterprise Zero-Trust Guarantees:
  * - Zero manual VAPID setup: Auto-generates its own P-256 VAPID keypair on first boot inside
@@ -557,7 +557,7 @@ export default {
       return json({
         service: 'meshvault-federated-relay',
         version: '2.4.0',
-        name: env.RELAY_NAME || 'MeshVault Federated Relay',
+        name: env.RELAY_NAME || 'Silo Federated Relay',
         mode: env.RELAY_INVITE_CODE ? 'invite-only' : env.RELAY_MODE || 'open',
         pushEnabled: Boolean(vapidPublicKey),
         vapidPublicKey,

@@ -108,7 +108,14 @@ import { VaultLockScreen } from './components/VaultLockScreen';
 import { LinkDeviceModal } from './components/LinkDeviceModal';
 import { HelpGuideModal, type HelpQuickAction } from './components/HelpGuideModal';
 import { Avatar } from './components/Avatar';
+import { SiloLogo } from './components/SiloLogo';
 import { SwipeableChatRow } from './components/SwipeableChatRow';
+import {
+  applyAppearanceToDom,
+  DEFAULT_ACCENT_COLOR,
+  DEFAULT_BUBBLE_RADIUS,
+  readCachedAppearancePrefs,
+} from './data/appearance';
 import { formatStickerAwarePreview } from './data/stickers';
 
 type NavTab = 'chats' | 'contacts' | 'starred' | 'settings';
@@ -126,7 +133,11 @@ function formatShortTime(ts?: number): string {
 
 export function App() {
   const { isInstalled } = usePWAInstall();
-  const { preference: themePreference, setPreference: setThemePreference } = useTheme();
+  const {
+    preference: themePreference,
+    isDark,
+    setPreference: setThemePreference,
+  } = useTheme();
   const {
     showBanner: showUpdateBanner,
     updating,
@@ -213,6 +224,30 @@ export function App() {
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+
+  // Keep custom accent colors and bubble corner radii synchronized with Light/Dark theme
+  useEffect(() => {
+    if (booting || vaultLocked || !identity) {
+      applyAppearanceToDom(readCachedAppearancePrefs(), isDark);
+      return;
+    }
+    applyAppearanceToDom(
+      {
+        accentColor: settings.accentColor || DEFAULT_ACCENT_COLOR,
+        customAccentHex: settings.customAccentHex,
+        bubbleRadius: settings.bubbleRadius ?? DEFAULT_BUBBLE_RADIUS,
+      },
+      isDark
+    );
+  }, [
+    booting,
+    identity,
+    isDark,
+    settings.accentColor,
+    settings.bubbleRadius,
+    settings.customAccentHex,
+    vaultLocked,
+  ]);
 
   useEffect(() => {
     identityRef.current = identity;
@@ -1556,10 +1591,10 @@ export function App() {
     return (
       <div className="h-[100dvh] bg-[var(--mv-bg)] text-[var(--mv-text)] flex items-center justify-center">
         <div className="text-center space-y-3">
-          <div className="w-11 h-11 mx-auto rounded-2xl bg-[var(--mv-surface)] border border-[var(--mv-border)] flex items-center justify-center animate-pulse">
-            <ShieldCheck className="w-5 h-5 text-[var(--mv-accent)]" />
+          <div className="w-12 h-12 mx-auto rounded-2xl bg-[var(--mv-surface)] border border-[var(--mv-border)] flex items-center justify-center animate-pulse">
+            <SiloLogo className="w-7 h-7 text-[var(--mv-text)]" />
           </div>
-          <p className="text-xs text-[var(--mv-text-muted)]">Opening MeshVault…</p>
+          <p className="text-xs text-[var(--mv-text-muted)]">Opening Silo…</p>
         </div>
       </div>
     );
@@ -2573,11 +2608,11 @@ export function App() {
           ) : (
             <div className="flex-1 flex items-center justify-center p-8 text-center">
               <div className="max-w-sm space-y-4">
-                <div className="w-12 h-12 mx-auto rounded-2xl bg-[var(--mv-surface)] border border-[var(--mv-border)] flex items-center justify-center shadow-sm">
-                  <ShieldCheck className="w-6 h-6 text-[var(--mv-accent)]" />
+                <div className="w-14 h-14 mx-auto rounded-2xl bg-[var(--mv-surface)] border border-[var(--mv-border)] flex items-center justify-center shadow-sm">
+                  <SiloLogo className="w-8 h-8 text-[var(--mv-text)]" />
                 </div>
                 <div className="space-y-1.5">
-                  <h2 className="text-base font-bold text-[var(--mv-text)]">MeshVault</h2>
+                  <h2 className="text-base font-bold text-[var(--mv-text)]">Silo</h2>
                   <p className="text-xs text-[var(--mv-text-muted)] leading-relaxed">
                     Pick a conversation, jot private notes in your Saved Vault, or start a private group chat. Everything stays encrypted on your device.
                   </p>
@@ -2656,7 +2691,7 @@ export function App() {
           <div className="min-w-0">
             <p className="text-xs font-semibold text-[var(--mv-text)]">Update ready</p>
             <p className="text-[11px] text-[var(--mv-text-muted)]">
-              Reload to get the latest version of MeshVault.
+              Reload to get the latest version of Silo.
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">

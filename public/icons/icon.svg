@@ -1,13 +1,29 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
-  <rect width="512" height="512" rx="112" fill="#090B0E"/>
-  <path d="M256 76L412 166V346L256 436L100 346V166L256 76Z" stroke="#E2E8F0" stroke-width="18" stroke-linejoin="round"/>
-  <path d="M256 158L341 207V305L256 354L171 305V207L256 158Z" stroke="#E2A43B" stroke-width="14" stroke-linejoin="round"/>
-  <path d="M256 76V158M412 166L341 207M412 346L341 305M256 436V354M100 346L171 305M100 166L171 207" stroke="#64748B" stroke-width="8" stroke-linecap="round"/>
-  <circle cx="256" cy="256" r="24" fill="#E2A43B"/>
-  <circle cx="256" cy="76" r="14" fill="#F8FAFC"/>
-  <circle cx="412" cy="166" r="14" fill="#F8FAFC"/>
-  <circle cx="412" cy="346" r="14" fill="#F8FAFC"/>
-  <circle cx="256" cy="436" r="14" fill="#F8FAFC"/>
-  <circle cx="100" cy="346" r="14" fill="#F8FAFC"/>
-  <circle cx="100" cy="166" r="14" fill="#F8FAFC"/>
+  <defs>
+    <radialGradient id="siloBg" cx="50%" cy="22%" r="78%">
+      <stop offset="0%" stop-color="#19202B"/>
+      <stop offset="100%" stop-color="#090B0E"/>
+    </radialGradient>
+    <linearGradient id="siloGold" x1="256" y1="168" x2="256" y2="366" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F5C469"/>
+      <stop offset="100%" stop-color="#D4881C"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#siloBg)"/>
+  <!-- Outer architectural silo chamber -->
+  <path
+    d="M144 212 A112 112 0 0 1 368 212 V380 A30 30 0 0 1 338 410 H174 A30 30 0 0 1 144 380 Z"
+    fill="#121720"
+    stroke="#F1F5F9"
+    stroke-width="22"
+    stroke-linejoin="round"
+  />
+  <!-- Inner sealed gold vault arch -->
+  <path
+    d="M198 228 A58 58 0 0 1 314 228 V348 A14 14 0 0 1 300 362 H212 A14 14 0 0 1 198 348 Z"
+    fill="url(#siloGold)"
+  />
+  <!-- Minimalist obsidian monolith core / keyhole aperture -->
+  <circle cx="256" cy="244" r="22" fill="#0B0E13"/>
+  <rect x="242" y="256" width="28" height="66" rx="14" fill="#0B0E13"/>
 </svg>

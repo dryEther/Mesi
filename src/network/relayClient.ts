@@ -70,7 +70,7 @@ export async function fetchRelayCapabilities(relayUrl: string): Promise<RelayCap
       url: origin,
       service: data.service || 'meshvault-federated-relay',
       version: data.version || '2.1.0',
-      name: data.name || 'MeshVault Federated Relay',
+      name: data.name || 'Silo Federated Relay',
       mode: data.mode === 'invite-only' ? 'invite-only' : 'open',
       pushEnabled: Boolean(data.pushEnabled),
       vapidPublicKey: data.vapidPublicKey || null,

@@ -1,8 +1,8 @@
 {
-  "name": "meshvault-relay-node",
+  "name": "silo-relay-node",
   "version": "2.4.0",
   "private": true,
-  "description": "Standalone self-hosted Node.js + SQLite runner for the MeshVault Federated Relay",
+  "description": "Standalone self-hosted Node.js + SQLite runner for the Silo Federated Relay",
   "type": "module",
   "engines": {
     "node": ">=22.5.0"

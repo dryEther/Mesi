@@ -164,7 +164,7 @@ function resolveWorkerPath() {
     if (fs.existsSync(candidate)) return candidate;
   }
   throw new Error(
-    `Could not locate MeshVault worker.js. Checked: ${candidates.join(', ')}`
+    `Could not locate Silo worker.js. Checked: ${candidates.join(', ')}`
   );
 }
 
@@ -350,7 +350,7 @@ const MAX_WS_PAYLOAD_BYTES = 512 * 1024; // 512 KB per WebSocket frame
 function buildWorkerEnv(namespace) {
   return {
     RELAY_HUB: namespace,
-    RELAY_NAME: process.env.RELAY_NAME || 'MeshVault Self-Hosted Relay',
+    RELAY_NAME: process.env.RELAY_NAME || 'Silo Self-Hosted Relay',
     RELAY_MODE: process.env.RELAY_MODE || 'open',
     RELAY_INVITE_CODE: process.env.RELAY_INVITE_CODE || '',
     RELAY_ADMIN_SECRET: process.env.RELAY_ADMIN_SECRET || '',
@@ -563,7 +563,7 @@ if (isDirectRun) {
 
     console.log('');
     console.log('===============================================================');
-    console.log(`  MeshVault Relay is running!`);
+    console.log(`  Silo Relay is running!`);
     console.log('===============================================================');
     console.log(`  Name:       ${instance.workerEnv.RELAY_NAME}`);
     console.log(`  Mode:       ${mode}`);
@@ -573,14 +573,14 @@ if (isDirectRun) {
     }
     console.log(`  Data Dir:   ${dataDir}`);
     console.log('---------------------------------------------------------------');
-    console.log('  Remember: MeshVault requires HTTPS (e.g., Tailscale, Caddy,');
+    console.log('  Remember: Silo requires HTTPS (e.g., Tailscale, Caddy,');
     console.log('  Render, Fly.io, or Cloudflare Tunnel) when accessed from phones.');
     console.log('===============================================================');
     console.log('');
   });
 
   const gracefulExit = async () => {
-    console.log('\nShutting down MeshVault Relay cleanly...');
+    console.log('\nShutting down Silo Relay cleanly...');
     await instance.close();
     process.exit(0);
   };

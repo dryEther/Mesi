@@ -16,6 +16,7 @@ import {
   ShieldCheck,
   Upload,
 } from 'lucide-react';
+import { SiloLogo } from './SiloLogo';
 import type {
   ContactRecord,
   EncryptedVaultArchiveV1,
@@ -245,7 +246,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({
     try {
       const parsed = JSON.parse(await file.text()) as EncryptedVaultArchiveV1;
       if (parsed.format !== 'meshvault-archive' || parsed.v !== 1) {
-        throw new Error('Please choose a valid MeshVault .mvault backup file.');
+        throw new Error('Please choose a valid Silo .mvault backup file.');
       }
       setPendingBackupFile({ name: file.name, archive: parsed });
       setError(null);
@@ -484,7 +485,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({
     if (!createdSession) return;
     const { identity } = createdSession;
     const text = [
-      'MeshVault Account Recovery Card',
+      'Silo Account Recovery Card',
       'Keep this file private and safe. Anyone with these 12 words can sign in to your account.',
       '',
       `Username: @${identity.handle}`,
@@ -496,7 +497,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `meshvault-recovery-${identity.handle}.txt`;
+    a.download = `silo-recovery-${identity.handle}.txt`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -515,7 +516,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({
             <div className="space-y-1">
               <h2 className="text-lg font-bold">Save your 12-word recovery phrase</h2>
               <p className="text-xs text-[var(--mv-text-muted)] leading-relaxed">
-                If you ever delete and reinstall MeshVault or switch phones, you will need these 12 words (or an encrypted backup file) to sign back in to{' '}
+                If you ever delete and reinstall Silo or switch phones, you will need these 12 words (or an encrypted backup file) to sign back in to{' '}
                 <strong className="text-[var(--mv-text)]">@{createdSession.identity.handle}</strong>.
               </p>
             </div>
@@ -594,10 +595,10 @@ export const Onboarding: React.FC<OnboardingProps> = ({
         {/* Brand Header */}
         <div className="text-center space-y-3">
           <div className="w-14 h-14 mx-auto rounded-2xl bg-[var(--mv-surface)] border border-[var(--mv-border)] flex items-center justify-center shadow-sm">
-            <ShieldCheck className="w-7 h-7 text-[var(--mv-accent)]" />
+            <SiloLogo className="w-8 h-8 text-[var(--mv-text)]" />
           </div>
           <div className="space-y-1">
-            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight">MeshVault</h1>
+            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight">Silo</h1>
             <p className="text-sm text-[var(--mv-text-muted)]">
               {mode === 'create'
                 ? 'Private messaging that stays locked on your device.'
@@ -1023,7 +1024,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({
               className="min-h-[40px] px-3.5 rounded-xl text-xs font-medium text-[var(--mv-accent)] hover:bg-[var(--mv-accent-soft)] inline-flex items-center gap-1.5 transition cursor-pointer"
             >
               <BookOpen className="w-3.5 h-3.5" />
-              <span>How MeshVault works · User Guide</span>
+              <span>How Silo works · User Guide</span>
             </button>
           )}
         </div>

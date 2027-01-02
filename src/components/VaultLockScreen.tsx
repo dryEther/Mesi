@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
-import { Fingerprint, Lock, ShieldCheck, Unlock } from 'lucide-react';
+import { Fingerprint, ShieldCheck, Unlock } from 'lucide-react';
 import type { VaultLockConfig } from '../types/protocol';
 import { unlockLocalVaultWithBiometric, unlockLocalVaultWithPin } from '../storage/db';
 import { triggerHaptic } from '../utils/haptics';
+import { SiloLogo } from './SiloLogo';
 
 interface VaultLockScreenProps {
   lockConfig: VaultLockConfig;
@@ -80,11 +81,11 @@ export const VaultLockScreen: React.FC<VaultLockScreenProps> = ({
     <div className="min-h-[100dvh] bg-[var(--mv-bg)] text-[var(--mv-text)] flex flex-col items-center justify-center p-5 pt-safe pb-safe">
       <div className="w-full max-w-sm rounded-3xl bg-[var(--mv-surface)] border border-[var(--mv-border)] p-6 sm:p-7 space-y-5 shadow-sm">
         <div className="flex flex-col items-center text-center space-y-3">
-          <div className="w-14 h-14 rounded-2xl bg-[var(--mv-accent-soft)] border border-[var(--mv-accent)]/30 flex items-center justify-center">
-            <Lock className="w-6 h-6 text-[var(--mv-accent)]" />
+          <div className="w-14 h-14 rounded-2xl bg-[var(--mv-surface-2)] border border-[var(--mv-border)] flex items-center justify-center shadow-xs">
+            <SiloLogo className="w-8 h-8 text-[var(--mv-text)]" />
           </div>
           <div className="space-y-1">
-            <h1 className="text-xl font-bold tracking-tight">MeshVault is Locked</h1>
+            <h1 className="text-xl font-bold tracking-tight">Silo is Locked</h1>
             <p className="text-xs text-[var(--mv-text-muted)] leading-relaxed">
               {labelName
                 ? `Unlock ${labelName}'s messages on this device.`

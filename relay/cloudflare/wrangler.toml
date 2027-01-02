@@ -8,8 +8,8 @@ workers_dev = true
 [vars]
 # "open" allows anyone to register a handle; "invite-only" requires RELAY_INVITE_CODE secret
 RELAY_MODE = "open"
-# Friendly display name shown inside the MeshVault app
-RELAY_NAME = "MeshVault Federated Relay"
+# Friendly display name shown inside the Silo app
+RELAY_NAME = "Silo Federated Relay"
 # Number of SQLite Durable Object shards for mailbox scaling (16, 64, 256, or 1024)
 MAILBOX_SHARDS = "64"
 # Leave "0" to disable TURN unless you configure TURN credentials

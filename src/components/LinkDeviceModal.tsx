@@ -137,7 +137,7 @@ export const LinkDeviceModal: React.FC<LinkDeviceModalProps> = ({
         </div>
 
         <ol className="text-xs text-[var(--mv-text-muted)] space-y-1.5 list-decimal list-inside leading-relaxed">
-          <li>Open MeshVault on your other phone or computer and tap <strong className="text-[var(--mv-text)]">Sign In</strong>.</li>
+          <li>Open Silo on your other phone or computer and tap <strong className="text-[var(--mv-text)]">Sign In</strong>.</li>
           <li>Choose <strong className="text-[var(--mv-text)]">Scan QR Code</strong> (or paste the code below).</li>
           <li>Enter the 6-digit confirmation code to finish linking.</li>
         </ol>

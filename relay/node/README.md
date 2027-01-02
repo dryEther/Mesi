@@ -1,6 +1,6 @@
-# MeshVault Relay — Simple Node.js Deployment
+# Silo Relay — Simple Node.js Deployment
 
-Run your own MeshVault relay on **any Mac, Windows PC, Linux server, Raspberry Pi**, or **free cloud host** (Render, Koyeb, Fly.io) — no Cloudflare account and no custom domain required.
+Run your own Silo relay on **any Mac, Windows PC, Linux server, Raspberry Pi**, or **free cloud host** (Render, Koyeb, Fly.io) — no Cloudflare account and no custom domain required.
 
 It uses **Node.js's built-in SQLite database**, so there is nothing to compile and only one tiny package (`ws`) to install.
 
@@ -47,7 +47,7 @@ Install [Tailscale](https://tailscale.com/download) on the computer running the 
   ```bash
   tailscale funnel --bg 8787
   ```
-Tailscale prints a permanent free HTTPS URL like `https://my-pc.tail1234.ts.net`. Paste that URL straight into MeshVault!
+Tailscale prints a permanent free HTTPS URL like `https://my-pc.tail1234.ts.net`. Paste that URL straight into Silo!
 
 ### Alternative: Free Public Cloud Hosts (No Domain Needed)
 You can also deploy this repo directly to any free cloud host that gives you a free `https://` URL:

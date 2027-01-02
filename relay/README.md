@@ -1,6 +1,6 @@
-# MeshVault Relay — Deployment Guides
+# Silo Relay — Deployment Guides
 
-A MeshVault relay is a lightweight, zero-knowledge mailbox server that passes end-to-end encrypted messages between phones. It **never sees your messages, photos, or contacts**—it only routes encrypted envelopes.
+A Silo relay is a lightweight, zero-knowledge mailbox server that passes end-to-end encrypted messages between phones. It **never sees your messages, photos, or contacts**—it only routes encrypted envelopes.
 
 **You do NOT need to own a domain** to host your own relay. Pick the folder below that matches what you already have:
 
@@ -45,9 +45,9 @@ Every folder runs the **exact same relay core** ([`worker.js`](./worker.js)), so
 
 ---
 
-## How to Connect MeshVault to Your Relay
+## How to Connect Silo to Your Relay
 
 1. Deploy using any folder above and copy your `https://...` URL.
 2. Verify it works by opening `https://<your-relay-url>/v1/info` in a browser—you should see `"service": "meshvault-federated-relay"`.
-3. In the MeshVault app, during onboarding (or when switching relay), choose **Custom Relay** and paste your `https://...` URL.
+3. In the Silo app, during onboarding (or when switching relay), choose **Custom Relay** and paste your `https://...` URL.
 4. *(Optional)* If you set `RELAY_INVITE_CODE`, share that invite word with friends & family so only they can claim `@usernames` on your relay.
